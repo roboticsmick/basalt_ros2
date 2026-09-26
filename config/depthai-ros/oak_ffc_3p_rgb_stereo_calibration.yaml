@@ -4,7 +4,7 @@
 #
 # Usage:
 # Terminal 1: Launch the camera from the OAK-FFC-3P camera module
-#   ros2 launch depthai_ros_driver driver.launch.py \
+#   ros2 launch depthai_ros_driver_v3 driver.launch.py \
 #     params_file:=$(pwd)/src/depthai-ros/depthai_ros_driver/config/oak_ffc_3p_rgb_stereo_calibration.yaml \
 #     camera_model:=OAK-FFC-3P
 #

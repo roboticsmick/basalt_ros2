@@ -9,7 +9,7 @@ pipeline (RectifyNode x2 + DisparityNode + PointCloudNode) in a single component
 with intra-process communication enabled for zero-copy image passing.
 
 The depthai-ros camera driver should be run separately in a different terminal:
-  Terminal 1: ros2 launch depthai_ros_driver driver.launch.py \\
+  Terminal 1: ros2 launch depthai_ros_driver_v3 driver.launch.py \\
     params_file:=src/depthai-ros/depthai_ros_driver/config/oak_ffc_3p_stereo_vio.yaml \\
     camera_model:=OAK-FFC-3P
 

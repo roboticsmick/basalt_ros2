@@ -52,3 +52,4 @@ CATKIN_IGNORE
 
 # Claude Code session data
 .claude/
+graphify-out/

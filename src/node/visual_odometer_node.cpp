@@ -265,6 +265,231 @@ namespace basalt
     RCLCPP_INFO(get_logger(), "Constructor complete - async initialization scheduled");
   }
 
+  namespace
+  {
+    /// @brief Uniform scalar lookup over the two on-disk forms of the node-level config block.
+    ///
+    /// Non-owning. The YAML::Node or nlohmann::json handed to the constructor must
+    /// outlive the source. A default-constructed source holds nothing, so every key
+    /// falls back to its table default.
+    class NodeConfigSource
+    {
+    public:
+      NodeConfigSource() = default;
+      explicit NodeConfigSource(const YAML::Node &yaml) : yaml_(&yaml) {}
+      explicit NodeConfigSource(const nlohmann::json &json) : json_(&json) {}
+
+      // Binding a temporary would dangle silently, so make it a compile error.
+      explicit NodeConfigSource(YAML::Node &&) = delete;
+      explicit NodeConfigSource(nlohmann::json &&) = delete;
+
+      bool has(const char *key) const
+      {
+        if (yaml_ != nullptr)
+          return static_cast<bool>((*yaml_)[key]);
+        if (json_ != nullptr)
+          return json_->contains(key);
+        return false;
+      }
+
+      /// @brief Read one scalar. Only call after has() has returned true for @p key.
+      /// @param[in] key Config key to read.
+      /// @throws YAML::Exception or nlohmann::json::exception if the value will not convert.
+      template <typename T>
+      T get(const char *key) const
+      {
+        if (yaml_ != nullptr)
+          return (*yaml_)[key].template as<T>();
+        assert(json_ != nullptr);
+        return json_->at(key).template get<T>();
+      }
+
+    private:
+      const YAML::Node *yaml_{nullptr};       ///< non-owning, may be null
+      const nlohmann::json *json_{nullptr};   ///< non-owning, may be null
+    };
+
+    /// One row per node-level key: name, target, default, and inclusive valid range.
+    struct IntKey
+    {
+      const char *name;
+      int *target;
+      int def;
+      int min;
+      int max;
+    };
+
+    struct DoubleKey
+    {
+      const char *name;
+      double *target;
+      double def;
+      double min;
+      double max;
+    };
+
+    struct BoolKey
+    {
+      const char *name;
+      bool *target;
+      bool def;
+    };
+
+    /// Apply defaults, then override from the source and clamp to the declared range.
+    /// A key that fails to parse keeps its default and warns; the remaining keys still load.
+    template <typename Key, std::size_t N>
+    void readRangedKeys(const NodeConfigSource &src, const Key (&keys)[N],
+                        const rclcpp::Logger &log)
+    {
+      for (std::size_t i = 0; i < N; ++i)
+      {
+        const Key &k = keys[i];
+        assert(k.target != nullptr);
+        assert(k.min <= k.max);
+        *k.target = k.def;
+        if (!src.has(k.name))
+          continue;
+        try
+        {
+          using Value = std::remove_reference_t<decltype(*k.target)>;
+          const Value raw = src.template get<Value>(k.name);
+
+          // WHY: std::min and std::max both return NaN when either operand is NaN, so
+          // a clamp is not a filter. yaml-cpp decodes `.nan` to a real NaN, and a NaN
+          // health threshold makes every comparison in OdometerHealthTrack false,
+          // which disables the failsafe silently rather than loudly.
+          if constexpr (std::is_floating_point_v<Value>)
+          {
+            if (!std::isfinite(raw))
+            {
+              RCLCPP_WARN(log, "%s is not a finite number — using default %s",
+                          k.name, std::to_string(k.def).c_str());
+              continue;
+            }
+          }
+
+          const Value clamped = std::min(std::max(raw, k.min), k.max);
+          if (clamped != raw)
+          {
+            RCLCPP_WARN(log, "%s = %s is outside [%s, %s] — clamped to %s",
+                        k.name, std::to_string(raw).c_str(),
+                        std::to_string(k.min).c_str(), std::to_string(k.max).c_str(),
+                        std::to_string(clamped).c_str());
+          }
+          *k.target = clamped;
+        }
+        catch (const std::exception &e)
+        {
+          RCLCPP_WARN(log, "Could not read %s: %s — using default %s",
+                      k.name, e.what(), std::to_string(k.def).c_str());
+        }
+      }
+    }
+
+    /// Bool keys have no range, so they get their own loop rather than a dummy one.
+    template <std::size_t N>
+    void readBoolKeys(const NodeConfigSource &src, const BoolKey (&keys)[N],
+                      const rclcpp::Logger &log)
+    {
+      for (std::size_t i = 0; i < N; ++i)
+      {
+        const BoolKey &k = keys[i];
+        assert(k.target != nullptr);
+        *k.target = k.def;
+        if (!src.has(k.name))
+          continue;
+        try
+        {
+          *k.target = src.get<bool>(k.name);
+        }
+        catch (const std::exception &e)
+        {
+          RCLCPP_WARN(log, "Could not read %s: %s — using default", k.name, e.what());
+        }
+      }
+    }
+
+    bool isYamlPath(const std::string &path)
+    {
+      const auto ends_with = [&path](const std::string &sfx)
+      {
+        return path.size() >= sfx.size() &&
+               path.compare(path.size() - sfx.size(), sfx.size(), sfx) == 0;
+      };
+      return ends_with(".yaml") || ends_with(".yml");
+    }
+  } // namespace
+
+  // WHY: the node-level keys used to be read by two hand-written branches, one for YAML
+  // and one for JSON, so every new key had to be added twice and the two copies drifted
+  // (finding M14). Declaring each key once in a table makes drift impossible and gives
+  // every key a range, which is what stops optical_flow_skip_frames-style zeros reaching
+  // arithmetic. These keys are ignored by VioConfig::load() and read here instead.
+  void VisualOdometerNode::loadNodeConfig(const std::string &config_path)
+  {
+    const IntKey int_keys[] = {
+        {"vio_health_min_keypoints", &min_keypoints_, 1, 0, 100000},
+        {"vio_restart_min_features", &restart_min_features_, 0, 0, 100000},
+    };
+    const DoubleKey double_keys[] = {
+        {"vio_health_max_velocity", &max_velocity_, 1.5, 0.0, 1000.0},
+        {"vio_health_max_acceleration", &max_acceleration_, 2.0, 0.0, 1000.0},
+        {"vio_health_startup_duration", &health_startup_duration_, 0.3, 0.0, 3600.0},
+        {"vio_health_keypoint_timeout", &health_keypoint_timeout_, 1.0, 0.0, 3600.0},
+        {"vio_restart_feature_timeout", &restart_feature_timeout_, 0.0, 0.0, 3600.0},
+        {"vio_stats_log_period", &stats_log_period_, 0.0, 0.0, 3600.0},
+        {"init_imu_window_reset", &init_imu_window_reset_, -1.0, -1.0, 3600.0},
+    };
+    const BoolKey bool_keys[] = {
+        {"vio_node_debug", &node_debug_, false},
+        {"vio_publish_invalid_odometry", &publish_invalid_odometry_, true},
+    };
+
+    YAML::Node yaml_root;
+    nlohmann::json json_root;
+    NodeConfigSource src;
+
+    if (!config_path.empty())
+    {
+      try
+      {
+        if (isYamlPath(config_path))
+        {
+          yaml_root = YAML::LoadFile(config_path);
+          src = NodeConfigSource(yaml_root);
+        }
+        else
+        {
+          std::ifstream f(config_path);
+          f >> json_root;
+          // JSON keeps the node-level keys inside "value0", beside the VioConfig members.
+          src = NodeConfigSource(json_root.contains("value0") ? json_root["value0"] : json_root);
+        }
+      }
+      catch (const std::exception &e)
+      {
+        RCLCPP_WARN(get_logger(), "Could not parse node config from %s: %s — using defaults",
+                    config_path.c_str(), e.what());
+        src = NodeConfigSource();
+      }
+    }
+
+    readRangedKeys(src, int_keys, get_logger());
+    readRangedKeys(src, double_keys, get_logger());
+    readBoolKeys(src, bool_keys, get_logger());
+
+    RCLCPP_INFO(get_logger(),
+                "Health params: min_kp=%d, max_v=%.2f m/s, max_a=%.2f m/s^2, startup=%.2fs, kp_timeout=%.2fs",
+                min_keypoints_, max_velocity_, max_acceleration_,
+                health_startup_duration_, health_keypoint_timeout_);
+    RCLCPP_INFO(get_logger(),
+                "Recovery params: restart_min_features=%d, restart_feature_timeout=%.2fs, "
+                "publish_invalid_odometry=%s, stats_log_period=%.2fs, init_imu_window_reset=%.2fs",
+                restart_min_features_, restart_feature_timeout_,
+                publish_invalid_odometry_ ? "true" : "false",
+                stats_log_period_, init_imu_window_reset_);
+  }
+
   void VisualOdometerNode::initializeAsync()
   {
     // Fire only once
@@ -291,7 +516,21 @@ namespace basalt
       publish_cloud_ = get_parameter("publish_cloud").as_bool();
       publish_images_ = get_parameter("publish_images").as_bool();
       publish_transform_ = get_parameter("publish_transform").as_bool();
-      odom_watchdog_timeout_ms_ = get_parameter("odom_watchdog_timeout_ms").as_int();
+      // WHY: this is the failsafe's own threshold. A zero or negative value makes the
+      // age comparison true on every tick, so the watchdog forces a permanent reset
+      // loop and the node never produces odometry. Reading as_int() into an int32_t
+      // member also narrows, so bound the value before the assignment.
+      {
+        const int64_t requested = get_parameter("odom_watchdog_timeout_ms").as_int();
+        const int64_t clamped = std::min<int64_t>(60000, std::max<int64_t>(100, requested));
+        if (clamped != requested)
+        {
+          RCLCPP_WARN(get_logger(),
+                      "odom_watchdog_timeout_ms = %ld is outside [100, 60000] — clamped to %ld",
+                      requested, clamped);
+        }
+        odom_watchdog_timeout_ms_ = static_cast<int32_t>(clamped);
+      }
       use_imu_ = !imu_topic.empty();
 
       // Initialize TF2 (now safe to call shared_from_this())
@@ -320,18 +559,7 @@ namespace basalt
 
       // Odometry freeze watchdog
       watchdog_timer_ = create_wall_timer(std::chrono::seconds(1), [this]()
-                                          {
-        int64_t last_ns = last_odom_ns_.load(std::memory_order_relaxed);
-        if (last_ns == 0) return;
-        int64_t age_ms = (get_clock()->now().nanoseconds() - last_ns) / 1'000'000;
-        if (age_ms > odom_watchdog_timeout_ms_) {
-            RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000,
-                "VIO FREEZE DETECTED: no odometry for %ld ms — triggering reset", age_ms);
-            if (startup_success_ && !should_reset_ && !should_stop_) {
-                startup_success_ = false;
-                should_reset_ = true;
-            }
-        } });
+                                          { checkOdometryWatchdog(); });
 
       // Initialize camera
       RCLCPP_INFO(get_logger(), "Initializing camera from topics: %s, %s",
@@ -347,60 +575,67 @@ namespace basalt
         imu_->start();
       }
 
-      // Load calibration
-      if (!calib_path.empty())
+      // WHY: both calibration failure paths used to fall back to
+      // RosCameraDevice::exportCalibration(), which returns a default-constructed
+      // Calibration with empty intrinsics, T_i_c and resolution. The node then logged
+      // "Calibration ready" and the optical-flow thread crashed on the first frame
+      // indexing calib_.intrinsics[0] (finding B2). A calibration the node cannot
+      // parse is a fatal configuration error, not something to paper over.
+      if (calib_path.empty())
       {
-        try
-        {
-          auto ends_with = [](const std::string &s, const std::string &sfx)
-          {
-            return s.size() >= sfx.size() &&
-                   s.compare(s.size() - sfx.size(), sfx.size(), sfx) == 0;
-          };
-          const bool is_yaml = ends_with(calib_path, ".yaml") || ends_with(calib_path, ".yml");
-          calib_ = is_yaml ? loadCalibrationFromYAML(calib_path)
-                           : loadCalibrationFromJSON(calib_path);
-          // Stereo VIO uses cam0+cam1 only — trim extra cameras from combined calibrations
-          if (calib_.intrinsics.size() > 2) {
-            calib_.intrinsics.resize(2);
-            calib_.T_i_c.resize(2);
-            calib_.resolution.resize(2);
-          }
-          RCLCPP_INFO(get_logger(), "Loaded calibration from: %s (%zu cameras, %zu transforms)",
-                      calib_path.c_str(), calib_.intrinsics.size(), calib_.T_i_c.size());
-        }
-        catch (const std::exception &e)
-        {
-          RCLCPP_ERROR(get_logger(), "Failed to load calibration: %s", e.what());
-          RCLCPP_WARN(get_logger(), "Falling back to ROS CameraInfo calibration");
-          if (use_imu_)
-          {
-            RCLCPP_WARN(get_logger(), "IMU disabled — calibration file required for IMU fusion");
-            use_imu_ = false;
-            if (imu_)
-            {
-              imu_->stop();
-              imu_.reset();
-            }
-          }
-          calib_ = camera_->exportCalibration();
-        }
+        throw std::runtime_error(
+            "calib_path is empty — a stereo calibration file is required");
       }
-      else
+
       {
-        if (use_imu_)
+        auto ends_with = [](const std::string &s, const std::string &sfx)
         {
-          RCLCPP_WARN(get_logger(), "IMU requires calibration file — falling back to VO only");
-          use_imu_ = false;
-          if (imu_)
+          return s.size() >= sfx.size() &&
+                 s.compare(s.size() - sfx.size(), sfx.size(), sfx) == 0;
+        };
+        const bool is_yaml = ends_with(calib_path, ".yaml") || ends_with(calib_path, ".yml");
+        calib_ = is_yaml ? loadCalibrationFromYAML(calib_path)
+                         : loadCalibrationFromJSON(calib_path);
+
+        // Stereo VIO uses cam0+cam1 only — trim extra cameras from combined calibrations.
+        // WHY: this used to be a blind resize(2) of all three vectors, which grew a
+        // short vector with default-constructed entries instead of rejecting it
+        // (finding D9). Trim only, never grow, and validate the arity first.
+        if (calib_.intrinsics.size() < 2 || calib_.T_i_c.size() < 2 ||
+            calib_.resolution.size() < 2)
+        {
+          throw std::runtime_error(
+              "Calibration " + calib_path + " must describe at least 2 cameras: got " +
+              std::to_string(calib_.intrinsics.size()) + " intrinsics, " +
+              std::to_string(calib_.T_i_c.size()) + " IMU-camera transforms, " +
+              std::to_string(calib_.resolution.size()) + " resolutions");
+        }
+        if (calib_.intrinsics.size() > 2)
+        {
+          calib_.intrinsics.resize(2);
+          calib_.T_i_c.resize(2);
+          calib_.resolution.resize(2);
+        }
+
+        // WHY: a zero or negative resolution divides by zero in the calibration
+        // publisher's rescale path and makes every size-derived bound meaningless,
+        // including the detection grid clamp below. Reject it here, once.
+        for (size_t i = 0; i < calib_.resolution.size(); ++i)
+        {
+          if (calib_.resolution[i].x() <= 0 || calib_.resolution[i].y() <= 0)
           {
-            imu_->stop();
-            imu_.reset();
+            throw std::runtime_error(
+                "Calibration " + calib_path + " camera " + std::to_string(i) +
+                " has a non-positive resolution: " +
+                std::to_string(calib_.resolution[i].x()) + "x" +
+                std::to_string(calib_.resolution[i].y()));
           }
         }
-        RCLCPP_WARN(get_logger(), "No calibration file — generating from ROS CameraInfo");
-        calib_ = camera_->exportCalibration();
+
+        RCLCPP_INFO(get_logger(), "Loaded calibration from: %s (%zu cameras, %zu transforms)",
+                    calib_path.c_str(), calib_.intrinsics.size(), calib_.T_i_c.size());
       }
+
       RCLCPP_INFO(get_logger(), "Calibration ready");
 
       // Get sensor frame ID
@@ -421,71 +656,84 @@ namespace basalt
       {
         try
         {
-          vio_config_.load(config_path);
+          // WHY: VioConfig::load() writes members as it walks the file, so a throw part
+          // way through left vio_config_ as a hybrid of the user's file and stock
+          // defaults while the log claimed "using defaults". Load into a fresh local and
+          // commit only on success, so the fallback really is the fallback.
+          VioConfig candidate;
+          candidate.load(config_path);
+          vio_config_ = candidate;
           RCLCPP_INFO(get_logger(), "Loaded VIO config from %s", config_path.c_str());
         }
         catch (const std::exception &e)
         {
           RCLCPP_WARN(get_logger(), "Failed to load VIO config: %s — using defaults", e.what());
         }
+      }
 
-        // Parse health tracking parameters from the same config file.
-        // These keys are ignored by VioConfig::load() but read here separately.
-        auto ends_with = [](const std::string &s, const std::string &sfx)
-        {
-          return s.size() >= sfx.size() &&
-                 s.compare(s.size() - sfx.size(), sfx.size(), sfx) == 0;
-        };
-        const bool cfg_is_yaml = ends_with(config_path, ".yaml") || ends_with(config_path, ".yml");
-        try
-        {
-          if (cfg_is_yaml)
-          {
-            YAML::Node cfg = YAML::LoadFile(config_path);
-            if (cfg["vio_health_min_keypoints"])
-              min_keypoints_ = cfg["vio_health_min_keypoints"].as<int>();
-            if (cfg["vio_health_max_velocity"])
-              max_velocity_ = cfg["vio_health_max_velocity"].as<double>();
-            if (cfg["vio_health_max_acceleration"])
-              max_acceleration_ = cfg["vio_health_max_acceleration"].as<double>();
-            if (cfg["vio_health_startup_duration"])
-              health_startup_duration_ = cfg["vio_health_startup_duration"].as<double>();
-            if (cfg["vio_health_keypoint_timeout"])
-              health_keypoint_timeout_ = cfg["vio_health_keypoint_timeout"].as<double>();
-            if (cfg["vio_node_debug"])
-              node_debug_ = cfg["vio_node_debug"].as<bool>();
-          }
-          else
-          {
-            // JSON: health params are inside "value0"
-            std::ifstream f(config_path);
-            nlohmann::json j;
-            f >> j;
-            const auto &v = j.contains("value0") ? j["value0"] : j;
-            if (v.contains("vio_health_min_keypoints"))
-              min_keypoints_ = v["vio_health_min_keypoints"].get<int>();
-            if (v.contains("vio_health_max_velocity"))
-              max_velocity_ = v["vio_health_max_velocity"].get<double>();
-            if (v.contains("vio_health_max_acceleration"))
-              max_acceleration_ = v["vio_health_max_acceleration"].get<double>();
-            if (v.contains("vio_health_startup_duration"))
-              health_startup_duration_ = v["vio_health_startup_duration"].get<double>();
-            if (v.contains("vio_health_keypoint_timeout"))
-              health_keypoint_timeout_ = v["vio_health_keypoint_timeout"].get<double>();
-            if (v.contains("vio_node_debug"))
-              node_debug_ = v["vio_node_debug"].get<bool>();
-          }
-          RCLCPP_INFO(get_logger(),
-                      "Health params: min_kp=%d, max_v=%.2f m/s, max_a=%.2f m/s, startup=%.2fs, kp_timeout=%.2fs",
-                      min_keypoints_, max_velocity_, max_acceleration_,
-                      health_startup_duration_, health_keypoint_timeout_);
-        }
-        catch (const std::exception &e)
+      // WHY: optical_flow_levels is passed to ManagedImagePyr::setFromImage as a size_t
+      // level count, so a negative value converts to about 1.8e19 and the pyramid build
+      // loop never terminates, while lvl(i) shifts by more than 63 bits. A large
+      // positive value costs the same. Six levels is a 64x reduction, past any use here.
+      if (vio_config_.optical_flow_levels < 1 || vio_config_.optical_flow_levels > 6)
+      {
+        const int clamped = std::min(6, std::max(1, vio_config_.optical_flow_levels));
+        RCLCPP_WARN(get_logger(),
+                    "optical_flow_levels = %d is outside [1, 6] — clamped to %d",
+                    vio_config_.optical_flow_levels, clamped);
+        vio_config_.optical_flow_levels = clamped;
+      }
+
+      // WHY: optical_flow_skip_frames reaches an integer modulo in every optical-flow
+      // implementation (frame_to_frame_optical_flow.h:174, patch_optical_flow.h:170,
+      // multiscale_frame_to_frame_optical_flow.h:184), so a 0 raises #DE on the first
+      // frame. That is a SIGFPE, not a catchable exception (finding B1).
+      if (vio_config_.optical_flow_skip_frames < 1)
+      {
+        RCLCPP_WARN(get_logger(), "optical_flow_skip_frames = %d is below 1 — clamped to 1",
+                    vio_config_.optical_flow_skip_frames);
+        vio_config_.optical_flow_skip_frames = 1;
+      }
+
+      // WHY: detection_grid_size is a divisor in detectKeypoints(), so 0 divides by
+      // zero and anything larger than a dimension wraps size_t and walks the cell loop
+      // off the buffer (finding B1). detectKeypoints() now refuses those cases at the
+      // fault site, which is what makes the code safe; this clamp exists so a bad value
+      // is reported at startup instead of silently detecting nothing.
+      //
+      // The bound is the SMALLEST image the detector actually sees, not the full frame.
+      // The multiscale tracker detects on pyramid levels 0 to optical_flow_levels - 2
+      // (multiscale_frame_to_frame_optical_flow.h:357,374), so level 0 of the pyramid
+      // is the calibrated resolution and the deepest level is that shifted right by
+      // optical_flow_levels - 1. Height matters as much as width: keypoints.cpp wraps
+      // on either axis.
+      if (vio_config_.optical_flow_detection_grid_size < 1)
+      {
+        RCLCPP_WARN(get_logger(), "optical_flow_detection_grid_size = %d is below 1 — clamped to 1",
+                    vio_config_.optical_flow_detection_grid_size);
+        vio_config_.optical_flow_detection_grid_size = 1;
+      }
+      if (!calib_.resolution.empty())
+      {
+        // Resolutions are known strictly positive by the check above, and
+        // optical_flow_levels is known to be in [1, 6], so the shift is safe.
+        const int smallest_side = std::min(calib_.resolution[0].x(), calib_.resolution[0].y());
+        const int shift = vio_config_.optical_flow_levels - 1;
+        const int max_grid = std::max(1, smallest_side >> shift);
+        if (vio_config_.optical_flow_detection_grid_size > max_grid)
         {
           RCLCPP_WARN(get_logger(),
-                      "Could not read health params from config: %s — using defaults", e.what());
+                      "optical_flow_detection_grid_size = %d exceeds %d, the smallest "
+                      "pyramid level the detector sees (%d px shrunk by %d levels) — clamped",
+                      vio_config_.optical_flow_detection_grid_size, max_grid,
+                      smallest_side, shift);
+          vio_config_.optical_flow_detection_grid_size = max_grid;
         }
       }
+
+      // Node-level keys (health tracking and recovery) are ignored by VioConfig::load()
+      // and read from the same file by the table-driven reader above.
+      loadNodeConfig(config_path);
 
       // Create health trackers
       keypoint_health_ = std::make_unique<OdometerHealthTrack>(health_keypoint_timeout_, health_startup_duration_);
@@ -495,7 +743,12 @@ namespace basalt
       // Initialize optical flow — stays running across VIO resets
       optical_flow_ = OpticalFlowFactory::getOpticalFlow(vio_config_, calib_);
       optical_flow_->input_queue.set_capacity(10); // Q1 - bound optical flow input queue
-      RCLCPP_INFO(get_logger(), "Optical flow initialized");
+      RCLCPP_INFO(get_logger(),
+                  "Optical flow initialized (type=%s, grid=%d, skip=%d, stereo_seed=%.1f px)",
+                  vio_config_.optical_flow_type.c_str(),
+                  vio_config_.optical_flow_detection_grid_size,
+                  vio_config_.optical_flow_skip_frames,
+                  vio_config_.optical_flow_stereo_seed_disparity);
 
       // Initialize bounded output queues (Q2 - 30 = 3 sec at 10 Hz)
       out_state_queue_.set_capacity(30);
@@ -533,6 +786,24 @@ namespace basalt
       processing_thread_.join();
     if (status_thread_.joinable())
       status_thread_.join();
+
+    // WHY: D4. OpticalFlowBase::processingLoop() exits only on a null input and
+    // ~FrameToFrameOpticalFlow joins its thread unconditionally, but nothing in
+    // the package ever pushed that null, so that join would wait for ever.
+    //
+    // This line is INERT TODAY and that is not an accident worth forgetting:
+    // D2, the shared_ptr cycle between this node and its device objects, means
+    // this destructor never runs at all. Verified 2026-09-27: neither this
+    // function's entry nor its exit log line appears on a SIGINT shutdown, and
+    // the process exits in 0.2 s with or without this push. D2 is currently
+    // masking D4. The moment stage 3.3a breaks that cycle this destructor
+    // starts running and this line is the only thing standing between it and a
+    // permanent hang, which is why the plan says never to split 3.3a from 3.3b.
+    //
+    // Safe here: the camera thread is joined above so no producer remains, and
+    // teardownEstimator() has already detached the consumer queue.
+    if (optical_flow_)
+      optical_flow_->input_queue.push(nullptr);
 
     RCLCPP_INFO(get_logger(), "Terminated, cleaning up.");
   }
@@ -620,6 +891,349 @@ namespace basalt
   }
 
   // =============================================================================
+  // Reset request path, R3
+  //
+  // WHY: R3. Eight independent sites used to set should_reset_ directly, so by
+  // the time runtimeThread acted on it the reason was gone and only a log line
+  // recorded it. Warm restart (stage 5.3) has to know whether the state was
+  // still trustworthy when the reset fired, which is a property of the cause.
+  // =============================================================================
+  int64_t VisualOdometerNode::steadyNowNs()
+  {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+
+  const char *VisualOdometerNode::resetCauseName(ResetCause cause)
+  {
+    switch (cause)
+    {
+    case ResetCause::kNone:              return "none";
+    case ResetCause::kKeypointLoss:      return "keypoint loss";
+    case ResetCause::kOdometryFreeze:    return "odometry freeze";
+    case ResetCause::kStartupTimeout:    return "startup timeout";
+    case ResetCause::kVelocityBound:     return "velocity bound exceeded";
+    case ResetCause::kAccelerationBound: return "acceleration bound exceeded";
+    case ResetCause::kNonFiniteState:    return "non-finite state";
+    case ResetCause::kSolverFailure:     return "solver numerical failure";
+    }
+    return "unknown";
+  }
+
+  void VisualOdometerNode::requestReset(ResetCause cause)
+  {
+    assert(cause != ResetCause::kNone && "a reset must name a cause");
+    assert(static_cast<int>(cause) > 0 && "ResetCause is ordered by severity");
+
+    if (should_stop_)
+      return;
+
+    // WHY: R3. The cause is the synchronising variable, not should_reset_.
+    // Storing it after the flag let runtimeThread observe a pending reset with
+    // no cause recorded yet, and first-cause-wins let a keypoint-loss reset
+    // mask a non-finite-state reset raised microseconds later. Stage 5.3 picks
+    // its restart strategy from exactly this value, so the more severe cause
+    // has to win. ResetCause is declared in increasing order of severity, so
+    // the comparison is simply the enum order.
+    const int incoming = static_cast<int>(cause);
+    int pending = reset_cause_.load(std::memory_order_acquire);
+    bool recorded = false;
+    while (incoming > pending)
+    {
+      if (reset_cause_.compare_exchange_weak(pending, incoming,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_acquire))
+      {
+        recorded = true;
+        break;
+      }
+    }
+
+    const bool first = !should_reset_.exchange(true);
+    startup_success_ = false;
+
+    if (first || recorded)
+    {
+      RCLCPP_WARN(get_logger(), "VIO reset requested: %s", resetCauseName(cause));
+    }
+  }
+
+  // =============================================================================
+  // Estimator teardown helpers
+  // =============================================================================
+
+  /// Pops at most this many items per queue per drain call, so the drain loop
+  /// stays bounded even while a producer is still pushing.
+  static constexpr int kDrainBurst = 256;
+
+  /// Interval between drain passes while the estimator shuts down.
+  static constexpr int kEstimatorDrainPollMs = 2;
+
+  /// Drain passes before the teardown starts saying it is taking a while. The
+  /// drain itself never gives up: stopping is exactly what deadlocks the join.
+  static constexpr int kEstimatorDrainWarnPolls = 1000; // 2000 ms
+
+  /// Upper bound in milliseconds on handing the shutdown terminators over.
+  static constexpr int kTerminatorAttempts = 5000;
+
+  // =============================================================================
+  // Velocity and acceleration health for one VIO state.
+  //
+  // WHY: M5. The acceleration term was (v_b - v_b_prev).norm(), a velocity
+  // delta in m/s compared against a threshold documented in m/s^2, so the same
+  // config meant different things on a 6 Hz stream and a 20 Hz one. The stage 2
+  // review panel found two more defects in the first fix: the delta was taken
+  // between two vectors expressed in different body frames, so a brisk yaw read
+  // as several g and tripped the bound on any sharp turn, and the previous
+  // velocity started at zero, so the first state of every cycle reported the
+  // whole current speed as one step while the platform was simply already
+  // moving. Difference the world-frame velocity, divide by the real timestep,
+  // and let the first state seed rather than be compared.
+  // =============================================================================
+  void VisualOdometerNode::updateMotionHealth(const Eigen::Vector3d &v_w, int64_t t_ns,
+                                              std::chrono::steady_clock::time_point now_tp,
+                                              MotionHealthState &state)
+  {
+    // A norm is frame-invariant, so the speed bound does not care which frame
+    // this velocity arrived in.
+    const double speed = v_w.norm();
+    last_speed_.store(static_cast<float>(speed), std::memory_order_relaxed);
+    velocity_health_->update(speed <= max_velocity_, now_tp);
+
+    if (state.have_prev)
+    {
+      const double dt_s = static_cast<double>(t_ns - state.t_ns_prev) * 1e-9;
+
+      // A duplicate, backwards or implausibly close pair of stamps turns
+      // ordinary velocity noise into an enormous acceleration, which would drop
+      // navigation's odometry for a sensor artefact. Skip it, but say so:
+      // skipping silently disables the bound on a stream with frozen stamps.
+      if (dt_s < kMinHealthDtSeconds)
+      {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                             "Acceleration health skipped: timestep %.6f s is below %.3f s",
+                             dt_s, kMinHealthDtSeconds);
+      }
+      else
+      {
+        const double accel = (v_w - state.v_w_prev).norm() / dt_s;
+        acceleration_health_->update(accel <= max_acceleration_, now_tp);
+        if (node_debug_)
+        {
+          RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
+                               "health: speed=%.3f m/s, accel=%.3f m/s^2, dt=%.4f s",
+                               speed, accel, dt_s);
+        }
+      }
+    }
+
+    state.v_w_prev = v_w;
+    state.t_ns_prev = t_ns;
+    state.have_prev = true;
+  }
+
+  // =============================================================================
+  // Odometry freeze watchdog, one tick.
+  //
+  // WHY: M2. Two defects, both of which made this useless on a real stream.
+  // last_odom_ns_ carried the sensor stamp and was compared against the node
+  // clock, so a bag played without --clock reported an age of decades and
+  // forced a reset every tick. And `last_ns == 0` returned early, so a VIO
+  // that never produced a first fix was indistinguishable from a healthy one.
+  // =============================================================================
+  void VisualOdometerNode::checkOdometryWatchdog()
+  {
+    assert(odom_watchdog_timeout_ms_ >= 100 && "the timeout is clamped at load time");
+
+    // WHY: M2. Every timestamp here is steady_clock, the base the health
+    // trackers and the wall timer already use. get_clock() reads zero until the
+    // first /clock message under use_sim_time, and a paused or step-corrected
+    // clock stops the age growing, either of which silently disables the
+    // failsafe rather than tripping it.
+    const int64_t now_ns = steadyNowNs();
+    const int64_t cycle_start_ns = vio_cycle_start_ns_.load(std::memory_order_relaxed);
+
+    // Zero means no VIO cycle is running: either not initialised yet, or
+    // mid-teardown. Nothing to watch.
+    if (cycle_start_ns == 0)
+      return;
+
+    // WHY: M2. Before startup succeeds the deadline runs from the start of the
+    // cycle, not from the last publish. Keying it off "has anything been
+    // published" was defeated by the pre-startup identity publish: the first
+    // state stamps last_odom_ns_, so a VIO that emitted states but never met
+    // the startup criteria looked like one with a healthy fix and streamed an
+    // identity pose to navigation for ever.
+    if (!startup_success_)
+    {
+      const int64_t startup_age_ms = (now_ns - cycle_start_ns) / 1'000'000;
+      if (startup_age_ms > odom_watchdog_timeout_ms_)
+      {
+        RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000,
+                              "VIO STARTUP TIMEOUT: no valid fix after %ld ms, triggering reset",
+                              startup_age_ms);
+        requestReset(ResetCause::kStartupTimeout);
+      }
+      return;
+    }
+
+    const int64_t last_ns = last_odom_ns_.load(std::memory_order_relaxed);
+    if (last_ns == 0)
+      return;
+
+    const int64_t age_ms = (now_ns - last_ns) / 1'000'000;
+    if (age_ms > odom_watchdog_timeout_ms_)
+    {
+      RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000,
+                            "VIO FREEZE DETECTED: no odometry for %ld ms, triggering reset",
+                            age_ms);
+      requestReset(ResetCause::kOdometryFreeze);
+    }
+  }
+
+  // =============================================================================
+  // Empty the estimator output queues, bounded.
+  // =============================================================================
+  void VisualOdometerNode::drainOutputQueues()
+  {
+    PoseVelBiasState<double>::Ptr state;
+    for (int i = 0; i < kDrainBurst && out_state_queue_.try_pop(state); ++i)
+    {
+    }
+
+    VioVisualizationData::Ptr vis;
+    for (int i = 0; i < kDrainBurst && out_vis_queue_.try_pop(vis); ++i)
+    {
+    }
+  }
+
+  // =============================================================================
+  // Tear down the current VIO estimator without racing the optical-flow thread
+  // and without deadlocking on a full output queue.
+  //
+  // WHY: B4 and D3. The optical-flow thread outlives every estimator, so it
+  // used to test a bare output_queue pointer and then push through it after
+  // the estimator behind it had been destroyed. Separately, the estimator's
+  // processing thread pushes into out_state_queue_ with a blocking push, and
+  // by teardown time odometerThread has already exited, so nothing pops and
+  // the join inside the destructor waited on a thread that could never return.
+  // =============================================================================
+  void VisualOdometerNode::teardownEstimator()
+  {
+    assert(optical_flow_ && "teardownEstimator() runs only after initialisation");
+
+    RCLCPP_INFO(get_logger(), "Tearing down VIO estimator...");
+
+    // Silence the watchdog for the duration of the teardown.
+    vio_cycle_start_ns_.store(0, std::memory_order_relaxed);
+    last_odom_ns_.store(0, std::memory_order_relaxed);
+
+    // B4: detach the consumer first. This returns only once any in-flight
+    // push has returned, so nothing can touch vision_data_queue after it.
+    optical_flow_->setOutputQueue(nullptr);
+
+    // Take sole ownership. Clearing vio_estimator_ under the mutex stops the
+    // camera thread forwarding IMU samples, and lets the join below happen
+    // outside vio_mutex_ so a slow shutdown cannot block the camera path.
+    VioEstimatorBase::Ptr estimator;
+    {
+      std::lock_guard<std::mutex> lock(vio_mutex_);
+      estimator = vio_estimator_;
+      vio_estimator_.reset();
+    }
+
+    if (!estimator)
+      return;
+
+    assert(estimator->out_marg_queue == nullptr &&
+           "a wired marg queue would have to be drained here too");
+
+    // WHY: D3. From here until the join returns, this node is the only thing
+    // that can pop out_state_queue_, and the estimator publishes into it with
+    // a blocking push. Drain on a helper thread so the estimator can always
+    // make progress. A drain loop on this thread stops popping at the exact
+    // moment the join starts waiting, which is the deadlock D3 names: the
+    // first version of this fix drained for a bounded 2000 ms, warned "joining
+    // anyway", and then joined a thread that could never return.
+    std::atomic<bool> join_done{false};
+    std::thread drainer([this, &join_done]()
+                        {
+      int polls = 0;
+      while (!join_done.load(std::memory_order_acquire))
+      {
+        drainOutputQueues();
+        ++polls;
+        if (polls == kEstimatorDrainWarnPolls)
+        {
+          RCLCPP_WARN(get_logger(),
+                      "VIO estimator still shutting down after %d ms, still draining",
+                      kEstimatorDrainWarnPolls * kEstimatorDrainPollMs);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(kEstimatorDrainPollMs));
+      }
+      drainOutputQueues(); });
+
+    pushEstimatorTerminators(*estimator);
+
+    estimator->maybe_join();
+    join_done.store(true, std::memory_order_release);
+    drainer.join();
+
+    // WHY: D3. drain_input_queues() belongs here and nowhere earlier. Even now
+    // that it uses a bounded try_pop, it is only meaningful once the
+    // estimator's thread is joined and this is the sole consumer; called
+    // before the join its old blocking pop() could lose the race for the last
+    // item and wait for ever with no producer left to wake it.
+    estimator->drain_input_queues();
+    estimator.reset();
+
+    // Anything the estimator pushed on its way out.
+    drainOutputQueues();
+  }
+
+  // =============================================================================
+  // Hand the shutdown terminators to an estimator without blocking.
+  //
+  // WHY: D3. A blocking push wedges if the target queue is at capacity and the
+  // estimator is not consuming, and the two terminators have to be attempted
+  // together: pushing the vision terminator first and blocking on it means the
+  // IMU terminator that would have freed the estimator never gets pushed.
+  // =============================================================================
+  void VisualOdometerNode::pushEstimatorTerminators(VioEstimatorBase &estimator)
+  {
+    bool vision_done = false;
+    bool imu_done = !use_imu_;
+
+    for (int attempt = 0; attempt < kTerminatorAttempts; ++attempt)
+    {
+      if (!vision_done)
+        vision_done = estimator.vision_data_queue.try_push(nullptr);
+
+      // WHY: B3. This used to push a default-constructed ImuData. Its t_ns is
+      // 0 and its accel and gyro are zero, so it passed every `if (!data)`
+      // guard in the estimator and was integrated as a real measurement.
+      // IntegratedImuMeasurement::propagateState then asserted on
+      // data.t_ns > curr_state.t_ns and aborted the process, on every teardown
+      // with IMU enabled. nullptr is the terminator the vision queue already
+      // uses and is the one value no producer can emit.
+      if (!imu_done)
+        imu_done = estimator.imu_data_queue.try_push(nullptr);
+
+      if (vision_done && imu_done)
+        return;
+
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    RCLCPP_ERROR(get_logger(),
+                 "Could not hand the shutdown terminators to the VIO estimator in %d ms "
+                 "(vision=%s, imu=%s); the join that follows may block",
+                 kTerminatorAttempts, vision_done ? "sent" : "stuck",
+                 imu_done ? "sent" : "stuck");
+  }
+
+  // =============================================================================
   // Runtime Thread — always running (outer loop = VIO lifecycle)
   // Initialises VIO, spawns odometerThread, waits for reset signal,
   // tears down VIO, drains queues, and repeats.
@@ -639,16 +1253,26 @@ namespace basalt
         std::lock_guard<std::mutex> lock(vio_mutex_);
         vio_estimator_ = VioEstimatorFactory::getVioEstimator(
             vio_config_, calib_, constants::g, use_imu_, false);  // float scalar (faster on ARM NEON)
-        vio_estimator_->initialize(Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
-
-        // Connect optical flow output to VIO vision input
-        optical_flow_->output_queue = &vio_estimator_->vision_data_queue;
-
-        // Connect VIO output queues
+        // Wire the output queues BEFORE initialize(), which starts the
+        // estimator's processing thread. They are plain raw pointers that the
+        // thread reads with no synchronisation, so assigning them afterwards is
+        // a data race and can silently drop the first state of the cycle.
         vio_estimator_->out_state_queue = &out_state_queue_;
         // Always connect vis queue — statusThread needs it for keypoint health tracking
         vio_estimator_->out_vis_queue = &out_vis_queue_;
+
+        vio_estimator_->initialize(Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
+
+        // Connect optical flow output to VIO vision input.
+        // WHY: B4. The bare pointer let the optical-flow thread test it and
+        // then push through it after this estimator had been destroyed.
+        optical_flow_->setOutputQueue(&vio_estimator_->vision_data_queue);
       }
+      // Watchdog reference for this cycle. Until the first fix lands, "no
+      // odometry for N ms" is measured from here, not from an absent stamp.
+      last_odom_ns_.store(0, std::memory_order_relaxed);
+      vio_cycle_start_ns_.store(steadyNowNs(), std::memory_order_relaxed);
+
       RCLCPP_INFO(get_logger(), "VIO estimator ready");
 
       // Spawn odometerThread for this VIO lifecycle
@@ -660,50 +1284,24 @@ namespace basalt
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
       }
 
-      if (should_stop_)
-      {
-        // Shutdown path — odometerThread will exit via should_stop_
-        if (odometer_t.joinable())
-          odometer_t.join();
-        break;
-      }
-
-      // --- Tear down VIO ---
-      RCLCPP_INFO(get_logger(), "Tearing down VIO for reset...");
-
-      // Disconnect optical flow from VIO (null guard in optical flow prevents crash)
-      optical_flow_->output_queue = nullptr;
-
-      {
-        std::lock_guard<std::mutex> lock(vio_mutex_);
-        // Push terminators into VIO input queues so its internal threads clean up
-        vio_estimator_->vision_data_queue.push(nullptr);
-        if (use_imu_)
-        {
-          // Push a sentinel ImuData to unblock the IMU processing thread
-          auto sentinel = std::make_shared<ImuData<double>>();
-          vio_estimator_->imu_data_queue.push(sentinel);
-        }
-        vio_estimator_.reset();
-      }
-
-      // Wait for odometerThread to exit (it checks should_reset_)
+      // WHY: D3. odometerThread exits on either flag, so join it before the
+      // teardown rather than after. Once it is gone nothing else pops
+      // out_state_queue_, and teardownEstimator() has to be the drainer while
+      // the estimator's own thread finishes.
       if (odometer_t.joinable())
         odometer_t.join();
 
-      // Drain any stale items left in queues from the old VIO cycle
+      const ResetCause cause =
+          static_cast<ResetCause>(reset_cause_.load(std::memory_order_relaxed));
+      if (should_reset_)
       {
-        PoseVelBiasState<double>::Ptr tmp;
-        while (out_state_queue_.try_pop(tmp))
-        {
-        }
+        RCLCPP_INFO(get_logger(), "Resetting VIO, cause: %s", resetCauseName(cause));
       }
-      {
-        VioVisualizationData::Ptr tmp;
-        while (out_vis_queue_.try_pop(tmp))
-        {
-        }
-      }
+
+      teardownEstimator();
+
+      if (should_stop_)
+        break;
 
       // Flush stale device buffers so new VIO starts with fresh data
       camera_->flushBuffers();
@@ -714,9 +1312,19 @@ namespace basalt
       velocity_health_->reset();
       acceleration_health_->reset();
       startup_success_ = false;
-      should_reset_ = false;
 
-      RCLCPP_INFO(get_logger(), "VIO reset complete, reinitialising...");
+      // Clear the flag first, then clear the cause only if it is still the one
+      // consumed above. A request landing in between keeps its own cause,
+      // because the compare-exchange then fails. Clearing the cause first would
+      // let such a request record a cause that this store immediately wiped.
+      should_reset_ = false;
+      int consumed = static_cast<int>(cause);
+      reset_cause_.compare_exchange_strong(consumed, static_cast<int>(ResetCause::kNone),
+                                           std::memory_order_acq_rel,
+                                           std::memory_order_acquire);
+
+      RCLCPP_INFO(get_logger(), "VIO reset complete (%s), reinitialising...",
+                  resetCauseName(cause));
     }
 
     RCLCPP_INFO(get_logger(), "Runtime thread exited");
@@ -749,8 +1357,9 @@ namespace basalt
           tbb::global_control::max_allowed_parallelism, thread_limit_);
     }
 
-    // Previous velocity for acceleration health (base frame, norm is frame-invariant)
-    Eigen::Vector3d v_b_prev = Eigen::Vector3d::Zero();
+    // Previous world-frame velocity and its sensor stamp, for acceleration
+    // health. One per VIO lifecycle, so a reset starts from a clean seed.
+    MotionHealthState motion_health;
 
     RCLCPP_INFO(get_logger(), "Odometer thread started");
 
@@ -765,11 +1374,7 @@ namespace basalt
         // nullptr is either: (a) normal VIO shutdown — should_reset_ / should_stop_
         // already set, while-condition exits cleanly; or (b) numerical failure sentinel
         // pushed by optimize() — trigger reset now.
-        if (!should_stop_ && !should_reset_) {
-          RCLCPP_WARN(get_logger(), "VIO numerical failure detected — triggering reset");
-          startup_success_ = false;
-          should_reset_ = true;
-        }
+        requestReset(ResetCause::kSolverFailure);
         continue;
       }
 
@@ -780,16 +1385,15 @@ namespace basalt
       {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
                              "Non-finite VIO state at t=%ld ns — triggering reset", data_ptr->t_ns);
-        if (!should_stop_ && !should_reset_)
-        {
-          startup_success_ = false;
-          should_reset_ = true;
-        }
+        requestReset(ResetCause::kNonFiniteState);
         continue;
       }
 
       rclcpp::Time time_stamp(data_ptr->t_ns);
       auto now_tp = std::chrono::steady_clock::now();
+      const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 now_tp.time_since_epoch())
+                                 .count();
 
       // Convert IMU pose to left camera pose using the extrinsic loaded from calib_path.
       // calib_.T_i_c[0] is the cam→IMU transform: p_imu = T_i_c * p_cam.
@@ -837,15 +1441,12 @@ namespace basalt
       }
 
       odom_pub_->publish(odom_msg);
-      last_odom_ns_.store(data_ptr->t_ns, std::memory_order_relaxed);
+      // WHY: M2. The watchdog measures the age of this stamp, so it has to come
+      // from the watchdog's own clock. data_ptr->t_ns is the sensor stamp and
+      // belongs to a different timeline entirely.
+      last_odom_ns_.store(now_ns, std::memory_order_relaxed);
 
-      // Update velocity and acceleration health trackers
-      double speed = v_b.norm();
-      double accel_step = (v_b - v_b_prev).norm();
-      last_speed_.store(speed, std::memory_order_relaxed);
-      velocity_health_->update(speed <= max_velocity_, now_tp);
-      acceleration_health_->update(accel_step <= max_acceleration_, now_tp);
-      v_b_prev = v_b;
+      updateMotionHealth(data_ptr->vel_w_i, data_ptr->t_ns, now_tp, motion_health);
     }
 
     RCLCPP_INFO(get_logger(), "Odometer thread exited");
@@ -908,21 +1509,15 @@ namespace basalt
           // Runtime: trigger VIO reset if any tracker fails
           if (!keypoint_health_->runtime_healthy())
           {
-            RCLCPP_WARN(get_logger(), "Keypoint health failure — triggering VIO reset");
-            startup_success_ = false;
-            should_reset_ = true;
+            requestReset(ResetCause::kKeypointLoss);
           }
           else if (!velocity_health_->runtime_healthy())
           {
-            RCLCPP_WARN(get_logger(), "Velocity health failure — triggering VIO reset");
-            startup_success_ = false;
-            should_reset_ = true;
+            requestReset(ResetCause::kVelocityBound);
           }
           else if (!acceleration_health_->runtime_healthy())
           {
-            RCLCPP_WARN(get_logger(), "Acceleration health failure — triggering VIO reset");
-            startup_success_ = false;
-            should_reset_ = true;
+            requestReset(ResetCause::kAccelerationBound);
           }
         }
         else
@@ -941,16 +1536,27 @@ namespace basalt
                    velocity_health_->is_initialised() &&
                    !velocity_health_->runtime_healthy())
           {
-            RCLCPP_WARN(get_logger(), "Velocity safety limit exceeded before startup — triggering reset");
-            should_reset_ = true;
+            requestReset(ResetCause::kVelocityBound);
           }
           else if (!should_reset_ &&
                    acceleration_health_->is_initialised() &&
                    !acceleration_health_->runtime_healthy())
           {
-            RCLCPP_WARN(get_logger(), "Acceleration safety limit exceeded before startup — triggering reset");
-            should_reset_ = true;
+            requestReset(ResetCause::kAccelerationBound);
           }
+        }
+
+        // WHY: panel. pushOutput() drops a tracked frame when the estimator is
+        // behind, which degrades the estimate exactly when the machine is
+        // already overloaded. The input side of the same pipeline has warned on
+        // a drop since stage 1; this side was silent.
+        const uint64_t dropped = optical_flow_->droppedOutputCount();
+        if (dropped > last_dropped_output_count_)
+        {
+          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                               "Optical flow dropped %lu frames: the VIO estimator is behind",
+                               static_cast<unsigned long>(dropped));
+          last_dropped_output_count_ = dropped;
         }
 
         // Publish estimate_valid status

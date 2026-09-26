@@ -1,0 +1,146 @@
+# Changelog
+
+All notable changes to `basalt_ros2`. Format follows Added / Changed / Fixed, newest first.
+
+This file tracks shipped changes. Planning and review detail lives in `dev/notes/`.
+
+## 2026-09-27 (stage 2: reset path correctness)
+
+### Added
+
+- `OpticalFlowBase::setOutputQueue()`, `pushOutput()` and `hasOutputQueue()`, replacing the public `output_queue` raw pointer. The setter and the push share a mutex, so detaching the consumer returns only once any in-flight push has returned.
+- `VisualOdometerNode::ResetCause`, an enum covering keypoint loss, odometry freeze, startup timeout, velocity bound, acceleration bound, non-finite state and solver failure, with `requestReset(cause)` as the single entry point. The cause is logged when the reset starts and again when it completes. Stage 5.3 needs it to tell "the world went away" from "the state went bad".
+- `VisualOdometerNode::teardownEstimator()` and `drainOutputQueues()`, so the reset path and the shutdown path tear the estimator down the same way. Shutdown previously left the estimator alive and let the node destructor join a thread that could be blocked in a push.
+- `dev/tools/stage2_reset_test.py`, 16 checks covering the stage 2 gate. It drives the node through 18 forced resets against the synthetic publisher, asserts every reset completed, and fails on any `Aborted` or assertion. Reverting the one-line B3 sentinel fix turns it red, so the case has teeth.
+
+### Changed
+
+- Optical-flow results are handed over with a non-blocking `try_push`. A blocking push under the detach lock would stall the optical-flow thread with the lock held and deadlock teardown. A full consumer queue means the estimator is behind, so the frame is dropped instead of buffered. The shutdown terminator retries for up to 100 ms rather than being dropped.
+- `vio_health_max_acceleration` is now in m/s^2, not metres per second per frame. The shipped values were rescaled on the assumption of a 10 Hz stream, so the tuning is unchanged in practice: `vio_config.json` and `vio_config_lofi.yaml` go from `0.2` to `2.0`, `vio_config.yaml` from `1.0` to `10.0`, and the code default from `0.2` to `2.0`. README section 5.2 is updated.
+- `last_odom_ns_` holds node-clock nanoseconds instead of the sensor stamp, and `vio_cycle_start_ns_` records when the current VIO cycle began.
+- The teardown sequence is reordered: join `odometerThread` first, detach optical flow, take sole ownership of the estimator under `vio_mutex_`, drain its input queues, push the terminators, then drain its output queues until it reports finished. The join now happens outside `vio_mutex_`.
+
+### Fixed
+
+- The optical-flow thread no longer pushes into a destroyed queue. It tested `output_queue` and dereferenced it two lines later, while the queue belonged to a VIO estimator that is destroyed and rebuilt on every reset (finding B4). `patch_optical_flow.h` also dereferenced that pointer with no null check at all on shutdown.
+- Teardown no longer deadlocks on a full output queue. `odometerThread` exits the moment `should_reset_` is set, so nothing popped `out_state_queue_`, and the estimator's processing thread blocked in a bounded push while the destructor waited to join it (finding D3). `VioEstimatorBase::drain_input_queues()` existed for this and had no caller.
+- Teardown with IMU enabled no longer aborts the process. The IMU terminator was a default-constructed `ImuData`, whose `t_ns` of 0 and zero accel and gyro passed every `if (!data)` guard downstream and was integrated as a real measurement, so `IntegratedImuMeasurement::propagateState` asserted on a negative time delta. This fired on every teardown, including a clean shutdown. The terminator is now `nullptr`, the value no producer can emit (finding B3).
+- Four null dereferences in `sqrt_keypoint_vio.cpp` `proc_func`. The `if (!data) break` guards inside the IMU catch-up loops left `data` null and the next statement dereferenced it, and the first pop was guarded by `BASALT_ASSERT_MSG`, which aborts in Release too. Every early exit now publishes the downstream terminators and sets `finished` (finding B3, R3).
+- The odometry freeze watchdog compared a sensor stamp against `get_clock()->now()`, so any stream whose timestamps sit away from wall time reported an age of decades and forced a reset on every tick. A bag played without `--clock` tripped it continuously (finding M2).
+- The watchdog returned early when no odometry had ever been produced, making "never produced a first fix" indistinguishable from healthy. Before the first fix the age is now measured from the start of the VIO cycle, and the reset is no longer gated on `startup_success_`, which had made the startup-timeout case unable to act on what it detected (finding M2).
+- Acceleration health measured a velocity delta in m/s, not an acceleration, so the threshold silently meant something different at 6 Hz and at 20 Hz. It is divided by the real timestep between the two VIO states, taken from the sensor stamps (finding M5).
+- The first state after a reset no longer false-trips the acceleration bound. `v_b_prev` started at zero, so the first sample reported the whole current speed as one step while the platform was simply already moving. The first sample now seeds the comparison instead of being checked (finding M5).
+
+### Fixed, second pass after the review panel
+
+Both panellists independently led with the same two findings, and both were right: the first version of this teardown replaced one deadlock with two others.
+
+- `teardownEstimator()` called `VioEstimatorBase::drain_input_queues()` while the estimator's own thread was still consuming the same queues. That function was `while (!q.empty()) q.pop(d);`, and `pop()` on a `tbb::concurrent_bounded_queue` blocks, so losing the race for the last item parked the runtime thread for ever with no producer left to wake it. `drain_input_queues()` is now a bounded `try_pop` loop, and it is called only after the join, which is what its own comment always said it needed.
+- The teardown drained the output queues for a bounded 2000 ms, warned "joining anyway", and then joined a thread that in that state is blocked in a push into the queue it had just stopped draining. Draining now runs on a helper thread for the whole of the join, so the estimator can always make progress and the join is guaranteed to return.
+- The acceleration health check differenced two body-frame velocities. Those are expressed in different frames whenever the platform rotates, so 1 m/s through a 90 degree yaw over 0.1 s read as about 14 m/s^2 against a default bound of 2.0, and any brisk turn forced a reset. It differences the world-frame velocity now.
+- `kStartupTimeout` was unreachable. `last_odom_ns_` is stamped on every publish including the pre-startup identity pose, so the first state made the watchdog believe a fix existed. A VIO that emitted states but never met the startup criteria published an identity pose to navigation for ever with no failsafe firing. Before startup succeeds the deadline now runs from the start of the VIO cycle.
+- The watchdog read `get_clock()`, which returns zero until the first `/clock` message under `use_sim_time` and stops advancing when the clock is paused or stepped, while the timer driving it is a wall timer. Every watchdog deadline is now `steady_clock`, the base the health trackers already used.
+- `requestReset()` published the cause after the flag with relaxed ordering, so `runtimeThread` could observe a pending reset whose cause was still the previous cycle's, and first-cause-wins let a keypoint-loss reset mask a non-finite-state reset raised microseconds later. The cause is now the synchronising variable, `ResetCause` is ordered by severity, and the worse cause wins.
+- `~VisualOdometerNode` now pushes the null terminator into `optical_flow_->input_queue` after joining the camera thread (finding D4). Both panellists predicted that its absence hung Ctrl-C, and both were wrong about the consequence: measured on 2026-09-27, the process exits in 0.2 s with or without it, because D2, the `shared_ptr` cycle between the node and its device objects, leaks the node so that destructor never runs at all. D2 is masking D4. The line is inert today and is there for the moment stage 3.3a breaks the cycle, which is precisely why the plan says never to split 3.3a from 3.3b. `stage2_reset_test.py` asserts the destructor does not run, so it will say so the day that changes.
+- `out_state_queue` and `out_vis_queue` were assigned after `initialize()`, which starts the estimator's processing thread. They are plain raw pointers that the thread reads unsynchronised, so this was a data race that could silently drop the first state of each cycle. They are wired before `initialize()` now.
+- Optical-flow results dropped on a full consumer queue were invisible. `pushOutput()` counts them and `statusThread` warns, matching the `WARN_THROTTLE` the input side already had.
+- An implausibly short timestep between two states turned ordinary velocity noise into an enormous acceleration. Timesteps below 5 ms are skipped with a throttled warning rather than silently, since silence would disable the bound on a stream with frozen stamps.
+- `hasOutputQueue()` is removed. It had no callers and was exactly the test-then-push shape that B4 was about.
+- Both test harnesses leaked node processes. `ros2 run` does not always exec the node in place, so killing the parent left a live node subscribed and publishing; `stage1_regression.py` was leaving four behind per run, and those orphans interfere with every later case and with anything else on the machine. Both suites now run each child in its own process group and escalate SIGTERM to SIGKILL on the group. They also write node output to a file rather than a pipe, because a pipe nobody drains fills at about 64 KB and blocks the node under test, which would look exactly like the hangs the stage 2 suite exists to detect.
+
+## 2026-09-26 (stage 1: config and crash safety)
+
+### Added
+
+- `optical_flow_stereo_seed_disparity` in `VioConfig`, a double defaulting to `0.0`, read by both the YAML and the JSON loader. `0.0` is the pre-existing behaviour; stage 5.1 consumes it.
+- Five node-level recovery keys with defaults that reproduce current behaviour: `vio_restart_min_features` (`0`), `vio_restart_feature_timeout` (`0.0`), `vio_publish_invalid_odometry` (`true`), `vio_stats_log_period` (`0.0`) and `init_imu_window_reset` (`-1.0`). Read and range-checked now, consumed as stages 3.2, 4.4, 5.2 and 5.3 land.
+- `Recovery params: ...` startup log line, so the values the node actually picked up are visible without attaching a debugger.
+- `dev/tools/loop_clock_publisher.py`, a synthetic stereo and IMU publisher whose clock wraps like a bag replayed with `--loop`. Used to verify the camera monotonicity guard and the `bgr8` conversion path without hardware.
+- README rows for the six new keys, a calibration-publisher parameter subsection, and a statement that the seventeen `mapper_*` keys are inherited from upstream basalt and ignored here.
+
+### Changed
+
+- The node-level config reader is now table-driven. Each key is declared once with its name, target, default and valid range in `VisualOdometerNode::loadNodeConfig()`, replacing the duplicated YAML and JSON branches that had to be edited twice per key (finding M14). Out-of-range values are clamped with a warning instead of being accepted.
+- A calibration file is now required and a bad one is fatal. `calib_path` empty, unparseable, or describing fewer than two cameras stops initialisation with a clear message rather than continuing on a stub calibration (finding B2). `RosCameraDevice::exportCalibration()` throws instead of returning a default-constructed `Calibration`.
+- The `resize(2)` that trimmed extra cameras now only trims. A calibration with fewer than two cameras is rejected before that point rather than grown with default-constructed entries (finding D9).
+- `vio_use_lm` and `vio_scale_jacobian` are initialised in the `VioConfig` constructor. Both are inherited from upstream basalt with every use site commented out, so they were indeterminate bools that nothing read.
+
+### Fixed
+
+- `optical_flow_skip_frames: 0` no longer kills the process. The value reaches an integer modulo in all three optical-flow implementations, so `0` raised SIGFPE on the first frame; it is clamped to 1 with a warning (finding B1). The README instruction that told users to set it to `0` is corrected.
+- `optical_flow_detection_grid_size` is clamped to the range 1 to the image width. `0` divided by zero in the detector, and a value past the image width wrapped a `size_t` to `SIZE_MAX` and walked the cell loop off the buffer (finding B1).
+- A `LinearizationType` typo in a config file no longer calls `std::abort()`. `load_minimal()` throws a `std::runtime_error`, which the node's existing catch turns into a warning and a fallback to defaults (finding M8).
+- `publish_interval_hz: 0` no longer raises SIGFPE in the calibration publisher. The clamp moved from the quotient to the divisor (finding M9).
+- Duplicate or out-of-order camera timestamps are dropped instead of aborting the estimator, mirroring the guard `ros_imu.cpp` already applied. A bag replayed with `--loop` survives the wrap (finding D6).
+- The 16-bit input path no longer memcpys from freed message memory. `convert_scratch_gray16_ = cv_ptr->image` made a shallow alias of the shared message buffer, which could also be non-continuous, so a flat memcpy read row padding as pixels. It is now a `copyTo` (findings X1 and D8).
+
+### Added, second pass
+
+- `dev/tools/stage1_regression.py`, a regression suite covering all 17 stage 1 failure modes. It builds its own config and calibration fixtures, runs the node against each, and asserts on what the node logged, failing on any `Aborted` or assertion in the output. No camera needed: every check happens during initialisation. Run it before starting work on a later stage.
+
+### Fixed, second pass after the review panel
+
+- `optical_flow_detection_grid_size` is now genuinely bounded. The first clamp checked the calibrated width only, but `keypoints.cpp` wraps on height as well, and the multiscale tracker detects on pyramid levels, so the smallest image the detector sees is the calibrated resolution shrunk by `optical_flow_levels - 1`. `detectKeypoints()` now returns early when the grid does not fit the image it was given, which covers every caller and every level, and the config clamp bounds against the smallest level rather than the full frame (finding B1).
+- `optical_flow_levels` is clamped to [1, 6]. It reaches `ManagedImagePyr::setFromImage` as a `size_t` level count, so a negative value became about 1.8e19 and the pyramid build loop never terminated.
+- Three more `std::abort()` calls removed, on an unsupported `optical_flow_pattern` in `optical_flow.cpp`. Same defect class as M8: driven by a config value, uncatchable, fatal on the robot. They throw now.
+- An unsupported `optical_flow_type` returned a null `OpticalFlowBase::Ptr` that the caller dereferenced one line later. The factory rejects it with a message naming the valid values.
+- NaN passed through the node config range table unchanged, because `std::min` and `std::max` both propagate it. yaml-cpp decodes `.nan`, and a NaN health threshold makes every `OdometerHealthTrack` comparison false, silently disabling the failsafe. Non-finite values are now rejected before clamping.
+- A `VioConfig::load()` throw left `vio_config_` as a hybrid of the user's file and stock defaults while the log claimed "using defaults". It loads into a local and commits on success.
+- `odom_watchdog_timeout_ms` is clamped to [100, 60000]. Zero or negative made the age test true on every tick, turning the freeze watchdog into a permanent reset loop.
+- Calibration resolutions are validated strictly positive. A zero entry divided by zero in the calibration publisher's rescale path and made every size-derived bound meaningless.
+- `RosCameraDevice::stop()` clears the timestamp latch, mirroring `RosImuDevice::stop()`. A stop/start cycle previously left the camera latched while the IMU's latch was cleared, so a restarted lower clock was rejected on one path and accepted on the other.
+- `loadOptionalJSONKeys` no longer swallows type errors. A well-formed file with a wrong-typed value reported nothing and silently reverted to the default.
+
+### Changed, second pass
+
+- The out-of-order camera warning moved outside `buffer_mutex_`, which `cameraProcessingThread` polls every millisecond. Both device logs now use `PRIu64` instead of `%lu`, which printed the wrong value on 32-bit armhf.
+- `NodeConfigSource` deletes its rvalue constructors, so binding a temporary is a compile error rather than a silent dangle.
+- `config/basalt_ros2/vio_config.json` spelled a node-level key `config.vio_node_debug`. The reader looks for `vio_node_debug`, so the shipped file had never set it.
+
+### Notes
+
+- Stage 1 regression suite reports `17 of 17 passed` against the final build. Verification is no longer a set of throwaway `/tmp` fixtures.
+- Stage 1 gate met except that the `--loop` verification used `dev/tools/loop_clock_publisher.py` rather than a recorded stereo bag, since no stereo bag matching the shipped 640x400 calibration is on this machine.
+- The monotonic guard drops frames rather than re-anchoring, so a backward clock step still stalls the camera path until it catches up. Generalised clock-reset handling is stage 3.4, finding M4.
+- Finding B3 now has a reproducer. On teardown, `visual_odometer_node.cpp:948` pushes a default-constructed `ImuData` as a sentinel, whose `t_ns` is 0. The estimator consumes it as a real sample and `IntegratedImuMeasurement::propagateState` aborts on `data.t_ns > curr_state.t_ns` with `data.t_ns` equal to minus the start timestamp. Evidence in `dev/notes/stage-1-verification-2026-09-26.md`. Owned by stage 2.3.
+- Deferred with reasons: validating received image dimensions against the calibration is D7 (stage 6.3); parsing the config file once instead of three times belongs with stage 4.2; range checks on `optical_flow_max_iterations`, `vio_max_states` and `vio_max_kfs` are bounded-memory concerns for stage 6; `convertImageMsg` is 87 lines and was already over the cap before this stage, extraction is stage 4.1.
+- Finding M2 also reproduced. The odometry watchdog compares a message-time `last_odom_ns_` against the wall clock, so a stream whose timestamps sit far from wall time reports ages of order 90,000,000,000 ms and forces an immediate reset. Owned by stage 2.4.
+
+## 2026-09-26 (planning)
+
+### Added
+
+- `dev/notes/panel-review-2026-09-10.md` became the single completion work plan for the library. It carries 7 stages, 127 checkboxes and 6 stage gates, each item with its own verification criterion.
+- Stage-by-stage rebuild instructions, a progress protocol and a documentation contract requiring every new setting to ship with its README row in the same commit.
+- README settings audit recorded in section 7 of the plan. Coverage at audit was 31 of 50 `VioConfig` members and 12 of 17 ROS parameters.
+- Six recovery mechanisms from `devel/git_diff_basalt_ros2.md` merged into the plan as stages 2.3, 3.2, 4.4, 5.1, 5.2 and 5.3. All six were confirmed absent from this tree.
+- `CHANGELOG.md`, this file.
+
+### Changed
+
+- The 2026-09-10 panel review was corrected after an independent verification pass. Nine claimed blockers were regraded to five. One finding was marked false, two were promoted from major, and two missed findings were added.
+- `.claude/state/tasks.md` restructured to mirror the plan's stages.
+
+### Fixed
+
+- No source code changed. Every finding below is documented and scheduled, not yet implemented.
+
+### Notes
+
+Three new problems were found while building the plan, all scheduled:
+
+- Two separate config readers exist. `VioConfig::load()` handles basalt keys, while `visual_odometer_node.cpp:433-478` reads node-level keys and duplicates each one across a YAML and a JSON branch.
+- `visual_odometer_node.cpp:249-250` defaults the image topics to `/oak/stereo/left/image` and `/oak/stereo/right/image`, which contradicts the working topics used everywhere else in the README and launch file.
+- `README.md:597` instructs `optical_flow_skip_frames: 0`, which causes an integer modulo by zero and a SIGFPE on the first frame.
+
+## 2026-09-10
+
+### Added
+
+- Five AprilGrid calibration-motion diagrams in `assets/`, covering arc east-west, arc north-south, translation east-west, translation north-south, and yaw spin in both directions.
+- `devel/generate_calibration_motion_diagrams.py`, the generator script for those diagrams.
+- `.claude/state/` scaffold with `plan.md`, `tasks.md` and `snapshots/`.
+
+### Changed
+
+- README section 2.3 rewritten with the calibration motion technique and the embedded diagrams. The board is now placed on the ground facing up, replacing the earlier wall-mount instructions.

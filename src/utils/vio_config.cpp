@@ -42,6 +42,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <cereal/cereal.hpp>
 #include <magic_enum.hpp>
 #include <yaml-cpp/yaml.h>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
+#include <cmath>
+#include <iostream>
 
 namespace basalt {
 
@@ -56,9 +60,15 @@ VioConfig::VioConfig() {
   optical_flow_skip_frames = 1;
   optical_flow_max_features = 0;
   optical_flow_fast_threshold = 40;
+  optical_flow_stereo_seed_disparity = 0.0;
 
   vio_linearization_type = LinearizationType::ABS_QR;
   vio_sqrt_marg = true;
+  // Inherited from upstream basalt and not read by this build: every use site is
+  // commented out. Initialised anyway so an uncommented use cannot read an
+  // indeterminate bool.
+  vio_use_lm = false;
+  vio_scale_jacobian = false;
 
   vio_max_states = 3;
   vio_max_kfs = 7;
@@ -105,15 +115,52 @@ void VioConfig::load(const std::string& filename) {
   };
   if (ends_with(filename, ".yaml") || ends_with(filename, ".yml")) {
     loadFromYAML(filename);
-    return;
+  } else {
+    std::ifstream is(filename);
+    {
+      cereal::JSONInputArchive archive(is);
+      archive(*this);
+    }
+    is.close();
+    loadOptionalJSONKeys(filename);
   }
-  std::ifstream is(filename);
 
-  {
-    cereal::JSONInputArchive archive(is);
-    archive(*this);
+  // A negative seed would push the stereo search the wrong way, so it is not a
+  // meaningful setting. 0 is the documented "no seeding" value.
+  if (!std::isfinite(optical_flow_stereo_seed_disparity) ||
+      optical_flow_stereo_seed_disparity < 0.0) {
+    std::cerr << "optical_flow_stereo_seed_disparity "
+              << optical_flow_stereo_seed_disparity
+              << " is not a usable disparity — using 0.0 (seeding off)" << std::endl;
+    optical_flow_stereo_seed_disparity = 0.0;
   }
-  is.close();
+}
+
+// WHY: cereal's JSONInputArchive throws when a named value is absent (json.hpp:546),
+// so adding a member to serialize() would make every config file written before that
+// member existed fail to load, and the node's catch would then discard all of the
+// user's tuning and fall back to stock defaults. Keys added after the JSON format
+// settled are therefore read here, optionally, rather than through cereal.
+void VioConfig::loadOptionalJSONKeys(const std::string& filename) {
+  const char* kSeedKey = "optical_flow_stereo_seed_disparity";
+  try {
+    std::ifstream is(filename);
+    nlohmann::json j;
+    is >> j;
+    const auto& v = j.contains("value0") ? j["value0"] : j;
+    if (v.contains(kSeedKey)) {
+      optical_flow_stereo_seed_disparity = v[kSeedKey].get<double>();
+    }
+  } catch (const nlohmann::json::parse_error&) {
+    // A file that will not parse has already failed the cereal pass above.
+  } catch (const nlohmann::json::exception& e) {
+    // WHY: a well-formed file with the key present but the wrong type used to be
+    // swallowed here, so the value silently reverted to its default. That is the
+    // silent config failure this stage exists to remove, so say so.
+    std::cerr << "Could not read " << kSeedKey << " from " << filename << ": "
+              << e.what() << " — using " << optical_flow_stereo_seed_disparity
+              << std::endl;
+  }
 }
 void VioConfig::loadFromYAML(const std::string& filename) {
   YAML::Node root = YAML::LoadFile(filename);
@@ -136,6 +183,9 @@ void VioConfig::loadFromYAML(const std::string& filename) {
       root["optical_flow_max_features"].as<int>(optical_flow_max_features);
   optical_flow_fast_threshold =
       root["optical_flow_fast_threshold"].as<int>(optical_flow_fast_threshold);
+  optical_flow_stereo_seed_disparity =
+      root["optical_flow_stereo_seed_disparity"].as<double>(
+          optical_flow_stereo_seed_disparity);
 
   // VIO solver type (string → enum via magic_enum)
   if (root["vio_linearization_type"]) {
@@ -201,9 +251,10 @@ void load_minimal(const Archive& ar,
   if (lin_enum.has_value()) {
     linearization_type = lin_enum.value();
   } else {
-    std::cerr << "Could not find the LinearizationType for " << name
-              << std::endl;
-    std::abort();
+    // WHY: a typo in a config file is a user error, not a program invariant. abort()
+    // is not an exception, so the node's catch around VioConfig::load() never ran and
+    // the process died instead of falling back to defaults (finding M8).
+    throw std::runtime_error("Could not find the LinearizationType for " + name);
   }
 }
 

@@ -38,6 +38,8 @@
 #include <cv_bridge/cv_bridge.hpp>
 #include <opencv2/imgproc.hpp>
 #include <chrono>
+#include <stdexcept>
+#include <cinttypes>
 
 namespace basalt
 {
@@ -99,11 +101,21 @@ namespace basalt
   void RosCameraDevice::stop()
   {
     is_running_ = false;
+    {
+      // WHY: mirrors RosImuDevice::stop(). Without this the monotonicity latch
+      // survives a stop/start cycle, so a restarted stream whose clock begins lower
+      // is rejected in full while the IMU, whose latch is cleared, is accepted.
+      std::lock_guard<std::mutex> lock(buffer_mutex_);
+      last_image_t_ns_ = 0;
+    }
     RCLCPP_INFO(node_->get_logger(), "RosCameraDevice stopped");
   }
 
   void RosCameraDevice::flushBuffers()
   {
+    // NOTE: deliberately does not clear last_image_t_ns_. A flush discards buffered
+    // frames mid-run, where the clock keeps moving forward; only stop() marks a point
+    // where a new epoch may legitimately begin. RosImuDevice draws the same line.
     std::lock_guard<std::mutex> lock(buffer_mutex_);
     image_buffer_.clear();
   }
@@ -115,10 +127,13 @@ namespace basalt
 
   basalt::Calibration<double> RosCameraDevice::exportCalibration()
   {
-    // TODO: Extract calibration from camera_info messages
-    // For now, return a default calibration
-    RCLCPP_WARN(node_->get_logger(), "exportCalibration not implemented, using default");
-    return basalt::Calibration<double>();
+    // WHY: this returned a default-constructed Calibration, so every caller silently
+    // received empty intrinsics, T_i_c and resolution and crashed later in the
+    // optical-flow thread instead of at the point of failure (finding B2). Deriving a
+    // real calibration from CameraInfo is not implemented, so say so and stop.
+    throw std::runtime_error(
+        "exportCalibration is not implemented — a calibration file is required; "
+        "set the calib_path parameter");
   }
 
   void RosCameraDevice::imageCallback(
@@ -126,7 +141,36 @@ namespace basalt
       const sensor_msgs::msg::Image::ConstSharedPtr &right_msg)
   {
     // Convert ROS2 timestamp to nanoseconds
-    uint64_t t_ns = rclcpp::Time(left_msg->header.stamp).nanoseconds();
+    const uint64_t t_ns = rclcpp::Time(left_msg->header.stamp).nanoseconds();
+
+    // WHY: the estimator asserts strictly increasing frame timestamps
+    // (sqrt_keypoint_vio.cpp:231), so a duplicate delivery or a bag replayed with
+    // --loop aborts the process at the wrap rather than degrading (finding D6).
+    // Mirrors the guard ros_imu.cpp:120-125 already applies to IMU samples.
+    // NOTE: a backward clock step still stalls this path until it catches up. The
+    // general clock-reset handling is stage 3.4, finding M4.
+    uint64_t rejected_after_ns = 0;
+    {
+      std::lock_guard<std::mutex> lock(buffer_mutex_);
+      if (last_image_t_ns_ > 0 && t_ns <= last_image_t_ns_)
+      {
+        rejected_after_ns = last_image_t_ns_;
+      }
+      else
+      {
+        last_image_t_ns_ = t_ns;
+      }
+    }
+    if (rejected_after_ns != 0)
+    {
+      // Logging takes the rcutils lock and can do I/O, so it stays outside
+      // buffer_mutex_, which cameraProcessingThread polls every millisecond.
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                           "Camera out-of-order: t=%" PRIu64 " <= last=%" PRIu64
+                           " — dropping frame",
+                           t_ns, rejected_after_ns);
+      return;
+    }
 
     try
     {
@@ -198,7 +242,12 @@ namespace basalt
       if (msg->encoding == "mono16" || msg->encoding == "16UC1")
       {
         cv_ptr = cv_bridge::toCvShare(msg, sensor_msgs::image_encodings::TYPE_16UC1);
-        convert_scratch_gray16_ = cv_ptr->image;
+        // WHY: assignment makes convert_scratch_gray16_ a shallow alias of the shared
+        // message buffer, which the memcpy below then reads after cv_ptr has gone out
+        // of scope (finding X1), and which can also be non-continuous because toCvShare
+        // keeps the publisher's row stride, so a flat memcpy of total() * elemSize()
+        // reads padding as pixels (finding D8). copyTo gives an owned, continuous Mat.
+        cv_ptr->image.copyTo(convert_scratch_gray16_);
 
         // Cast 8-bit to 16-bit
       }

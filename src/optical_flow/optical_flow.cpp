@@ -38,6 +38,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/optical_flow/frame_to_frame_optical_flow.h>
 #include <basalt/optical_flow/multiscale_frame_to_frame_optical_flow.h>
 #include <basalt/optical_flow/patch_optical_flow.h>
+#include <stdexcept>
+#include <string>
 
 namespace basalt {
 
@@ -64,10 +66,14 @@ OpticalFlowBase::Ptr OpticalFlowFactory::getOpticalFlow(
         break;
 
       default:
-        std::cerr << "config.optical_flow_pattern "
-                  << config.optical_flow_pattern << " is not supported."
-                  << std::endl;
-        std::abort();
+        // WHY: same defect class as the LinearizationType abort fixed in
+        // vio_config.cpp (finding M8). optical_flow_pattern comes straight from the
+        // user's config file, and abort() is not an exception, so the node's catch
+        // around initialisation never ran and a typo killed the process on the robot.
+        throw std::runtime_error(
+            "config.optical_flow_pattern " +
+            std::to_string(config.optical_flow_pattern) +
+            " is not supported; valid values are 24, 50, 51 and 52");
     }
   }
 
@@ -90,10 +96,14 @@ OpticalFlowBase::Ptr OpticalFlowFactory::getOpticalFlow(
         break;
 
       default:
-        std::cerr << "config.optical_flow_pattern "
-                  << config.optical_flow_pattern << " is not supported."
-                  << std::endl;
-        std::abort();
+        // WHY: same defect class as the LinearizationType abort fixed in
+        // vio_config.cpp (finding M8). optical_flow_pattern comes straight from the
+        // user's config file, and abort() is not an exception, so the node's catch
+        // around initialisation never ran and a typo killed the process on the robot.
+        throw std::runtime_error(
+            "config.optical_flow_pattern " +
+            std::to_string(config.optical_flow_pattern) +
+            " is not supported; valid values are 24, 50, 51 and 52");
     }
   }
 
@@ -120,12 +130,26 @@ OpticalFlowBase::Ptr OpticalFlowFactory::getOpticalFlow(
         break;
 
       default:
-        std::cerr << "config.optical_flow_pattern "
-                  << config.optical_flow_pattern << " is not supported."
-                  << std::endl;
-        std::abort();
+        // WHY: same defect class as the LinearizationType abort fixed in
+        // vio_config.cpp (finding M8). optical_flow_pattern comes straight from the
+        // user's config file, and abort() is not an exception, so the node's catch
+        // around initialisation never ran and a typo killed the process on the robot.
+        throw std::runtime_error(
+            "config.optical_flow_pattern " +
+            std::to_string(config.optical_flow_pattern) +
+            " is not supported; valid values are 24, 50, 51 and 52");
     }
   }
+  // WHY: an unrecognised optical_flow_type fell through every branch and returned a
+  // null Ptr, which the caller dereferenced one line later. A config typo is a
+  // reportable error, not a null dereference the surrounding try cannot catch.
+  if (!res) {
+    throw std::runtime_error(
+        "config.optical_flow_type \"" + config.optical_flow_type +
+        "\" is not supported; valid values are \"patch\", \"frame_to_frame\" and "
+        "\"multiscale_frame_to_frame\"");
+  }
+
   return res;
 }
 }  // namespace basalt

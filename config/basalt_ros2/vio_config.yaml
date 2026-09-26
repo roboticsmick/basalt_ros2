@@ -189,7 +189,7 @@ vio_health_max_velocity: 1.5
 
 # Maximum expected speed change per VIO step (m/s) — above this, acceleration health fails.
 # Detects sudden jumps from tracking errors, not real acceleration.
-vio_health_max_acceleration: 1.0
+vio_health_max_acceleration: 10.0
 
 # How long (seconds) all criteria must stay healthy before startup is declared valid.
 # Shorter = faster to start publishing; longer = more confidence before first pose.

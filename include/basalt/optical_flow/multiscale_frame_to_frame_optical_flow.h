@@ -102,7 +102,9 @@ class MultiscaleFrameToFrameOpticalFlow : public OpticalFlowBase {
       input_queue.pop(input_ptr);
 
       if (!input_ptr.get()) {
-        if (output_queue) output_queue->push(nullptr);
+        // WHY: the terminator must reach the estimator or its vision thread
+        // never leaves its blocking pop, so this push retries a full queue.
+        pushOutput(nullptr, kTerminatorRetryMs);
         break;
       }
 
@@ -181,9 +183,11 @@ class MultiscaleFrameToFrameOpticalFlow : public OpticalFlowBase {
       filterPoints();
     }
 
-    if (output_queue && frame_counter % config.optical_flow_skip_frames == 0) {
+    if (frame_counter % config.optical_flow_skip_frames == 0) {
+      // WHY: B4. See FrameToFrameOpticalFlow::processFrame. try_push cannot
+      // throw tbb::user_abort, but the catch is kept for the abort case.
       try {
-        output_queue->push(transforms);
+        pushOutput(transforms);
       } catch (const tbb::user_abort&) {
         return false;
       };

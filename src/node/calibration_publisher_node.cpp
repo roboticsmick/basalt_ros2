@@ -155,7 +155,10 @@ namespace basalt
         if (root["imu_update_rate"])
           calib.imu_update_rate = root["imu_update_rate"].as<double>();
         else
-          RCLCPP_WARN(calib_log, "imu_update_rate missing from calibration YAML — using default %.0f Hz",
+          RCLCPP_WARN(calib_log,
+                      "imu_update_rate missing from calibration YAML — defaulting to %.0f Hz. "
+                      "This scales IMU noise weighting (sigma_d = sigma_c * sqrt(rate)). "
+                      "Add imu_update_rate to your calibration file.",
                       calib.imu_update_rate);
 
         auto load_vec3 = [&](const char *key, Eigen::Vector3d &out)
@@ -169,6 +172,30 @@ namespace basalt
         load_vec3("gyro_noise_std", calib.gyro_noise_std);
         load_vec3("accel_bias_std", calib.accel_bias_std);
         load_vec3("gyro_bias_std", calib.gyro_bias_std);
+
+        if (root["calib_accel_bias"] && root["calib_accel_bias"].IsSequence() && root["calib_accel_bias"].size() == 9)
+        {
+          for (int i = 0; i < 9; ++i)
+            calib.calib_accel_bias.getParam()(i) = root["calib_accel_bias"][i].as<double>();
+        }
+        else
+        {
+          RCLCPP_WARN(calib_log,
+                      "calib_accel_bias missing or wrong size in calibration YAML — "
+                      "using zero bias. VIO will estimate accelerometer bias online from scratch.");
+        }
+
+        if (root["calib_gyro_bias"] && root["calib_gyro_bias"].IsSequence() && root["calib_gyro_bias"].size() == 12)
+        {
+          for (int i = 0; i < 12; ++i)
+            calib.calib_gyro_bias.getParam()(i) = root["calib_gyro_bias"][i].as<double>();
+        }
+        else
+        {
+          RCLCPP_WARN(calib_log,
+                      "calib_gyro_bias missing or wrong size in calibration YAML — "
+                      "using zero bias. VIO will estimate gyroscope bias online from scratch.");
+        }
 
         if (root["cam_time_offset_ns"])
           calib.cam_time_offset_ns = root["cam_time_offset_ns"].as<int64_t>();
@@ -190,8 +217,10 @@ namespace basalt
 
     // Declare parameters
     declare_parameter<std::string>("calib_path", "");
+    declare_parameter<std::string>("depthai_config_path", "");
     declare_parameter<std::string>("left_camera_info_topic", "/basalt/left/camera_info");
     declare_parameter<std::string>("right_camera_info_topic", "/basalt/right/camera_info");
+    declare_parameter<std::string>("rgb_camera_info_topic", "/basalt/rgb/camera_info");
     declare_parameter<int>("publish_interval_hz", 10);
 
     // Schedule async initialization
@@ -224,9 +253,20 @@ namespace basalt
     try
     {
       std::string calib_path = get_parameter("calib_path").as_string();
+      std::string depthai_cfg_path = get_parameter("depthai_config_path").as_string();
       std::string left_topic = get_parameter("left_camera_info_topic").as_string();
       std::string right_topic = get_parameter("right_camera_info_topic").as_string();
+      std::string rgb_topic = get_parameter("rgb_camera_info_topic").as_string();
       int hz = get_parameter("publish_interval_hz").as_int();
+
+      // WHY: the clamp used to sit on the result of 1000 / hz, so it caught a negative
+      // rate but not a zero one. Integer division by zero is a SIGFPE, which no catch
+      // block can recover (finding M9). Clamp the divisor, not the quotient.
+      if (hz < 1)
+      {
+        RCLCPP_WARN(get_logger(), "publish_interval_hz = %d is below 1 — clamped to 1", hz);
+        hz = 1;
+      }
 
       if (calib_path.empty())
       {
@@ -244,6 +284,54 @@ namespace basalt
                        : loadCalibrationFromJSON(calib_path);
 
       RCLCPP_INFO(get_logger(), "Successfully loaded calibration from: %s", calib_path.c_str());
+
+      // Resolutions the DepthAI driver is actually configured to emit.
+      // Left zero-initialised when no config is given, which disables scaling below.
+      cv::Size left_op_size, right_op_size, rgb_op_size;
+      if (!depthai_cfg_path.empty())
+      {
+        try
+        {
+          YAML::Node dcfg = YAML::LoadFile(depthai_cfg_path);
+          auto oak = dcfg["/oak"]["ros__parameters"];
+          auto get_size = [&](const char *cam) -> cv::Size
+          {
+            auto n = oak[cam];
+            return cv::Size(n["i_width"].as<int>(), n["i_height"].as<int>());
+          };
+          left_op_size = get_size("left");
+          right_op_size = get_size("right");
+          rgb_op_size = get_size("rgb");
+          RCLCPP_INFO(get_logger(),
+                      "DepthAI config loaded: left=%dx%d right=%dx%d rgb=%dx%d",
+                      left_op_size.width, left_op_size.height,
+                      right_op_size.width, right_op_size.height,
+                      rgb_op_size.width, rgb_op_size.height);
+        }
+        catch (const std::exception &e)
+        {
+          RCLCPP_WARN(get_logger(),
+                      "Failed to load depthai config '%s': %s — using calibration file resolution",
+                      depthai_cfg_path.c_str(), e.what());
+        }
+      }
+
+      // WHY: calibration is captured at the sensor's native resolution, but the DepthAI
+      // driver may publish downscaled images. Intrinsics are resolution-dependent, so
+      // publishing native fx/fy/cx/cy against a smaller image leaves rectification and
+      // every 3D reprojection wrong by exactly the scale factor.
+      auto scaleIntrinsics = [](cv::Mat &K, cv::Size &img_size, const cv::Size &op_size)
+      {
+        if (op_size.width == 0 || op_size.width == img_size.width)
+          return;
+        const double sx = static_cast<double>(op_size.width) / img_size.width;
+        const double sy = static_cast<double>(op_size.height) / img_size.height;
+        K.at<double>(0, 0) *= sx; // fx
+        K.at<double>(1, 1) *= sy; // fy
+        K.at<double>(0, 2) *= sx; // cx
+        K.at<double>(1, 2) *= sy; // cy
+        img_size = op_size;
+      };
 
       if (calib_.intrinsics.size() < 2)
       {
@@ -271,6 +359,15 @@ namespace basalt
 
       cameraToKD(calib_.intrinsics[0], K_left, D_left, image_size);
       cameraToKD(calib_.intrinsics[1], K_right, D_right, image_size);
+
+      scaleIntrinsics(K_left, image_size, left_op_size);
+
+      // WHY: right camera_info previously reported the left camera's image_size, which is
+      // wrong the moment the two sensors differ in resolution. Read cam1's own entry.
+      cv::Size right_size = (calib_.resolution.size() > 1)
+                                ? cv::Size(calib_.resolution[1](0), calib_.resolution[1](1))
+                                : cv::Size(640, 400);
+      scaleIntrinsics(K_right, right_size, right_op_size);
 
       // Compute relative pose: right camera in left camera frame
       // T_left_imu = inv(T_imu_left), T_right_imu = T_imu_right
@@ -307,7 +404,10 @@ namespace basalt
       left_info_msg_.header.frame_id = "oak_left_camera_optical_frame";
       left_info_msg_.height = image_size.height;
       left_info_msg_.width = image_size.width;
-      left_info_msg_.distortion_model = "plumb_bob";
+      // WHY: cameraToKD emits 8 coefficients (k1,k2,p1,p2,k3,k4,k5,k6) from Basalt's
+      // pinhole-radtan8 model. "plumb_bob" is a 5-coefficient model, so consumers such as
+      // image_proc silently dropped k4..k6 and mis-rectified the image edges.
+      left_info_msg_.distortion_model = "rational_polynomial";
       left_info_msg_.d.assign(D_left.ptr<double>(), D_left.ptr<double>() + D_left.total());
 
       // K matrix
@@ -318,9 +418,9 @@ namespace basalt
       std::copy(P1.ptr<double>(), P1.ptr<double>() + 12, left_info_msg_.p.begin());
 
       right_info_msg_.header.frame_id = "oak_right_camera_optical_frame";
-      right_info_msg_.height = image_size.height;
-      right_info_msg_.width = image_size.width;
-      right_info_msg_.distortion_model = "plumb_bob";
+      right_info_msg_.height = right_size.height;
+      right_info_msg_.width = right_size.width;
+      right_info_msg_.distortion_model = "rational_polynomial";
       right_info_msg_.d.assign(D_right.ptr<double>(), D_right.ptr<double>() + D_right.total());
 
       std::copy(K_right.ptr<double>(), K_right.ptr<double>() + 9, right_info_msg_.k.begin());
@@ -330,13 +430,48 @@ namespace basalt
       // Create publishers with SystemDefaultsQoS (RELIABLE+VOLATILE) for compatibility
       // with image_proc::RectifyNode (which subscribes with default VOLATILE durability)
       auto qos = rclcpp::SystemDefaultsQoS();
+
+      // Optional third (RGB) camera — only published when the calibration carries cam2.
+      if (calib_.intrinsics.size() >= 3 && calib_.resolution.size() >= 3)
+      {
+        cv::Mat K_rgb, D_rgb;
+        cv::Size rgb_size(calib_.resolution[2](0), calib_.resolution[2](1));
+        cameraToKD(calib_.intrinsics[2], K_rgb, D_rgb, rgb_size);
+        scaleIntrinsics(K_rgb, rgb_size, rgb_op_size);
+
+        rgb_info_msg_.header.frame_id = "oak_rgb_camera_optical_frame";
+        rgb_info_msg_.height = rgb_size.height;
+        rgb_info_msg_.width = rgb_size.width;
+        rgb_info_msg_.distortion_model = "rational_polynomial";
+        rgb_info_msg_.d.assign(D_rgb.ptr<double>(), D_rgb.ptr<double>() + D_rgb.total());
+        std::copy(K_rgb.ptr<double>(), K_rgb.ptr<double>() + 9, rgb_info_msg_.k.begin());
+
+        // Monocular camera: identity rectification, P = [K | 0]
+        rgb_info_msg_.r[0] = 1.0;
+        rgb_info_msg_.r[4] = 1.0;
+        rgb_info_msg_.r[8] = 1.0;
+        rgb_info_msg_.p[0] = K_rgb.at<double>(0, 0);  // fx
+        rgb_info_msg_.p[2] = K_rgb.at<double>(0, 2);  // cx
+        rgb_info_msg_.p[5] = K_rgb.at<double>(1, 1);  // fy
+        rgb_info_msg_.p[6] = K_rgb.at<double>(1, 2);  // cy
+        rgb_info_msg_.p[10] = 1.0;
+
+        rgb_info_pub_ = create_publisher<sensor_msgs::msg::CameraInfo>(rgb_topic, qos);
+        RCLCPP_INFO(get_logger(), "RGB publisher created: %s (%dx%d)",
+                    rgb_topic.c_str(), rgb_size.width, rgb_size.height);
+      }
+      else
+      {
+        RCLCPP_INFO(get_logger(), "No cam2 in calibration — RGB camera_info not published");
+      }
+
       left_info_pub_ = create_publisher<sensor_msgs::msg::CameraInfo>(left_topic, qos);
       right_info_pub_ = create_publisher<sensor_msgs::msg::CameraInfo>(right_topic, qos);
 
       RCLCPP_INFO(get_logger(), "Publishers created: %s, %s", left_topic.c_str(), right_topic.c_str());
 
       // Create publishing timer
-      int period_ms = std::max(1, 1000 / hz);
+      const int period_ms = std::max(1, 1000 / hz);
       publish_timer_ = create_wall_timer(
           std::chrono::milliseconds(period_ms),
           std::bind(&CalibrationPublisherNode::publishCameraInfo, this));
@@ -357,12 +492,17 @@ namespace basalt
     right_info_msg_.header.stamp = now;
     left_info_pub_->publish(left_info_msg_);
     right_info_pub_->publish(right_info_msg_);
+    if (rgb_info_pub_)
+    {
+      rgb_info_msg_.header.stamp = now;
+      rgb_info_pub_->publish(rgb_info_msg_);
+    }
   }
 
   void CalibrationPublisherNode::cameraToKD(const GenericCamera<double> &cam,
                                             cv::Mat &K,
                                             cv::Mat &D,
-                                            const cv::Size &image_size)
+                                            const cv::Size & /* image_size */)
   {
     K = cv::Mat::eye(3, 3, CV_64F);
     D = cv::Mat::zeros(1, 8, CV_64F);

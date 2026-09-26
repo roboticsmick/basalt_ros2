@@ -55,6 +55,12 @@ struct VioConfig {
   int optical_flow_skip_frames;
   int optical_flow_max_features;
   int optical_flow_fast_threshold;
+  /// Initial horizontal disparity, in pixels, used to seed the stereo LK search.
+  /// 0 disables seeding, which is the pre-stage-5 behaviour.
+  /// Deliberately absent from serialize(): cereal throws on a missing NVP, so adding
+  /// it there would break every config file written before this member existed. It is
+  /// read by loadOptionalJSONKeys() and by loadFromYAML(), and save() does not emit it.
+  double optical_flow_stereo_seed_disparity;
 
   LinearizationType vio_linearization_type;
   bool vio_sqrt_marg;
@@ -111,6 +117,11 @@ struct VioConfig {
 
  private:
   void loadFromYAML(const std::string& filename);
+
+  /// @brief Read config keys that postdate the cereal JSON schema.
+  /// @param[in] filename Path to the JSON config file already loaded by cereal.
+  /// Never throws: a file that will not parse has already failed the cereal pass.
+  void loadOptionalJSONKeys(const std::string& filename);
 };
 
 }  // namespace basalt

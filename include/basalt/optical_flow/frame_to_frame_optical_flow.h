@@ -100,7 +100,9 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
       input_queue.pop(input_ptr);
 
       if (!input_ptr.get()) {
-        if (output_queue) output_queue->push(nullptr);
+        // WHY: the terminator must reach the estimator or its vision thread
+        // never leaves its blocking pop, so this push retries a full queue.
+        pushOutput(nullptr, kTerminatorRetryMs);
         break;
       }
 
@@ -171,8 +173,11 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
       filterPoints();
     }
 
-    if (output_queue && frame_counter % config.optical_flow_skip_frames == 0) {
-      output_queue->push(transforms);
+    if (frame_counter % config.optical_flow_skip_frames == 0) {
+      // WHY: B4. The consumer queue belongs to the VIO estimator, which is
+      // destroyed on every reset. pushOutput() holds the detach lock across
+      // the test and the push so the queue cannot die between them.
+      pushOutput(transforms);
     }
 
     frame_counter++;

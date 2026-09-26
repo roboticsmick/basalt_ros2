@@ -105,7 +105,10 @@ class PatchOpticalFlow : public OpticalFlowBase {
       input_queue.pop(input_ptr);
 
       if (!input_ptr.get()) {
-        output_queue->push(nullptr);
+        // WHY: the terminator must reach the estimator or its vision thread
+        // never leaves its blocking pop, so this push retries a full queue.
+        // This site also dereferenced output_queue with no null check.
+        pushOutput(nullptr, kTerminatorRetryMs);
         break;
       }
 
@@ -167,8 +170,9 @@ class PatchOpticalFlow : public OpticalFlowBase {
       filterPoints();
     }
 
-    if (output_queue && frame_counter % config.optical_flow_skip_frames == 0) {
-      output_queue->push(transforms);
+    if (frame_counter % config.optical_flow_skip_frames == 0) {
+      // WHY: B4. See FrameToFrameOpticalFlow::processFrame.
+      pushOutput(transforms);
     }
     frame_counter++;
   }

@@ -161,8 +161,28 @@ void SqrtKeypointVioEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg_,
         calib.dicrete_time_accel_noise_std().array().square();
     const Vec3 gyro_cov = calib.dicrete_time_gyro_noise_std().array().square();
 
+    // WHY: B3. A null from popFromImuDataQueue() is the teardown terminator,
+    // not a fault. Several paths below leave the loop on it, and every one of
+    // them has to publish the downstream terminators and set `finished`, or
+    // the node's teardown waits out its full drain timeout before joining.
+    auto finish = [&] {
+      if (out_vis_queue) out_vis_queue->push(nullptr);
+      if (out_marg_queue) out_marg_queue->push(nullptr);
+      if (out_state_queue) out_state_queue->push(nullptr);
+      finished = true;
+      std::cout << "Finished VIOFilter " << std::endl;
+    };
+
     typename ImuData<Scalar>::Ptr data = popFromImuDataQueue();
-    BASALT_ASSERT_MSG(data, "first IMU measurment is nullptr");
+
+    // WHY: B3. This was BASALT_ASSERT_MSG(data, ...), which aborts in Release
+    // builds too. The estimator can be destroyed before its first IMU sample
+    // arrives, and teardown pushes the null terminator, so that assert fired
+    // on an ordinary shutdown.
+    if (!data) {
+      finish();
+      return;
+    }
 
     data->accel = calib.calib_accel_bias.getCalibrated(data->accel);
     data->gyro = calib.calib_gyro_bias.getCalibrated(data->gyro);
@@ -189,6 +209,13 @@ void SqrtKeypointVioEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg_,
           data->accel = calib.calib_accel_bias.getCalibrated(data->accel);
           data->gyro = calib.calib_gyro_bias.getCalibrated(data->gyro);
           // std::cout << "Skipping IMU data.." << std::endl;
+        }
+
+        // WHY: B3. The `if (!data) break` inside the loop above leaves data
+        // null on teardown, and data->accel below dereferenced it.
+        if (!data) {
+          finish();
+          return;
         }
 
         Vec3 vel_w_i_init;
@@ -239,12 +266,26 @@ void SqrtKeypointVioEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg_,
           data->gyro = calib.calib_gyro_bias.getCalibrated(data->gyro);
         }
 
+        // WHY: B3. The break above leaves data null; the loop below
+        // dereferenced it in its own condition.
+        if (!data) {
+          finish();
+          return;
+        }
+
         while (data->t_ns <= curr_frame->t_ns) {
           meas->integrate(*data, accel_cov, gyro_cov);
           data = popFromImuDataQueue();
           if (!data) break;
           data->accel = calib.calib_accel_bias.getCalibrated(data->accel);
           data->gyro = calib.calib_gyro_bias.getCalibrated(data->gyro);
+        }
+
+        // WHY: B3. Without this, a null from the integrate loop above survived
+        // into the next iteration, where the catch-up loop dereferenced it.
+        if (!data) {
+          finish();
+          return;
         }
 
         if (meas->get_start_t_ns() + meas->get_dt_ns() < curr_frame->t_ns) {
@@ -260,13 +301,7 @@ void SqrtKeypointVioEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg_,
       prev_frame = curr_frame;
     }
 
-    if (out_vis_queue) out_vis_queue->push(nullptr);
-    if (out_marg_queue) out_marg_queue->push(nullptr);
-    if (out_state_queue) out_state_queue->push(nullptr);
-
-    finished = true;
-
-    std::cout << "Finished VIOFilter " << std::endl;
+    finish();
   };
 
   processing_thread.reset(new std::thread(proc_func));

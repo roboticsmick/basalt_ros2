@@ -34,6 +34,10 @@ class RosCameraDevice : public CameraInterface {
   void stop();
   void flushBuffers();
   std::string getFrameId() const;
+  /// @brief Not implemented: deriving a calibration from CameraInfo is unsupported.
+  /// @return Never returns.
+  /// @throws std::runtime_error always. It previously returned a default-constructed
+  /// Calibration, which callers used as though it were real (finding B2).
   basalt::Calibration<double> exportCalibration();
 
   // Queue for optical flow input (used by node)
@@ -45,6 +49,7 @@ class RosCameraDevice : public CameraInterface {
   std::string right_topic_;
   std::mutex buffer_mutex_;
   std::deque<std::pair<uint64_t, std::unique_ptr<std::vector<ManagedImage<uint16_t>>>>> image_buffer_;
+  uint64_t last_image_t_ns_{0};  ///< guarded by buffer_mutex_; 0 means no frame seen yet
   std::string frame_id_;
   bool is_running_ = false;
 

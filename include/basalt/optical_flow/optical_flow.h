@@ -34,7 +34,12 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <memory>
+#include <mutex>
+#include <thread>
 
 #include <Eigen/Geometry>
 
@@ -74,10 +79,78 @@ class OpticalFlowBase {
  public:
   using Ptr = std::shared_ptr<OpticalFlowBase>;
 
+  using OutputQueue = tbb::concurrent_bounded_queue<OpticalFlowResult::Ptr>;
+
+  virtual ~OpticalFlowBase() = default;
+
   tbb::concurrent_bounded_queue<OpticalFlowInput::Ptr> input_queue;
-  tbb::concurrent_bounded_queue<OpticalFlowResult::Ptr>* output_queue = nullptr;
+
+  /// @brief Attach or detach the consumer queue for tracked frames.
+  ///
+  /// WHY: the consumer queue lives inside the VIO estimator, which is destroyed
+  /// and rebuilt on every reset while the optical-flow thread keeps running. A
+  /// bare pointer let that thread test the pointer and then push through it
+  /// after the estimator had already gone. Passing nullptr here returns only
+  /// once any in-flight push has returned, so the caller may then destroy the
+  /// queue safely.
+  ///
+  /// @param queue Consumer queue, or nullptr to detach.
+  void setOutputQueue(OutputQueue* queue) {
+    std::lock_guard<std::mutex> lock(output_queue_mutex_);
+    output_queue_ = queue;
+  }
+
+  /// @brief Hand a result to the consumer queue, if one is attached.
+  ///
+  /// The push is non-blocking so the lock is never held across a wait: a
+  /// blocking push into a full queue would stall this thread with the lock
+  /// held and deadlock setOutputQueue(nullptr) during teardown. A full queue
+  /// means the estimator is behind, so the frame is dropped rather than
+  /// buffered.
+  ///
+  /// @param[in] result   Result to hand over.
+  /// @param[in] retry_ms  Upper bound in milliseconds on how long to keep
+  ///                      retrying a full queue; 0 means try exactly once and
+  ///                      never sleep.
+  /// @return true if the consumer took the result, false if no consumer is
+  ///         attached or the queue stayed full for the whole retry budget.
+  /// @post   droppedOutputCount() has grown by one if this returned false
+  ///         while a consumer was attached.
+  bool pushOutput(const OpticalFlowResult::Ptr& result, int retry_ms = 0) {
+    for (int attempt = 0; attempt <= retry_ms; ++attempt) {
+      {
+        std::lock_guard<std::mutex> lock(output_queue_mutex_);
+        if (output_queue_ == nullptr) return false;
+        if (output_queue_->try_push(result)) return true;
+      }
+      // The sleep belongs between attempts, not after the last one: with the
+      // default retry_ms of 0 this is the hot path and must not block.
+      if (attempt == retry_ms) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    dropped_output_count_.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+
+  /// @brief Number of results dropped because the consumer queue stayed full.
+  ///
+  /// A silent drop degrades the estimate exactly when the machine is already
+  /// overloaded, so the node publishes this alongside the keypoint statistics.
+  uint64_t droppedOutputCount() const {
+    return dropped_output_count_.load(std::memory_order_relaxed);
+  }
 
   Eigen::MatrixXf patch_coord;
+
+ protected:
+  /// Milliseconds pushOutput() keeps retrying a full consumer queue when it is
+  /// handing over the shutdown terminator, which must not be dropped.
+  static constexpr int kTerminatorRetryMs = 100;
+
+ private:
+  mutable std::mutex output_queue_mutex_;
+  OutputQueue* output_queue_ = nullptr;
+  std::atomic<uint64_t> dropped_output_count_{0};
 };
 
 class OpticalFlowFactory {

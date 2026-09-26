@@ -170,6 +170,19 @@ void detectKeypoints(
   kd.corner_angles.clear();
   kd.corner_descriptors.clear();
 
+  // WHY: PATCH_SIZE is the configured detection grid size and is used as a divisor
+  // below. A value of 0 divides by zero, and any value larger than a dimension makes
+  // img_raw.w / PATCH_SIZE evaluate to 0, so the 0 - 1 wraps size_t to SIZE_MAX and
+  // the cell loop walks SubImage() far past the buffer (finding B1). Clamping the
+  // config value alone is not enough: the multiscale tracker detects on pyramid
+  // levels, so the smallest image this sees is the configured resolution shifted
+  // right by optical_flow_levels - 1. Guard at the fault site, where every caller
+  // and every level is covered.
+  if (PATCH_SIZE < 1 || img_raw.w < static_cast<size_t>(PATCH_SIZE) ||
+      img_raw.h < static_cast<size_t>(PATCH_SIZE)) {
+    return;
+  }
+
   const size_t x_start = (img_raw.w % PATCH_SIZE) / 2;
   const size_t x_stop = x_start + PATCH_SIZE * (img_raw.w / PATCH_SIZE - 1);
 

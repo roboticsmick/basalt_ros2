@@ -35,6 +35,7 @@
  */
 
 #include <basalt/device/ros_imu.h>
+#include <cinttypes>
 
 namespace basalt
 {
@@ -120,7 +121,8 @@ namespace basalt
     if (last_received_t_ns_ > 0 && t_ns <= last_received_t_ns_)
     {
       RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
-                           "IMU out-of-order: t=%lu <= last=%lu — dropping", t_ns, last_received_t_ns_);
+                           "IMU out-of-order: t=%" PRIu64 " <= last=%" PRIu64 " — dropping",
+                           t_ns, last_received_t_ns_);
       return;
     }
     last_received_t_ns_ = t_ns;

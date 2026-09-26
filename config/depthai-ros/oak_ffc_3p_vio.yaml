@@ -46,7 +46,6 @@
       i_width: 640
       i_height: 400
       i_synced: true                 # Synced with RIGHT only (via stereo node)
-      i_image_transport_type: raw
 
       # === EXPOSURE ===
       r_set_man_exposure: false
@@ -60,7 +59,6 @@
       i_width: 640
       i_height: 400
       i_synced: true                 # Synced with left only (via stereo node)
-      i_image_transport_type: raw
 
       # === EXPOSURE ===
       r_set_man_exposure: false
@@ -80,23 +78,50 @@
       i_width: 3840
       i_height: 2160
       i_synced: false                # KEY: NOT synced with stereo! Prevents frame stall
-      i_enable_jpeg: true
-      i_mjpeg_quality: 90
-      i_format: "MJPEG"
-      # i_image_transport_type: raw
+      # === COMPRESSION ===
+      # On-device MJPEG. Uncompressed 4K BGR is ~25 MB/frame, ~50 MB/s at 2 fps,
+      # which was too much for both the USB link and the storage budget.
+      # NOTE: i_low_bandwidth encodes on the DEVICE, so it cuts USB bandwidth as
+      # well as file size. The image_transport compressed plugin only compresses
+      # on the host, which saves storage but not link bandwidth.
+      # Profile is an int enum: 0=H264_BASELINE 1=H264_HIGH 2=H264_MAIN 3=H265_MAIN 4=MJPEG
+      i_low_bandwidth: true
+      i_low_bandwidth_profile: 4
+      i_low_bandwidth_quality: 97    # 97 for survey work. Drop toward 90 if still too large.
+      i_publish_compressed: true     # Publishes /oak/rgb/image_raw/compressed only, no raw topic.
+
+      # === TONE (requires the camera-tone-controls patch) ===
+      r_set_contrast: true
+      r_contrast: -3                 # Flatter curve, keeps both ends. Grade on the host.
+      r_set_saturation: true
+      r_saturation: -2               # Reduces clipping in the dominant green and blue channels.
+      r_set_brightness: false
+      r_brightness: 0
+      r_set_ae_compensation: true
+      r_ae_compensation: -1          # Bias the AE target down to protect highlights.
+      r_ae_lock: false               # Set true once exposure settles, for a consistent transect.
 
       # === IMAGE QUALITY ===
       r_set_sharpness: true
-      r_sharpness: 1
+      r_sharpness: 0                 # Was 1. Overshoot was clipping bright edges.
       r_set_luma_denoise: true
-      r_luma_denoise: 3
+      r_luma_denoise: 0              # Was 3. This was removing the shadow texture.
       r_set_chroma_denoise: true
-      r_chroma_denoise: 2
+      r_chroma_denoise: 1            # Was 2.
+
+      # === WHITE BALANCE ===
+      r_set_man_whitebalance: true
+      r_whitebalance: 5500           # Fixed, so texture blending does not seam. Tune on a grey target.
 
       # === EXPOSURE ===
       r_set_man_exposure: false
       r_set_auto_exposure_limit: true
-      r_auto_exposure_limit: 6000
+      r_auto_exposure_limit: 6000    # 6 ms, motion blur cap. Raise to 10000 if light allows.
+      r_set_auto_exp_region: true
+      r_auto_exp_region_start_x: 960
+      r_auto_exp_region_start_y: 540
+      r_auto_exp_region_width: 1920
+      r_auto_exp_region_height: 1080
 
     # ===================================================================
     # === IMU (INDEPENDENT) ===

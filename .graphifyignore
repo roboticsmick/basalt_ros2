@@ -1,0 +1,8 @@
+# Vendored third-party sources — not part of this package's API surface.
+thirdparty/
+include/cereal/
+include/magic_enum/
+data/
+devel/
+build/
+graphify-out/

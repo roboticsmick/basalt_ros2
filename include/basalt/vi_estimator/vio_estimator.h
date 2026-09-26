@@ -73,6 +73,10 @@ class VioEstimatorBase {
     finished = false;
   }
 
+  /// Upper bound on items removed per drain call. Comfortably above the
+  /// capacity of either input queue (10 vision, 300 IMU).
+  static constexpr int kDrainBound = 512;
+
   std::atomic<int64_t> last_processed_t_ns;
   std::atomic<bool> finished;
 
@@ -95,17 +99,19 @@ class VioEstimatorBase {
 
   virtual void maybe_join() = 0;
 
+  /// @brief Empty both input queues.
+  ///
+  /// WHY: this was `while (!q.empty()) q.pop(d);`. pop() on a
+  /// tbb::concurrent_bounded_queue blocks, and empty() is only a hint, so a
+  /// caller racing the estimator's own thread for the last item could lose and
+  /// block for ever with no producer left to wake it. try_pop() cannot, and
+  /// the loop is bounded by the queue capacity rather than by emptiness.
   virtual inline void drain_input_queues() {
-    // Input threads should abort when vio is finished, but might be stuck in
-    // full push to full queue. So this can help to drain queues after joining
-    // the processing thread.
-    while (!imu_data_queue.empty()) {
-      ImuData<double>::Ptr d;
-      imu_data_queue.pop(d);
+    ImuData<double>::Ptr imu_item;
+    for (int i = 0; i < kDrainBound && imu_data_queue.try_pop(imu_item); ++i) {
     }
-    while (!vision_data_queue.empty()) {
-      OpticalFlowResult::Ptr d;
-      vision_data_queue.pop(d);
+    OpticalFlowResult::Ptr vision_item;
+    for (int i = 0; i < kDrainBound && vision_data_queue.try_pop(vision_item); ++i) {
     }
   }
 
