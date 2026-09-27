@@ -1,12 +1,14 @@
 # basalt_ros2
 
-ROS2 Jazzy VIO node and ROS2 MCAP camera and IMU calibration built on [Basalt](https://gitlab.com/VladyslavUsenko/basalt) by Vladyslav Usenko et al. and a basalt_ros ROS1 library by [Matthew Tavatgis](https://github.com/Matt-Tav/), targeting Luxonis OAK-FFC-3P (IMX577 RGB camera, dual OAK-FFC-OV9282-M12 global shutter mono cameras + BNO086 IMU). Tested on Raspberry Pi 5 16GB with depthai-ros V3 Jazzy build.
+ROS2 Jazzy VIO node and ROS2 MCAP camera and IMU calibration built on [Basalt](https://gitlab.com/VladyslavUsenko/basalt) by Vladyslav Usenko et al. and a basalt_ros ROS1 library by [Matthew Tavatgis](https://github.com/Matt-Tav/). The node itself is camera and IMU agnostic: it subscribes to `sensor_msgs/Image` pairs and a `sensor_msgs/Imu` topic, so any driver that publishes those message types can drive it. Every worked example in this README uses a Luxonis OAK-FFC-3P (IMX577 RGB camera, dual OAK-FFC-OV9282-M12 global shutter mono cameras, BNO086 IMU) because that is the only rig this package has actually been tested on. Section 3.1 covers porting to other hardware.
 
 ![Foxglove Basalt ROS2](assets/Foxglove_Basalt_ROS2.png)
 
 ---
 
 ## 1. Installation
+
+The steps below install the OAK-FFC-3P example stack: depthai-core, depthai-ros and basalt_ros2. If your camera driver is not DepthAI, skip 1.2's depthai-core and depthai-ros clones and install your own driver instead, then continue from 1.3 with `basalt_ros2` in your workspace.
 
 ### 1.1 Prerequisites
 
@@ -24,7 +26,7 @@ sudo apt-get update && sudo apt-get -y install --no-install-recommends \
   python3-colcon-common-extensions zip unzip tar
 ```
 
-Set USB rules for OAK cameras:
+Set USB rules for OAK cameras. Skip this if your camera is not a Luxonis device:
 
 ```bash
 echo 'SUBSYSTEM=="usb", ATTRS{idVendor}=="03e7", MODE="0666"' | \
@@ -34,22 +36,31 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 
 ### 1.2 Clone Repositories
 
+The ROS package names published by depthai-ros carry a `_v3` suffix on Humble and Jazzy, for example `depthai_ros_driver_v3`. From Kilted onwards v3 is the default and the names are unsuffixed. The suffix applies only to the built ROS package name, not to the source directory: the checkout below still lives at `src/depthai-ros/depthai_ros_driver/`, and any config path you write keeps that unsuffixed spelling even though the `ros2 launch` package name you invoke it with carries `_v3`. This is the most common cause of a "package not found" error when following older instructions.
+
 ```bash
 cd $DEV_HOME/orca_ws/src
 
-# depthai-core — required by depthai-ros
+# depthai-core - required by depthai-ros. Verified branch for this workspace: v3_jazzy.
 git clone https://github.com/luxonis/depthai-core.git
 cd depthai-core
+git checkout v3_jazzy
 git submodule update --init --recursive
 cd ..
 
-# depthai-ros (v3-jazzy) — OAK camera driver
-git clone https://github.com/luxonis/depthai-ros.git
-cd depthai-ros && git checkout v3-jazzy && cd ..
+# depthai-ros - OAK camera driver. This workspace runs a fork with local driver
+# changes, on branch jazzy-v3. Upstream luxonis/depthai-ros on branch v3-jazzy also
+# works if you only need the stock driver.
+git clone https://github.com/roboticsmick/depthai-ros.git
+cd depthai-ros && git checkout jazzy-v3 && cd ..
 
-# basalt_ros2 — this package
+# basalt_ros2 - this package
 git clone https://github.com/roboticsmick/basalt_ros2.git
 ```
+
+For a distro other than Jazzy, depthai's own build guide maps branches as follows: Humble uses `v3-humble` for both `depthai-core` and `depthai-ros`; Jazzy uses `v3-jazzy` for both; Kilted uses `main` for `depthai-core` and `kilted` for `depthai-ros`. The branch names actually checked out on this machine, `v3_jazzy` and `jazzy-v3`, differ in spelling from that upstream convention, so check the branch you clone rather than assuming it matches the guide.
+
+If your camera driver is not DepthAI, skip this block entirely and clone your own driver's repository instead.
 
 ### 1.3 Install ROS Dependencies
 
@@ -64,11 +75,11 @@ rosdep install --from-paths src --ignore-src -r -y
 
 > Always run `colcon build` from `orca_ws/`, not `src/`.
 
-`-DBASALT_INSTANTIATIONS_FLOAT=ON` is required for basalt_ros2 — enables float optical flow templates not compiled upstream, and the float VIO estimator (faster on ARM NEON).
+`-DBASALT_INSTANTIATIONS_FLOAT=ON` is required for basalt_ros2. It enables float optical flow templates not compiled upstream, and the float VIO estimator (faster on ARM NEON).
 
-Calibration tools (`basalt_calibrate`, `basalt_calibrate_imu`) are built by default. They require **Pangolin** (vendored in `thirdparty/`) — an OpenGL GUI library that renders the interactive calibration windows.
+Calibration tools (`basalt_calibrate`, `basalt_calibrate_imu`) are built by default. They require **Pangolin** (vendored in `thirdparty/`), an OpenGL GUI library that renders the interactive calibration windows.
 
-**Step 1 — Build depthai-ros and dependencies:**
+**Step 1 - Build the camera driver and dependencies.** For the OAK-FFC-3P example, this is depthai-ros:
 
 ```bash
 cd $DEV_HOME/orca_ws
@@ -77,9 +88,9 @@ rosdep install --from-paths src --ignore-src -r -y
 MAKEFLAGS="-j1 -l1" colcon build --symlink-install --executor sequential
 ```
 
-> `-j1 -l1 --executor sequential` keeps RAM usage safe on Raspberry Pi 5. Pangolin's link step is heavy — parallel builds can OOM with 16 GB.
+> `-j1 -l1 --executor sequential` keeps RAM usage safe on Raspberry Pi 5. Pangolin's link step is heavy, and parallel builds can OOM with 16 GB.
 
-**Step 2 — Build basalt_ros2** (after depthai is installed):
+**Step 2 - Build basalt_ros2** (after your camera driver is installed):
 
 ```bash
 cd $DEV_HOME/orca_ws
@@ -104,7 +115,7 @@ echo "source $DEV_HOME/orca_ws/install/setup.bash" >> ~/.bashrc
 
 ## 2. Calibration
 
-Calibration must be done before running the VIO node. Results are saved to `src/basalt_ros2/config/calibration/`.
+Calibration must be done before running the VIO node, regardless of which camera and IMU you use. Results are saved to `src/basalt_ros2/config/calibration/`. This section's recording commands use the OAK-FFC-3P driver as the worked example. Substitute your own driver's launch command and topic names if you are on different hardware, then follow the rest of the section unchanged.
 
 ### 2.1 Overview
 
@@ -114,7 +125,7 @@ Recording: Stereo + IMU (30 fps, oak_ffc_3p_stereo_imu_calibration.yaml)
   └── Step 2: IMU calibration            → config/calibration/calibration.json + .yaml (updated)
 ```
 
-Both steps use the same recording and the same `--result-path`. The `--output-format yaml` flag writes both JSON (needed internally by Step 2) and YAML (recommended for editing — supports comments).
+Both steps use the same recording and the same `--result-path`. The `--output-format yaml` flag writes both JSON (needed internally by Step 2) and YAML (recommended for editing, since it supports comments).
 
 ### 2.2 AprilGrid Config
 
@@ -132,40 +143,40 @@ cat > $DEV_HOME/basalt_calibration/aprilgrid.json << 'EOF'
 EOF
 ```
 
-`tagSpacing` is a ratio (gap / tagSize), not an absolute distance. 1% measurement error ≈ 1–2 px reprojection error.
+`tagSpacing` is a ratio (gap / tagSize), not an absolute distance. 1% measurement error is about 1-2 px reprojection error.
 
 ### 2.3 Record Calibration Data
 
-Lay the **AprilGrid flat on the ground** and **move the camera rig above it, facing straight down**, through the motion pattern below (60–90 seconds per recording). Use 30 fps stereo-only config.
+Lay the **AprilGrid flat on the ground** and **move the camera rig above it, facing straight down**, through the motion pattern below (60-90 seconds per recording). Use 30 fps stereo-only config.
 
 #### Motion technique
 
 Good convergence needs two things at once, not one or the other:
 
-- **Viewpoint diversity** for the stereo step — enough angles and depths that the optimizer can separate focal length, distortion, and stereo baseline from each other, instead of them trading off against one another.
-- **IMU excitation** for the IMU-camera step — real angular velocity and linear acceleration on every axis, so the optimizer can observe gyro/accel bias, scale, and the IMU-camera time offset. A slow smooth drift across the board is enough for the stereo step but not the IMU step.
+- **Viewpoint diversity** for the stereo step. Enough angles and depths that the optimizer can separate focal length, distortion, and stereo baseline from each other, instead of them trading off against one another.
+- **IMU excitation** for the IMU-camera step. Real angular velocity and linear acceleration on every axis, so the optimizer can observe gyro/accel bias, scale, and the IMU-camera time offset. A slow smooth drift across the board is enough for the stereo step but not the IMU step.
 
 Cover all of the following in a single continuous recording:
 
-1. **Full field of view.** Sweep the board corner to corner across the frame, not just through the center. Corner rays anchor the distortion model — if the board never reaches the frame edges, the outer distortion coefficients are extrapolated, not observed, and it shows up as edge warp later during VIO.
+1. **Full field of view.** Sweep the board corner to corner across the frame, not just through the center. Corner rays anchor the distortion model. If the board never reaches the frame edges, the outer distortion coefficients are extrapolated, not observed, and it shows up as edge warp later during VIO.
 2. **Close and far.** Repeat the motion both close (board fills most of the frame) and far (board is a small fraction of it). Without that depth range, focal length and stereo baseline scale trade off against each other and the fit can look fine on the calibration residuals while still being wrong.
-3. **Arcs** — tilt the rig through the two arcs below, keeping the board centered in view the whole time. This excites the IMU's angular rate on both horizontal axes and gives the tilted viewpoints that separate focal length from distortion.
+3. **Arcs.** Tilt the rig through the two arcs below, keeping the board centered in view the whole time. This excites the IMU's angular rate on both horizontal axes and gives the tilted viewpoints that separate focal length from distortion.
 
    ![Arc motion, east to west](assets/1_arc_east_west.png)
    ![Arc motion, north to south](assets/2_arc_north_south.png)
 
-4. **Translations** — glide the rig in the two straight lines below, optical axis pointed straight down throughout. This excites the IMU's linear acceleration on the horizontal axes and gives clean parallel-plane views for the stereo baseline.
+4. **Translations.** Glide the rig in the two straight lines below, optical axis pointed straight down throughout. This excites the IMU's linear acceleration on the horizontal axes and gives clean parallel-plane views for the stereo baseline.
 
    ![Translation, east to west](assets/3_translate_east_west.png)
    ![Translation, north to south](assets/4_translate_north_south.png)
 
-5. **Yaw spins** — rotate the rig in place directly over the board, clockwise then anticlockwise. This excites the IMU's yaw gyro axis and the IMU-camera time offset, the pair most likely to go unobserved if the recording is only arcs and translations.
+5. **Yaw spins.** Rotate the rig in place directly over the board, clockwise then anticlockwise. This excites the IMU's yaw gyro axis and the IMU-camera time offset, the pair most likely to go unobserved if the recording is only arcs and translations.
 
    ![Yaw spin, both directions](assets/5_yaw_rotation.png)
 
-Keep the motion brisk and continuous rather than fast and jerky — jerky motion adds motion blur and dropped AprilTag detections without adding any extra IMU information.
+Keep the motion brisk and continuous rather than fast and jerky. Jerky motion adds motion blur and dropped AprilTag detections without adding any extra IMU information.
 
-**Terminal 1 — Camera driver:**
+**Terminal 1 - Camera driver (OAK-FFC-3P example):**
 
 ```bash
 cd $DEV_HOME/orca_ws
@@ -175,7 +186,7 @@ ros2 launch depthai_ros_driver_v3 driver.launch.py \
   camera_model:=OAK-FFC-3P
 ```
 
-**Terminal 2 — Record:**
+**Terminal 2 - Record:**
 
 ```bash
 mkdir -p $DEV_HOME/basalt_calibration
@@ -188,7 +199,7 @@ ros2 bag record -o $DEV_HOME/basalt_calibration/stereo_imu_calibration_record_cb
 
 Stop the recording, then do a second record with the stereo and colour cameras.
 
-**Terminal 1 — Camera driver:**
+**Terminal 1 - Camera driver (OAK-FFC-3P example):**
 
 ```bash
 cd $DEV_HOME/orca_ws
@@ -198,7 +209,7 @@ ros2 launch depthai_ros_driver_v3 driver.launch.py \
   camera_model:=OAK-FFC-3P
 ```
 
-**Terminal 2 — Record:**
+**Terminal 2 - Record:**
 
 ```bash
 cd $DEV_HOME/basalt_calibration
@@ -208,6 +219,8 @@ ros2 bag record -o $DEV_HOME/basalt_calibration/stereo_rgb_calibration_record_cb
   /oak/rgb/image_raw \
   /oak/right/image_raw
 ```
+
+If you are recording from a non-OAK camera, replace the launch command with your own driver's and the topic names above with your own left, right and (if present) colour image topics. Everything from Step 1 onward is hardware-independent.
 
 ### 2.4 Step 1: Stereo Camera Calibration and RGB cameras
 
@@ -226,10 +239,10 @@ cd $DEV_HOME/orca_ws/build/basalt_ros2
 
 **GUI sequence:**
 
-1. Wait for corner detection
-2. `init_cam_intr` → `init_cam_poses` → `init_cam_extr` → `init_opt`
-3. Enable `opt_until_converge` → wait for convergence
-4. `save_calib`
+1. Wait for corner detection.
+2. `init_cam_intr` → `init_cam_poses` → `init_cam_extr` → `init_opt`.
+3. Enable `opt_until_converge` → wait for convergence.
+4. `save_calib`.
 
 Good calibration: mean reprojection error < 1.0 px (ideal < 0.5 px).
 
@@ -264,36 +277,33 @@ cd $DEV_HOME/orca_ws/build/basalt_ros2
   --output-format yaml
 ```
 
-**IMU noise parameters** (Basalt continuous-time model — do not copy Kalibr values directly):
+**IMU noise parameters** (Basalt continuous-time model, do not copy Kalibr values directly). Use the OAK-FFC-3P row if you are following the worked example; otherwise use your own IMU's datasheet noise densities, or the BMI160 row as a generic reference point:
 
 | IMU | `--gyro-noise-std` | `--accel-noise-std` | `--gyro-bias-std` | `--accel-bias-std` |
 | --- | --- | --- | --- | --- |
 | BNO086 (OAK-FFC-3P) | 0.0005 | 0.02 | 0.0001 | 0.001 |
 | BMI160 (TUM-VI/EuRoC) | 0.000282 | 0.016 | 0.0001 | 0.001 |
 
-> Do not set `gyro-noise-std` above 0.002 — it de-weights gyroscope measurements and prevents rotation constraints.
+> Do not set `gyro-noise-std` above 0.002. It de-weights gyroscope measurements and prevents rotation constraints.
 
 **GUI sequence:**
 
-1. `load_dataset` → `detect_corners` → `init_cam_poses` → `init_cam_imu` → `init_opt`
-2. Enable `opt_until_converge` → wait
-3. Optionally enable `opt_cam_time_offset` and `opt_imu_scale`
-4. `save_calib`
+1. `load_dataset` → `detect_corners` → `init_cam_poses` → `init_cam_imu` → `init_opt`.
+2. Enable `opt_until_converge` → wait.
+3. Optionally enable `opt_cam_time_offset` and `opt_imu_scale`.
+4. `save_calib`.
 
 **Quality checks:**
 
-- g-vector norm ≈ 9.81 m/s²
-- Mean reprojection error < 2 px (ideal < 1 px)
-- Spline plots (solid) should follow raw IMU data (dashed)
+- G-vector norm should be about 9.81 m/s^2.
+- Mean reprojection error < 2 px (ideal < 1 px).
+- Spline plots (solid) should follow raw IMU data (dashed).
 
 ### 2.6 Step 3: Merge Calibrations and Generate Deployment Files
 
-Merges the stereo+IMU and 3-camera calibrations into a single combined file, and generates
-`camera_info_manager` YAMLs so depthai-ros publishes the Basalt-derived calibration instead
-of the EEPROM (which is stale on shipped robots).
+Merges the stereo+IMU and 3-camera calibrations into a single combined file, and generates `camera_info_manager` YAMLs so the camera driver publishes the Basalt-derived calibration instead of the device's own EEPROM calibration (which is stale on shipped robots). This step and the script below are written against the OAK-FFC-3P three-camera layout; a different camera count or layout needs the script adapted.
 
-Name the `--output-dir` after the robot ID, date, and camera rig so results are traceable.
-The four filenames inside are always fixed — the folder name is the label.
+Name the `--output-dir` after the robot ID, date, and camera rig so results are traceable. The four filenames inside are always fixed. The folder name is the label.
 
 ```bash
 python3 $DEV_HOME/orca_ws/src/basalt_ros2/scripts/generate_calibration_files.py \
@@ -302,7 +312,7 @@ python3 $DEV_HOME/orca_ws/src/basalt_ros2/scripts/generate_calibration_files.py 
   --output-dir $DEV_HOME/orca_ws/src/basalt_ros2/config/calibration/cb01_20260601_down_calibration
 ```
 
-Output folder convention: `<robot-id>_<YYYYMMDD>_<rig>_calibration`
+Output folder convention: `<robot-id>_<YYYYMMDD>_<rig>_calibration`.
 
 ```text
 config/calibration/
@@ -334,18 +344,11 @@ Camera info YAMLs (camera_info_manager format):
   rgb    config/calibration/cb01_20260601_down_calibration/rgb_camera_info.yaml    (1920x1080, rational_polynomial)
 ```
 
-The script computes `T_imu_rgb = T_imu_left * T_left_rgb` by chaining the left camera's
-IMU-frame pose (from stereo+IMU) with the left→RGB relative transform (from 3-camera calibration).
-All IMU parameters (biases, noise, time offset) come from the stereo+IMU calibration.
-The `camera_info_manager` YAMLs are loaded by depthai-ros at launch via `i_calibration_file`,
-replacing the EEPROM calibration (which is stale on shipped robots).
+The script computes `T_imu_rgb = T_imu_left * T_left_rgb` by chaining the left camera's IMU-frame pose (from stereo+IMU) with the left-to-RGB relative transform (from 3-camera calibration). All IMU parameters (biases, noise, time offset) come from the stereo+IMU calibration. The `camera_info_manager` YAMLs are loaded by depthai-ros at launch via `i_calibration_file`, replacing the EEPROM calibration (which is stale on shipped robots).
 
 ### 2.7 Deploy and Verify
 
-Copy the four files from the labeled results folder to the robot's active calibration directory,
-then back them up to the fallback location. The launch stack tries `calibration/down/` first and
-falls back to `CoralBot-Config/cameras/` automatically — EEPROM is never used (it is stale
-on shipped robots).
+Copy the four files from the labeled results folder to the robot's active calibration directory, then back them up to the fallback location. The launch stack tries `calibration/down/` first and falls back to `CoralBot-Config/cameras/` automatically. EEPROM is never used, since it is stale on shipped robots.
 
 ```bash
 # Deploy to active calibration directory
@@ -375,13 +378,13 @@ ros2 topic echo /oak/left/camera_info --once
 # d: (8 values matching basalt_calibration.yaml cam0 k1..k6)
 ```
 
-The VIO node detects format by file extension — pass either path to `calib_path`.
+The VIO node detects format by file extension. Pass either path to `calib_path`.
 
 ---
 
 ## 3. Running
 
-**Terminal 1 — Camera driver:**
+**Terminal 1 - Camera driver (OAK-FFC-3P example):**
 
 ```bash
 cd $DEV_HOME/orca_ws
@@ -391,7 +394,7 @@ ros2 launch depthai_ros_driver_v3 driver.launch.py \
   camera_model:=OAK-FFC-3P
 ```
 
-**Terminal 2 — VIO node:**
+**Terminal 2 - VIO node:**
 
 ```bash
 cd $DEV_HOME/orca_ws
@@ -407,7 +410,7 @@ ros2 run basalt_ros2 visual_odometry_node \
   -p publish_images:=true
 ```
 
-**Terminal 3 — Foxglove visualisation:**
+**Terminal 3 - Foxglove visualisation:**
 
 ```bash
 cd $DEV_HOME/orca_ws
@@ -415,21 +418,23 @@ source /opt/ros/jazzy/setup.bash && source install/setup.bash
 ros2 launch foxglove_bridge foxglove_bridge_launch.xml
 ```
 
-After ~0.3 s of stable tracking, `/basalt_vio/status` publishes `data: true` and `/odometry` begins publishing valid poses.
+After about 0.3 s of stable tracking, `/basalt_vio/status` publishes `data: true` and `/odometry` begins publishing valid poses.
 
-### 3.1 Using other cameras / IMU
+If you are running a camera other than the OAK-FFC-3P, replace Terminal 1 with your own driver's launch command and skip straight to section 3.1 for the VIO node topic and encoding requirements.
 
-> **Disclaimer:** This package was built for fun in spare time using Luxonis OAK-FFC-3P hardware. Other camera/IMU setups are **not supported**. The information below is provided as a starting point only — I have no spare time to debug other hardware configurations and very shy.
+### 3.1 Porting to other cameras and IMUs
 
-Three things to change:
+The VIO node itself has no dependency on DepthAI or the OAK-FFC-3P. It subscribes to plain `sensor_msgs/Image` and `sensor_msgs/Imu` topics, so any driver publishing those message types on a synchronized stereo pair plus an IMU stream will work. This path is documented but only the OAK-FFC-3P rig above has actually been tested end to end, so treat the steps below as a starting point and expect to tune calibration and VIO parameters for your own sensor.
 
 **1. Your camera driver must publish these topics:**
 
 | Topic | Message type | Notes |
 |---|---|---|
-| Left stereo image | `sensor_msgs/Image` | Grayscale (`mono8` or `mono16`); time-synchronized with right |
-| Right stereo image | `sensor_msgs/Image` | Same resolution and encoding as left |
-| IMU | `sensor_msgs/Imu` | `linear_acceleration` + `angular_velocity` populated |
+| Left stereo image | `sensor_msgs/Image` | Time-synchronized with right. See supported encodings below. |
+| Right stereo image | `sensor_msgs/Image` | Same resolution and encoding as left. |
+| IMU | `sensor_msgs/Imu` | `linear_acceleration` and `angular_velocity` populated. |
+
+**Supported image encodings** (from `src/device/ros_camera.cpp`): `mono8`, `8UC1`, `mono16`, `16UC1`, `bgr8`, `rgb8`, `rgba8`, `bgra8`. Colour encodings are converted to grayscale internally before optical flow runs. Any other encoding is a fatal `Unsupported image encoding` error at the first frame.
 
 **2. Pass your topic names to the VIO node** (Terminal 2):
 
@@ -443,7 +448,9 @@ ros2 run basalt_ros2 visual_odometry_node \
   -p right_image_topic:=/your/right/image_raw
 ```
 
-**3. Run calibration for your hardware** — follow section 2 with your own recording. The output `calibration.yaml` format is identical. The only IMU-specific values are the noise/bias priors passed to `basalt_calibrate_imu` (see table in section 2.5 for reference values).
+**3. Run calibration for your hardware.** Follow section 2 with your own recording, substituting your own driver's launch command and topic names for the OAK-specific ones shown there. The output `calibration.yaml` format is identical regardless of camera. The only IMU-specific values are the noise/bias priors passed to `basalt_calibrate_imu`. Use your IMU datasheet's noise density figures, or start from the BMI160 reference row in section 2.5 and tune from there.
+
+**4. Camera info rescaling, if you use `CalibrationPublisherNode`.** Its optional `depthai_config_path` parameter reads a DepthAI driver YAML (`/oak` -> `ros__parameters` -> `left`/`right`/`rgb` -> `i_width`/`i_height`) to rescale calibrated intrinsics when the driver's output resolution differs from the resolution used during calibration. This schema is specific to depthai-ros. If your driver is not DepthAI, leave `depthai_config_path` empty; the node then publishes the calibration's own intrinsics unscaled, which is correct as long as you calibrated at the same resolution the driver outputs.
 
 ---
 
@@ -453,19 +460,21 @@ ros2 run basalt_ros2 visual_odometry_node \
 |---|---|---|---|
 | `/odometry` | `nav_msgs/Odometry` | Yes | Primary VIO output. Pose of `base_link` (left camera) in `odom` (world). Identity pose during startup/reset; valid pose+velocity once healthy. |
 | `/basalt_vio/status` | `std_msgs/Bool` | Yes | `true` = VIO healthy and publishing valid odometry. Gate navigation on this. |
-| `/basalt_vio/keypoint_ratio` | `std_msgs/Float32` | Yes | Ratio of VIO-confirmed 3D landmarks to optically-tracked 2D features in left camera [0–1]. Healthy ≥ 0.5; warns below 0.2. |
+| `/basalt_vio/keypoint_ratio` | `std_msgs/Float32` | Yes | Ratio of VIO-confirmed 3D landmarks to optically-tracked 2D features in left camera [0-1]. Healthy >= 0.5; warns below 0.2. |
 | `/basalt_vio/keypoint_stats` | `basalt_ros2/KeypointStats` | Yes | Per-camera tracking counts: `ratio`, `tracked_left`, `tracked_right`, `confirmed_left`, `confirmed_right`. Use for stereo balance and lighting diagnostics. |
 | `/keypoints` | `sensor_msgs/PointCloud2` | `publish_cloud:=true` | Active 3D landmark positions in `base_link` (left camera) frame. Each point is `(x, y, z)` float32. |
 | `/basalt_vio/left/image_annotated` | `sensor_msgs/Image` | `publish_images:=true` | Left frame with keypoints overlaid. Purple hollow ring = optically tracked 2D feature; pink filled dot = VIO-confirmed 3D landmark. |
-| `/basalt_vio/right/image_annotated` | `sensor_msgs/Image` | `publish_images:=true` | Same annotation as left. Fewer pink dots expected — left camera is the primary host frame; right-camera confirmed dots only appear when a left-hosted landmark is also stereo-matched to the right camera. |
-| TF: `odom` → `base_link` | TF2 | `publish_transform:=true` | VIO pose as TF transform. Not broadcast during startup. |
+| `/basalt_vio/right/image_annotated` | `sensor_msgs/Image` | `publish_images:=true` | Same annotation as left. Fewer pink dots expected, since the left camera is the primary host frame; right-camera confirmed dots only appear when a left-hosted landmark is also stereo-matched to the right camera. |
+| TF: `odom` -> `base_link` | TF2 | `publish_transform:=true` | VIO pose as TF transform. Not broadcast during startup. |
 
 **Keypoint dot legend:**
 
 | Symbol | Color | Meaning |
 |---|---|---|
-| Hollow ring | Purple | Optically tracked 2D feature — optical flow found it this frame; no 3D position yet |
-| Filled circle | Pink | VIO-confirmed 3D landmark — triangulated by the sliding-window estimator and reprojected |
+| Hollow ring | Purple | Optically tracked 2D feature. Optical flow found it this frame; no 3D position yet. |
+| Filled circle | Pink | VIO-confirmed 3D landmark. Triangulated by the sliding-window estimator and reprojected. |
+
+The OAK-FFC-3P example publishes these topic names verbatim, `/oak/left/image_raw` and so on, only in section 2 and 3's example commands. The table above lists what `basalt_ros2` itself publishes, which is the same regardless of camera hardware.
 
 ---
 
@@ -477,14 +486,14 @@ ros2 run basalt_ros2 visual_odometry_node \
 |---|---|---|
 | `calib_path` | `""` | Path to calibration file (`.json` or `.yaml`). **Required.** An empty, unreadable or single-camera file is a fatal startup error; the node no longer falls back to a stub calibration. |
 | `config_path` | `""` | Path to VIO config file. Built-in defaults used if empty. |
-| `left_image_topic` | `/oak/stereo/left/image` | Left camera topic |
-| `right_image_topic` | `/oak/stereo/right/image` | Right camera topic |
+| `left_image_topic` | `/oak/stereo/left/image` | Left camera topic. This default does not match a working OAK topic and must be overridden; the OAK-FFC-3P example above overrides it to `/oak/left/image_raw`. On other hardware, set it to your own left image topic. |
+| `right_image_topic` | `/oak/stereo/right/image` | Right camera topic. Same caveat as `left_image_topic`: override to `/oak/right/image_raw` for the OAK example, or your own right image topic otherwise. |
 | `imu_topic` | `""` | IMU topic. Empty = visual-odometry-only mode (no IMU). |
-| `odom_frame` | `odom` | TF parent frame |
-| `base_frame` | `base_link` | TF child frame |
+| `odom_frame` | `odom` | TF parent frame. |
+| `base_frame` | `base_link` | TF child frame. |
 | `publish_transform` | `true` | Broadcast TF. Set `false` if another node owns the TF tree. |
-| `publish_cloud` | `true` | Publish 3D landmark point cloud |
-| `publish_images` | `true` | Publish annotated stereo images |
+| `publish_cloud` | `true` | Publish 3D landmark point cloud. |
+| `publish_images` | `true` | Publish annotated stereo images. |
 | `thread_limit` | `0` | Max TBB threads. `0` = all cores. |
 | `odom_watchdog_timeout_ms` | `5000` | Log FREEZE warning if no odometry for this many ms. Diagnostic only. |
 
@@ -495,7 +504,7 @@ ros2 run basalt_ros2 visual_odometry_node \
 | Parameter | Default | Description |
 |---|---|---|
 | `calib_path` | `""` | Path to the calibration file to publish. Required. |
-| `depthai_config_path` | `""` | Optional DepthAI device config, used to rescale intrinsics when the driver output resolution differs from the calibrated one. |
+| `depthai_config_path` | `""` | Optional DepthAI driver config, used to rescale intrinsics when the driver output resolution differs from the calibrated one. Leave empty on non-DepthAI hardware; intrinsics are then published unscaled. |
 | `left_camera_info_topic` | `/basalt/left/camera_info` | Topic for the left `CameraInfo`. |
 | `right_camera_info_topic` | `/basalt/right/camera_info` | Topic for the right `CameraInfo`. |
 | `rgb_camera_info_topic` | `/basalt/rgb/camera_info` | Topic for the RGB `CameraInfo`. Only published when the calibration contains a third camera. |
@@ -509,17 +518,17 @@ Edit this file to tune algorithm behaviour. Pass via `-p config_path:=...`.
 
 | Parameter | Default | Description |
 |---|---|---|
-| `optical_flow_type` | `multiscale_frame_to_frame` | Tracker variant. `multiscale_frame_to_frame` adds sub-pixel refinement (~10% more CPU). |
-| `optical_flow_detection_grid_size` | `10` | Grid cell size (px) for FAST corner detection. Smaller = denser features. 640×400, grid=10 → ~2560 cells. Clamped to the range 1 to the image width; it is a divisor, so 0 would crash the detector. |
-| `optical_flow_max_features` | `200` | Global feature cap per frame. `0` = unlimited. Recommended 200–400 on Raspberry Pi 5. |
+| `optical_flow_type` | `multiscale_frame_to_frame` | Tracker variant. `multiscale_frame_to_frame` adds sub-pixel refinement (about 10% more CPU). |
+| `optical_flow_detection_grid_size` | `10` | Grid cell size (px) for FAST corner detection. Smaller = denser features. 640x400, grid=10 gives about 2560 cells. Clamped to the range 1 to the image width; it is a divisor, so 0 would crash the detector. |
+| `optical_flow_max_features` | `200` | Global feature cap per frame. `0` = unlimited. Recommended 200-400 on Raspberry Pi 5. |
 | `optical_flow_fast_threshold` | `40` | FAST corner detector initial threshold. Halves adaptively to floor=5. Lower = detects weaker gradients. No extra CPU when `max_features` cap is active. |
-| `optical_flow_max_recovered_dist2` | `0.04` | Forward-backward round-trip error threshold (px²). Lower = stricter. |
+| `optical_flow_max_recovered_dist2` | `0.04` | Forward-backward round-trip error threshold (px squared). Lower = stricter. |
 | `optical_flow_pattern` | `50` | LKT patch sampling pattern. Valid: 24, 50, 51, 52 only (invalid = abort). |
-| `optical_flow_max_iterations` | `8` | Lucas-Kanade iterations per pyramid level. >8 gives diminishing returns. |
+| `optical_flow_max_iterations` | `8` | Lucas-Kanade iterations per pyramid level. Above 8 gives diminishing returns. |
 | `optical_flow_levels` | `4` | Pyramid depth (4 = 5 scales). More levels handle faster motion at higher CPU cost. |
 | `optical_flow_epipolar_error` | `0.007` | Stereo epipolar constraint threshold (normalized coords). |
-| `optical_flow_skip_frames` | `2` | Forward every Nth frame to VIO. 2 = VIO gets ~15 Hz from 30 Hz camera. Minimum 1; lower values are clamped with a warning, because this is a divisor and 0 raises SIGFPE. |
-| `optical_flow_stereo_seed_disparity` | `0.0` | Initial horizontal disparity (px) used to seed the stereo Lucas-Kanade search. `0.0` disables seeding. Useful when true disparity exceeds the tracker's capture range, roughly ±80 px. |
+| `optical_flow_skip_frames` | `2` | Forward every Nth frame to VIO. 2 = VIO gets about 15 Hz from a 30 Hz camera. Minimum 1; lower values are clamped with a warning, because this is a divisor and 0 raises SIGFPE. |
+| `optical_flow_stereo_seed_disparity` | `0.0` | Initial horizontal disparity (px) used to seed the stereo Lucas-Kanade search. `0.0` disables seeding. Useful when true disparity exceeds the tracker's capture range, roughly +/-80 px. |
 
 #### Sliding Window / Keyframe
 
@@ -551,28 +560,28 @@ Edit this file to tune algorithm behaviour. Pass via `-p config_path:=...`.
 | Parameter | Default | Description |
 |---|---|---|
 | `vio_lm_lambda_initial` | `1e-4` | Starting damping factor. Lower = more Newton-like initial step. |
-| `vio_lm_lambda_min` | `1e-6` | Floor on λ. |
-| `vio_lm_lambda_max` | `1e2` | Ceiling on λ. Optimization fails for the frame if exceeded. |
+| `vio_lm_lambda_min` | `1e-6` | Floor on lambda. |
+| `vio_lm_lambda_max` | `1e2` | Ceiling on lambda. Optimization fails for the frame if exceeded. |
 
 #### Initialization Priors
 
 | Parameter | Default | Description |
 |---|---|---|
-| `vio_init_pose_weight` | `1e8` | Weight on initial position/yaw. Strong — locks first frame to origin. |
-| `vio_init_ba_weight` | `1e1` | Weight on initial accel bias. Weak — allows fast calibration. |
+| `vio_init_pose_weight` | `1e8` | Weight on initial position/yaw. Strong, locks first frame to origin. |
+| `vio_init_ba_weight` | `1e1` | Weight on initial accel bias. Weak, allows fast calibration. |
 | `vio_init_bg_weight` | `1e2` | Weight on initial gyro bias. |
 
 #### VIO Health Tracking
 
-These are read by the ROS2 node only — Basalt itself ignores them.
+These are read by the ROS2 node only. Basalt itself ignores them.
 
 | Parameter | Default | Description |
 |---|---|---|
-| `vio_debug` | `false` | Enable Basalt solver verbosity (`[LINEARIZE]`/`[EVAL]` output every VIO frame). Expensive — use only for solver debugging. |
+| `vio_debug` | `false` | Enable Basalt solver verbosity (`[LINEARIZE]`/`[EVAL]` output every VIO frame). Expensive, use only for solver debugging. |
 | `vio_node_debug` | `true` | Enable node-level structured health log throttled to 10 s: `kp=0.19 (46/239 L \| 22/239 R) \| speed=0.003m/s \| health: kp=OK vel=OK accel=FAIL`. Independent of `vio_debug`. |
 | `vio_extended_logging` | `false` | Enable extended Basalt internal logging for offline analysis. |
 | `vio_health_min_keypoints` | `1` | Minimum active 3D landmarks. Below this = keypoint health failure. |
-| `vio_health_max_velocity` | `1.5` | Max expected speed (m/s). Exceeding this = velocity health failure. Set to rated top speed × 1.5. |
+| `vio_health_max_velocity` | `1.5` | Max expected speed (m/s). Exceeding this = velocity health failure. Set to rated top speed times 1.5. |
 | `vio_health_max_acceleration` | `2.0` | Max kinematic acceleration (m/s^2) before acceleration health fails. Computed as the body-frame velocity delta divided by the real timestep between the two VIO states, so the threshold no longer changes meaning with the frame rate. The first state after a reset seeds the previous velocity and is not itself checked. Triggers from noisy VIO estimates when keypoint quality is low, not real motion. |
 | `vio_health_startup_duration` | `0.3` | Seconds all criteria must stay healthy before first pose is published. |
 | `vio_health_keypoint_timeout` | `1.0` | Seconds below `vio_health_min_keypoints` before runtime reset fires. Increase for featureless scenes. |
@@ -599,19 +608,19 @@ These are hardcoded in source. Edit and rebuild with `MAKEFLAGS="-j1 -l1" colcon
 
 | Constant | File | Default | Description |
 |---|---|---|---|
-| `input_queue` capacity | `src/node/visual_odometer_node.cpp` | `10` | Camera→optical flow queue. Increase to 20 if `"Optical flow input queue full"` warnings appear. |
-| `out_state_queue_` capacity | `src/node/visual_odometer_node.cpp` | `30` | VIO→odometry publisher queue. Increase to 60 if `/odometry` rate stalls. |
-| `out_vis_queue_` capacity | `src/node/visual_odometer_node.cpp` | `30` | VIO→visualisation queue. |
+| `input_queue` capacity | `src/node/visual_odometer_node.cpp` | `10` | Camera to optical flow queue. Increase to 20 if `"Optical flow input queue full"` warnings appear. |
+| `out_state_queue_` capacity | `src/node/visual_odometer_node.cpp` | `30` | VIO to odometry publisher queue. Increase to 60 if `/odometry` rate stalls. |
+| `out_vis_queue_` capacity | `src/node/visual_odometer_node.cpp` | `30` | VIO to visualisation queue. |
 | Camera frame buffer | `src/device/ros_camera.cpp` | `5` | Rolling buffer between image subscriber and camera thread. |
-| IMU sample buffer | `src/device/ros_imu.cpp` | `100` | Rolling buffer between IMU subscriber and camera thread (~0.5 s at 200 Hz). |
+| IMU sample buffer | `src/device/ros_imu.cpp` | `100` | Rolling buffer between IMU subscriber and camera thread, about 0.5 s at 200 Hz. |
 
 ---
 
 ## 6. Bag / MCAP Playback
 
-Run the VIO node against a pre-recorded bag for benchmarking or offline evaluation.
+Run the VIO node against a pre-recorded bag for benchmarking or offline evaluation. This works the same regardless of which camera or IMU recorded the bag.
 
-**Step 1 — Inspect the bag:**
+**Step 1 - Inspect the bag:**
 
 ```bash
 ros2 bag info /path/to/recording.mcap
@@ -619,7 +628,7 @@ ros2 bag info /path/to/recording.mcap
 
 Identify left image topic, right image topic, and IMU topic.
 
-**Step 2 — Disable realtime enforcement** (prevents frame drops during playback):
+**Step 2 - Disable realtime enforcement** (prevents frame drops during playback):
 
 Copy `src/basalt_ros2/config/basalt_ros2/vio_config.yaml` to `vio_config_replay.yaml` and set:
 
@@ -628,7 +637,7 @@ vio_enforce_realtime: false
 optical_flow_skip_frames: 1  # 1 processes every frame; never set this to 0, it is a divisor
 ```
 
-**Step 3 — Play bag and run VIO:**
+**Step 3 - Play bag and run VIO:**
 
 ```bash
 # Terminal 1
@@ -669,26 +678,26 @@ ros2 bag convert my_ros2_bag convert_config.yaml
 ---
 ## 7. Acknowledgements
 
-None of this is mine. I've built it on the foundation of these big brains!
+None of this is mine. I've built it on the foundation of these big brains.
 
 This package wraps the [Basalt](https://gitlab.com/VladyslavUsenko/basalt) library by Vladyslav Usenko et al. at TU Munich. Please cite their work if using this in research:
 
-- **Visual-Inertial Mapping with Non-Linear Factor Recovery** — V. Usenko, N. Demmel, D. Schubert, J. Stückler, D. Cremers. *IEEE RA-L 2020*. [DOI:10.1109/LRA.2019.2961227](https://doi.org/10.1109/LRA.2019.2961227)
-- **Square Root Marginalization for Sliding-Window Bundle Adjustment** — N. Demmel et al. *ICCV 2021*. [arXiv:2109.02182](https://arxiv.org/abs/2109.02182)
-- **The Double Sphere Camera Model** — V. Usenko, N. Demmel, D. Cremers. *3DV 2018*. [DOI:10.1109/3DV.2018.00069](https://doi.org/10.1109/3DV.2018.00069)
-- **The TUM VI Benchmark** — D. Schubert et al. *IROS 2018*. [DOI:10.1109/IROS.2018.8593419](https://doi.org/10.1109/IROS.2018.8593419)
+- **Visual-Inertial Mapping with Non-Linear Factor Recovery.** V. Usenko, N. Demmel, D. Schubert, J. Stückler, D. Cremers. *IEEE RA-L 2020*. [DOI:10.1109/LRA.2019.2961227](https://doi.org/10.1109/LRA.2019.2961227).
+- **Square Root Marginalization for Sliding-Window Bundle Adjustment.** N. Demmel et al. *ICCV 2021*. [arXiv:2109.02182](https://arxiv.org/abs/2109.02182).
+- **The Double Sphere Camera Model.** V. Usenko, N. Demmel, D. Cremers. *3DV 2018*. [DOI:10.1109/3DV.2018.00069](https://doi.org/10.1109/3DV.2018.00069).
+- **The TUM VI Benchmark.** D. Schubert et al. *IROS 2018*. [DOI:10.1109/IROS.2018.8593419](https://doi.org/10.1109/IROS.2018.8593419).
 
 A huge thank you to [Matthew Tavatgis (Matt-Tav)](https://github.com/Matt-Tav) whose basalt_ros ROS1 library was the framework for this package. His original work provided:
 
-- The ROS device abstraction pattern — the `RosCameraDevice` and `RosImuDevice` classes that bridge ROS subscribers into Basalt's internal data structures
-- The visual odometer node architecture — the subscriber/publisher layout, threading model, and queue design that drives the VIO pipeline
-- The VIO health monitoring concept — the startup gating and runtime health-check approach that prevents publishing garbage poses during initialisation and after tracking failures.
+- The ROS device abstraction pattern, the `RosCameraDevice` and `RosImuDevice` classes that bridge ROS subscribers into Basalt's internal data structures.
+- The visual odometer node architecture, the subscriber/publisher layout, threading model, and queue design that drives the VIO pipeline.
+- The VIO health monitoring concept, the startup gating and runtime health-check approach that prevents publishing garbage poses during initialisation and after tracking failures.
 
 ---
 
 ## 8. Want to Support Me
 
-If you use this for your own work, and you're not a student (always free for students), and you want to thank me, feel free to buy me a [ST-VIS-25 spectrometer](https://www.oceanoptics.com/spectrometer/st-vis/), or a [Headwall hyperspectral MV.C VNIR camera](https://www.automate.org/products/headwall-photonics/mv-c-vnir) or a [Specim FX10 Hyperspectral Camera](https://www.specim.com/products/specim-fx10/), or a [OAK 4 CS Global Shutter camera](https://shop.luxonis.com/products/oak-4-cs?Sensor+=OG05B10) so I can keep making cool open source stuff in my spare time ❤️
+If you use this for your own work, and you're not a student (always free for students), and you want to thank me, feel free to buy me a [ST-VIS-25 spectrometer](https://www.oceanoptics.com/spectrometer/st-vis/), or a [Headwall hyperspectral MV.C VNIR camera](https://www.automate.org/products/headwall-photonics/mv-c-vnir) or a [Specim FX10 Hyperspectral Camera](https://www.specim.com/products/specim-fx10/), or a [OAK 4 CS Global Shutter camera](https://shop.luxonis.com/products/oak-4-cs?Sensor+=OG05B10) so I can keep making cool open source stuff in my spare time.
 
 <a href="https://www.buymeacoffee.com/orcaengineer" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" style="height: 60px !important;width: 217px !important;" ></a>
 
