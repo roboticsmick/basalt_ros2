@@ -12,11 +12,13 @@ The steps below install the OAK-FFC-3P example stack: depthai-core, depthai-ros 
 
 ### 1.1 Prerequisites
 
-Set `$DEV_HOME` in `~/.bashrc` to the parent directory of `orca_ws/`:
+Every command below writes paths as `$DEV_HOME/ros2_ws/...`, so set `$DEV_HOME` in `~/.bashrc` to the directory your colcon workspace sits in:
 
 ```bash
 export DEV_HOME="/path/to/your/dev/root"  # e.g. ~ or /media/user/nvme
 ```
+
+`ros2_ws` is just the workspace name used here. If yours is called something else, substitute it in every command, or symlink it. Paths are written out in full rather than as `$(pwd)` on purpose: a `$(pwd)` path silently resolves against whatever directory you happen to be in, so running a command from `src/` instead of the workspace root produces a confusing `src/src/...` not-found error rather than an obvious one.
 
 Install system dependencies:
 
@@ -39,7 +41,7 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 The ROS package names published by depthai-ros carry a `_v3` suffix on Humble and Jazzy, for example `depthai_ros_driver_v3`. From Kilted onwards v3 is the default and the names are unsuffixed. The suffix applies only to the built ROS package name, not to the source directory: the checkout below still lives at `src/depthai-ros/depthai_ros_driver/`, and any config path you write keeps that unsuffixed spelling even though the `ros2 launch` package name you invoke it with carries `_v3`. This is the most common cause of a "package not found" error when following older instructions.
 
 ```bash
-cd $DEV_HOME/orca_ws/src
+cd $DEV_HOME/ros2_ws/src
 
 # depthai-core - required by depthai-ros. Verified branch for this workspace: v3_jazzy.
 git clone https://github.com/luxonis/depthai-core.git
@@ -65,7 +67,7 @@ If your camera driver is not DepthAI, skip this block entirely and clone your ow
 ### 1.3 Install ROS Dependencies
 
 ```bash
-cd $DEV_HOME/orca_ws
+cd $DEV_HOME/ros2_ws
 sudo rosdep init   # skip if already initialized
 rosdep update
 rosdep install --from-paths src --ignore-src -r -y
@@ -73,7 +75,7 @@ rosdep install --from-paths src --ignore-src -r -y
 
 ### 1.4 Build
 
-> Always run `colcon build` from `orca_ws/`, not `src/`.
+> Always run `colcon build` from `ros2_ws/`, not `src/`.
 
 `-DBASALT_INSTANTIATIONS_FLOAT=ON` is required for basalt_ros2. It enables float optical flow templates not compiled upstream, and the float VIO estimator (faster on ARM NEON).
 
@@ -82,7 +84,7 @@ Calibration tools (`basalt_calibrate`, `basalt_calibrate_imu`) are built by defa
 **Step 1 - Build the camera driver and dependencies.** For the OAK-FFC-3P example, this is depthai-ros:
 
 ```bash
-cd $DEV_HOME/orca_ws
+cd $DEV_HOME/ros2_ws
 source /opt/ros/jazzy/setup.bash
 rosdep install --from-paths src --ignore-src -r -y
 MAKEFLAGS="-j1 -l1" colcon build --symlink-install --executor sequential
@@ -93,7 +95,7 @@ MAKEFLAGS="-j1 -l1" colcon build --symlink-install --executor sequential
 **Step 2 - Build basalt_ros2** (after your camera driver is installed):
 
 ```bash
-cd $DEV_HOME/orca_ws
+cd $DEV_HOME/ros2_ws
 source /opt/ros/jazzy/setup.bash
 MAKEFLAGS="-j1 -l1" colcon build \
   --symlink-install \
@@ -106,9 +108,9 @@ MAKEFLAGS="-j1 -l1" colcon build \
 ### 1.5 Source the Workspace
 
 ```bash
-source $DEV_HOME/orca_ws/install/setup.bash
+source $DEV_HOME/ros2_ws/install/setup.bash
 # Add to ~/.bashrc for persistence:
-echo "source $DEV_HOME/orca_ws/install/setup.bash" >> ~/.bashrc
+echo "source $DEV_HOME/ros2_ws/install/setup.bash" >> ~/.bashrc
 ```
 
 ---
@@ -179,10 +181,10 @@ Keep the motion brisk and continuous rather than fast and jerky. Jerky motion ad
 **Terminal 1 - Camera driver (OAK-FFC-3P example):**
 
 ```bash
-cd $DEV_HOME/orca_ws
+cd $DEV_HOME/ros2_ws
 source /opt/ros/jazzy/setup.bash && source install/setup.bash
 ros2 launch depthai_ros_driver_v3 driver.launch.py \
-  params_file:=$(pwd)/src/basalt_ros2/config/depthai-ros/oak_ffc_3p_stereo_imu_calibration.yaml \
+  params_file:=$DEV_HOME/ros2_ws/src/basalt_ros2/config/depthai-ros/oak_ffc_3p_stereo_imu_calibration.yaml \
   camera_model:=OAK-FFC-3P
 ```
 
@@ -202,10 +204,10 @@ Stop the recording, then do a second record with the stereo and colour cameras.
 **Terminal 1 - Camera driver (OAK-FFC-3P example):**
 
 ```bash
-cd $DEV_HOME/orca_ws
+cd $DEV_HOME/ros2_ws
 source /opt/ros/jazzy/setup.bash && source install/setup.bash
 ros2 launch depthai_ros_driver_v3 driver.launch.py \
-  params_file:=$(pwd)/src/basalt_ros2/config/depthai-ros/oak_ffc_3p_rgb_stereo_calibration.yaml \
+  params_file:=$DEV_HOME/ros2_ws/src/basalt_ros2/config/depthai-ros/oak_ffc_3p_rgb_stereo_calibration.yaml \
   camera_model:=OAK-FFC-3P
 ```
 
@@ -224,10 +226,10 @@ If you are recording from a non-OAK camera, replace the launch command with your
 
 ### 2.4 Step 1: Stereo Camera Calibration and RGB cameras
 
-Calibration executables are built to `$DEV_HOME/orca_ws/build/basalt_ros2/`. Run from there:
+Calibration executables are built to `$DEV_HOME/ros2_ws/build/basalt_ros2/`. Run from there:
 
 ```bash
-cd $DEV_HOME/orca_ws/build/basalt_ros2
+cd $DEV_HOME/ros2_ws/build/basalt_ros2
 ./basalt_calibrate \
   --dataset-path  $DEV_HOME/basalt_calibration/stereo_imu_calibration_record_cb1_01/stereo_imu_calibration_record_cb1_01_0.mcap \
   --dataset-type  mcap \
@@ -249,7 +251,7 @@ Good calibration: mean reprojection error < 1.0 px (ideal < 0.5 px).
 For the RGB and stereo camera calibration:
 
 ```bash
-cd $DEV_HOME/orca_ws/build/basalt_ros2
+cd $DEV_HOME/ros2_ws/build/basalt_ros2
 ./basalt_calibrate \
   --dataset-path  $DEV_HOME/basalt_calibration/stereo_rgb_calibration_record_cb1_01/stereo_rgb_calibration_record_cb1_01_0.mcap \
   --dataset-type  mcap \
@@ -264,7 +266,7 @@ cd $DEV_HOME/orca_ws/build/basalt_ros2
 Use the **same recording** and **same `--result-path`** as Step 1:
 
 ```bash
-cd $DEV_HOME/orca_ws/build/basalt_ros2
+cd $DEV_HOME/ros2_ws/build/basalt_ros2
 ./basalt_calibrate_imu \
   --dataset-path  $DEV_HOME/basalt_calibration/stereo_imu_calibration_record_cb1_01/stereo_imu_calibration_record_cb1_01_0.mcap \
   --dataset-type  mcap \
@@ -306,10 +308,10 @@ Merges the stereo+IMU and 3-camera calibrations into a single combined file, and
 Name the `--output-dir` after the robot ID, date, and camera rig so results are traceable. The four filenames inside are always fixed. The folder name is the label.
 
 ```bash
-python3 $DEV_HOME/orca_ws/src/basalt_ros2/scripts/generate_calibration_files.py \
+python3 $DEV_HOME/ros2_ws/src/basalt_ros2/scripts/generate_calibration_files.py \
   --stereo-imu $DEV_HOME/basalt_calibration/stereo_imu_calibration_results_cb1_01/calibration.yaml \
   --three-cam  $DEV_HOME/basalt_calibration/stereo_rgb_calibration_record_cb1_01_results/calibration.yaml \
-  --output-dir $DEV_HOME/orca_ws/src/basalt_ros2/config/calibration/cb01_20260601_down_calibration
+  --output-dir $DEV_HOME/ros2_ws/src/basalt_ros2/config/calibration/cb01_20260601_down_calibration
 ```
 
 Output folder convention: `<robot-id>_<YYYYMMDD>_<rig>_calibration`.
@@ -352,7 +354,7 @@ Copy the four files from the labeled results folder to the robot's active calibr
 
 ```bash
 # Deploy to active calibration directory
-cp $DEV_HOME/orca_ws/src/basalt_ros2/config/calibration/cb01_20260601_down_calibration/* \
+cp $DEV_HOME/ros2_ws/src/basalt_ros2/config/calibration/cb01_20260601_down_calibration/* \
    /home/nvidia/CoralBot-Data/calibration/down/
 
 # Back up to fallback location
@@ -387,22 +389,22 @@ The VIO node detects format by file extension. Pass either path to `calib_path`.
 **Terminal 1 - Camera driver (OAK-FFC-3P example):**
 
 ```bash
-cd $DEV_HOME/orca_ws
+cd $DEV_HOME/ros2_ws
 source /opt/ros/jazzy/setup.bash && source install/setup.bash
 ros2 launch depthai_ros_driver_v3 driver.launch.py \
-  params_file:=$(pwd)/src/basalt_ros2/config/depthai-ros/oak_ffc_3p_vio.yaml \
+  params_file:=$DEV_HOME/ros2_ws/src/basalt_ros2/config/depthai-ros/oak_ffc_3p_vio.yaml \
   camera_model:=OAK-FFC-3P
 ```
 
 **Terminal 2 - VIO node:**
 
 ```bash
-cd $DEV_HOME/orca_ws
+cd $DEV_HOME/ros2_ws
 source /opt/ros/jazzy/setup.bash && source install/setup.bash
 ros2 run basalt_ros2 visual_odometry_node \
   --ros-args \
-  -p calib_path:=$(pwd)/src/basalt_ros2/config/calibration/calibration_cb1_stereo_imu.yaml \
-  -p config_path:=$(pwd)/src/basalt_ros2/config/basalt_ros2/vio_config.yaml \
+  -p calib_path:=$DEV_HOME/ros2_ws/src/basalt_ros2/config/calibration/calibration_cb1_stereo_imu.yaml \
+  -p config_path:=$DEV_HOME/ros2_ws/src/basalt_ros2/config/basalt_ros2/vio_config.yaml \
   -p imu_topic:=/oak/imu/data \
   -p left_image_topic:=/oak/left/image_raw \
   -p right_image_topic:=/oak/right/image_raw \
@@ -413,7 +415,7 @@ ros2 run basalt_ros2 visual_odometry_node \
 **Terminal 3 - Foxglove visualisation:**
 
 ```bash
-cd $DEV_HOME/orca_ws
+cd $DEV_HOME/ros2_ws
 source /opt/ros/jazzy/setup.bash && source install/setup.bash
 ros2 launch foxglove_bridge foxglove_bridge_launch.xml
 ```
@@ -442,7 +444,7 @@ The VIO node itself has no dependency on DepthAI or the OAK-FFC-3P. It subscribe
 ros2 run basalt_ros2 visual_odometry_node \
   --ros-args \
   -p calib_path:=/path/to/your/calibration.yaml \
-  -p config_path:=$(pwd)/src/basalt_ros2/config/basalt_ros2/vio_config.yaml \
+  -p config_path:=$DEV_HOME/ros2_ws/src/basalt_ros2/config/basalt_ros2/vio_config.yaml \
   -p imu_topic:=/your/imu/data \
   -p left_image_topic:=/your/left/image_raw \
   -p right_image_topic:=/your/right/image_raw
@@ -645,12 +647,12 @@ source /opt/ros/jazzy/setup.bash
 ros2 bag play /path/to/recording.mcap --clock
 
 # Terminal 2
-cd $DEV_HOME/orca_ws
+cd $DEV_HOME/ros2_ws
 source /opt/ros/jazzy/setup.bash && source install/setup.bash
 ros2 run basalt_ros2 visual_odometry_node \
   --ros-args \
-  -p calib_path:=$(pwd)/src/basalt_ros2/config/calibration/calibration.yaml \
-  -p config_path:=$(pwd)/src/basalt_ros2/config/basalt_ros2/vio_config_replay.yaml \
+  -p calib_path:=$DEV_HOME/ros2_ws/src/basalt_ros2/config/calibration/calibration.yaml \
+  -p config_path:=$DEV_HOME/ros2_ws/src/basalt_ros2/config/basalt_ros2/vio_config_replay.yaml \
   -p imu_topic:=/imu/data \
   -p left_image_topic:=/camera/left/image_raw \
   -p right_image_topic:=/camera/right/image_raw \
