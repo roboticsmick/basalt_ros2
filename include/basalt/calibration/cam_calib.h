@@ -45,6 +45,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <iostream>
 #include <limits>
+#include <unordered_set>
+#include <vector>
 #include <thread>
 
 #include <basalt/calibration/aprilgrid.h>
@@ -105,6 +107,20 @@ class CamCalib {
   void setOptIntrinsics(bool opt) { opt_intr = opt; }
 
   /**
+   * @brief Keep every n-th frame out of the solve to score the result on it.
+   *
+   * Held-out frames get no pose and no corners in the optimisation. After
+   * the solve their poses are fitted with the calibration fixed and their
+   * reprojection error is reported separately. Headless runs only.
+   *
+   * @param n Hold out frames with index % n == n - 1; 0 disables, else >= 2.
+   */
+  void setHoldoutEvery(int n) {
+    BASALT_ASSERT(n == 0 || n >= 2);
+    holdout_every_ = n;
+  }
+
+  /**
    * @brief Run every calibration stage in order without the GUI.
    *
    * Loads the dataset, detects corners (unless cached), initialises
@@ -138,6 +154,17 @@ class CamCalib {
 
   /// @brief Frames of cam_id that take part in the optimisation.
   size_t countUsedFrames(size_t cam_id) const;
+
+  /// @brief True when the frame at this dataset index is held out.
+  bool isHoldoutIndex(size_t frame_index) const {
+    return holdout_every_ > 0 &&
+           frame_index % static_cast<size_t>(holdout_every_) ==
+               static_cast<size_t>(holdout_every_ - 1);
+  }
+
+  /// @brief Add the held-out frames and fit their poses with the
+  /// calibration fixed. @return true when the pose fit converged.
+  bool fitHoldoutPoses(int max_iterations);
 
  public:
 
@@ -177,6 +204,11 @@ class CamCalib {
 
   bool show_gui;
   bool save_yaml_;
+
+  int holdout_every_ = 0;                        //!< 0 = no held-out frames
+  std::unordered_set<int64_t> holdout_frames_;   //!< timestamps held out
+  std::vector<double> train_errors_px_;    //!< per-corner, filled by report
+  std::vector<double> holdout_errors_px_;  //!< per-corner, filled by report
 
   const size_t MIN_CORNERS = 15;
 

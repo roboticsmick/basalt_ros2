@@ -46,6 +46,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <basalt/utils/filesystem.h>
 
+#include <algorithm>
+#include <cmath>
+#include <sstream>
+
 namespace basalt {
 
 CamCalib::CamCalib(const std::string &dataset_path,
@@ -901,8 +905,19 @@ void CamCalib::initOptimization() {
       invalid_frames.insert(kv.first);
   }
 
+  holdout_frames_.clear();
   for (size_t j = 0; j < vio_dataset->get_image_timestamps().size(); ++j) {
     int64_t timestamp_ns = vio_dataset->get_image_timestamps()[j];
+
+    // Held-out frames stay out of the solve; fitHoldoutPoses adds them later.
+    if (isHoldoutIndex(j)) {
+      holdout_frames_.insert(timestamp_ns);
+      for (size_t cam_id = 0; cam_id < calib_opt->calib->T_i_c.size();
+           cam_id++) {
+        invalid_frames.emplace(timestamp_ns, cam_id);
+      }
+      continue;
+    }
 
     int max_inliers = -1;
     int max_inliers_idx = -1;
@@ -1328,6 +1343,34 @@ size_t CamCalib::countUsedFrames(size_t cam_id) const {
 
 namespace {
 
+/// @brief Mean, RMS, median and 90th percentile of per-corner errors, as a
+/// JSON object. An empty set gives a count of 0 and null values.
+std::string errorStatsJson(std::vector<double> errors) {
+  std::ostringstream os;
+  if (errors.empty()) {
+    os << "{\"corners\": 0, \"mean_px\": null, \"rms_px\": null, "
+          "\"median_px\": null, \"p90_px\": null}";
+    return os.str();
+  }
+  std::sort(errors.begin(), errors.end());
+  double sum = 0.0;
+  double sum_sq = 0.0;
+  for (const double e : errors) {
+    sum += e;
+    sum_sq += e * e;
+  }
+  const double n = static_cast<double>(errors.size());
+  const size_t last = errors.size() - 1;
+  const double median = errors[last / 2];
+  const double p90 = errors[static_cast<size_t>(0.9 * static_cast<double>(last))];
+  BASALT_ASSERT(median <= p90);
+  os.precision(6);
+  os << std::fixed << "{\"corners\": " << errors.size()
+     << ", \"mean_px\": " << sum / n << ", \"rms_px\": " << std::sqrt(sum_sq / n)
+     << ", \"median_px\": " << median << ", \"p90_px\": " << p90 << "}";
+  return os.str();
+}
+
 bool removeIfExists(const std::string &path) {
   std::error_code ec;
   fs::remove(path, ec);
@@ -1340,6 +1383,63 @@ bool removeIfExists(const std::string &path) {
 }
 
 }  // namespace
+
+bool CamCalib::fitHoldoutPoses(int max_iterations) {
+  BASALT_ASSERT(max_iterations > 0);
+  BASALT_ASSERT(calib_opt && vio_dataset);
+
+  size_t added = 0;
+  for (const int64_t t_ns : holdout_frames_) {
+    // Same rule as initOptimization: the camera with the most inliers
+    // gives the initial pose, and the frame needs MIN_CORNERS.
+    int max_inliers = -1;
+    size_t best_cam = 0;
+    for (size_t cam_id = 0; cam_id < calib_opt->calib->T_i_c.size(); cam_id++) {
+      const auto it = calib_init_poses.find(TimeCamId(t_ns, cam_id));
+      if (it != calib_init_poses.end() &&
+          static_cast<int>(it->second.num_inliers) > max_inliers) {
+        max_inliers = static_cast<int>(it->second.num_inliers);
+        best_cam = cam_id;
+      }
+    }
+    if (max_inliers < static_cast<int>(MIN_CORNERS)) continue;
+
+    const auto pose_it = calib_init_poses.find(TimeCamId(t_ns, best_cam));
+    calib_opt->addPoseMeasurement(
+        t_ns,
+        pose_it->second.T_a_c * calib_opt->calib->T_i_c[best_cam].inverse());
+    for (size_t cam_id = 0; cam_id < calib_opt->calib->T_i_c.size(); cam_id++) {
+      const auto cc_it = calib_corners.find(TimeCamId(t_ns, cam_id));
+      if (cc_it == calib_corners.end() ||
+          cc_it->second.corner_ids.size() < MIN_CORNERS) {
+        continue;
+      }
+      calib_opt->addAprilgridMeasurement(t_ns, cam_id, cc_it->second.corners,
+                                         cc_it->second.corner_ids);
+    }
+    added++;
+  }
+  std::cout << "Held-out frames: " << added << " of " << holdout_frames_.size()
+            << " usable" << std::endl;
+  if (added == 0) return true;
+
+  calib_opt->init();
+
+  // Intrinsics stay fixed, so each held-out pose is fitted on its own and
+  // the error it reports was not available to the intrinsics solve.
+  const bool opt_intr_before = opt_intr;
+  opt_intr = false;
+  bool converged = false;
+  for (int it = 0; it < max_iterations && !converged; it++) {
+    converged = optimizeWithParam(false);
+  }
+  opt_intr = opt_intr_before;
+  if (!converged) {
+    std::cerr << "WARNING: held-out pose fit did not converge in "
+              << max_iterations << " iterations" << std::endl;
+  }
+  return converged;
+}
 
 int CamCalib::runHeadless(int max_iterations) {
   BASALT_ASSERT(max_iterations > 0);
@@ -1490,6 +1590,14 @@ int CamCalib::runHeadless(int max_iterations) {
     return 1;
   }
 
+  // The saved calibration comes from the training frames only. The held-out
+  // pose fit below runs after the save, so it cannot change the result.
+  bool holdout_converged = true;
+  if (holdout_every_ > 0) {
+    holdout_converged = fitHoldoutPoses(max_iterations);
+    computeProjections();
+  }
+
   if (!writeReprojectionReport(report_path)) return 1;
 
   const int exit_code = converged ? 0 : 2;
@@ -1502,7 +1610,14 @@ int CamCalib::runHeadless(int max_iterations) {
   for (size_t c = 0; c < used_frames.size(); c++) {
     os << (c ? ", " : "") << used_frames[c];
   }
-  os << "]\n}\n";
+  os << "],\n  \"train\": " << errorStatsJson(train_errors_px_);
+  if (holdout_every_ > 0) {
+    os << ",\n  \"holdout_every\": " << holdout_every_
+       << ",\n  \"holdout_converged\": "
+       << (holdout_converged ? "true" : "false")
+       << ",\n  \"holdout\": " << errorStatsJson(holdout_errors_px_);
+  }
+  os << "\n}\n";
   os.close();
   if (!os) {
     std::cerr << "ERROR: cannot write " << status_path << std::endl;
@@ -1525,7 +1640,10 @@ bool CamCalib::writeReprojectionReport(const std::string &path) {
     std::cerr << "ERROR: cannot write " << path << std::endl;
     return false;
   }
-  os << "timestamp_ns,cam_id,num_corners,num_projected,used,mean_px,max_px\n";
+  os << "timestamp_ns,cam_id,num_corners,num_projected,used,mean_px,max_px,"
+        "holdout\n";
+  train_errors_px_.clear();
+  holdout_errors_px_.clear();
   os.precision(6);
   os << std::fixed;
 
@@ -1548,15 +1666,18 @@ bool CamCalib::writeReprojectionReport(const std::string &path) {
 
       const CalibCornerData &cc = cc_it->second;
       const ProjectedCornerData &rc = rc_it->second;
-      const bool used =
+      const bool has_pose =
           cc.corner_ids.size() >= MIN_CORNERS && calib_opt->hasPose(t_ns);
+      const bool holdout = holdout_frames_.count(t_ns) > 0;
+      // used means the frame took part in the intrinsics solve.
+      const bool used = has_pose && !holdout;
 
       double sum = 0.0;
       double max_err = 0.0;
       size_t n = 0;
       // WHY: a frame outside the optimisation has no pose, so its
       // projection used an identity pose and the errors were meaningless.
-      if (used) {
+      if (has_pose) {
         for (size_t k = 0; k < cc.corner_ids.size(); k++) {
           const size_t id = static_cast<size_t>(cc.corner_ids[k]);
           if (id >= rc.corners_proj.size() || !rc.corners_proj_success[id]) {
@@ -1566,6 +1687,7 @@ bool CamCalib::writeReprojectionReport(const std::string &path) {
           sum += err;
           max_err = std::max(max_err, err);
           n++;
+          (holdout ? holdout_errors_px_ : train_errors_px_).push_back(err);
         }
       }
 
@@ -1573,9 +1695,9 @@ bool CamCalib::writeReprojectionReport(const std::string &path) {
       os << t_ns << ',' << cam_id << ',' << cc.corner_ids.size() << ',' << n
          << ',' << (used ? 1 : 0) << ','
          << (has_error ? sum / static_cast<double>(n) : nan) << ','
-         << (has_error ? max_err : nan) << '\n';
+         << (has_error ? max_err : nan) << ',' << (holdout ? 1 : 0) << '\n';
 
-      if (has_error) {
+      if (has_error && used) {
         cam_sum[cam_id] += sum;
         cam_count[cam_id] += n;
         cam_max[cam_id] = std::max(cam_max[cam_id], max_err);

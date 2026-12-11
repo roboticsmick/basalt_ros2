@@ -47,6 +47,7 @@ int main(int argc, char **argv) {
   int skip_images = 1;
   std::string output_format = "json";
   bool no_gui = false;
+  int holdout_every = 0;
 
   CLI::App app{"Calibrate IMU"};
 
@@ -78,6 +79,11 @@ int main(int argc, char **argv) {
                "convergence, save, and write per_image_reprojection.csv. "
                "Exit 0 converged, 1 a stage failed, 2 not converged.");
 
+  app.add_option("--holdout-every", holdout_every,
+                 "With --no-gui: keep every n-th frame out of the solve and "
+                 "report its reprojection error separately (0 = off, else >= 2).")
+      ->check(CLI::Range(0, 1000000));
+
   try {
     app.parse(argc, argv);
   } catch (const CLI::ParseError &e) {
@@ -88,6 +94,14 @@ int main(int argc, char **argv) {
   basalt::CamCalib cv(dataset_path, dataset_type, aprilgrid_path, result_path,
                       cache_dataset_name, skip_images, cam_types, !no_gui,
                       save_yaml);
+
+  if (holdout_every == 1 || (holdout_every > 0 && !no_gui)) {
+    std::cerr << "ERROR: --holdout-every needs --no-gui and a value of 0 or "
+                 "at least 2"
+              << std::endl;
+    return 1;
+  }
+  cv.setHoldoutEvery(holdout_every);
 
   if (no_gui) {
     // Upper bound on optimiser iterations; the GUI's opt_until_converge

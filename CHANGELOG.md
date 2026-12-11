@@ -4,6 +4,12 @@ All notable changes to `basalt_ros2`. Format follows Added / Changed / Fixed, ne
 
 This file tracks shipped changes. Planning and review detail lives in `dev/notes/`.
 
+## 2026-12-12
+
+### Added
+
+- `basalt_calibrate --no-gui --holdout-every N` keeps every N-th frame out of the solve, fits the held-out poses afterwards with the calibration fixed, and reports their error separately. `per_image_reprojection.csv` gains a `holdout` column, and `run_status.json` gains `train` and `holdout` blocks (corners, mean, RMS, median, p90 in px). Tests: `test_holdout_frames_are_scored_but_not_solved`, `test_no_holdout_reports_zero_holdout_rows`, `test_holdout_every_one_refused`.
+
 ## 2026-12-11
 
 ### Added

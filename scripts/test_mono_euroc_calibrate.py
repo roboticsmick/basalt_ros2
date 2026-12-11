@@ -141,10 +141,11 @@ def _aprilgrid(tmp_path: Path) -> Path:
     return path
 
 
-def _run(dataset: Path, result: Path, grid: Path, cam_types: list[str]) -> subprocess.CompletedProcess:
+def _run(dataset: Path, result: Path, grid: Path, cam_types: list[str],
+         extra: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
     assert BINARY.is_file(), f'build basalt_calibrate first, or set BASALT_CALIBRATE: {BINARY}'
     cmd = [str(BINARY), '--no-gui', '--dataset-path', str(dataset), '--dataset-type', 'euroc',
-           '--aprilgrid', str(grid), '--result-path', str(result), '--cam-types', *cam_types]
+           '--aprilgrid', str(grid), '--result-path', str(result), '--cam-types', *cam_types, *extra]
     return subprocess.run(cmd, capture_output=True, text=True, timeout=600)
 
 
@@ -345,3 +346,62 @@ def test_downscaled_dataset_exports_source_intrinsics(tmp_path):
     assert s['fy'] == pytest.approx(k_full[1, 1], rel=0.005)
     assert s['cx'] == pytest.approx(k_full[0, 2], abs=1.5)
     assert s['cy'] == pytest.approx(k_full[1, 2], abs=1.5)
+
+
+def test_holdout_frames_are_scored_but_not_solved(tmp_path, frames):
+    images = [f[0] for f in frames]
+    held = [i for i in range(len(images)) if i % 4 == 3]
+    (tmp_path / 'a').mkdir()
+    (tmp_path / 'b').mkdir()
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path / 'a', images)
+    proc = _run(dataset, tmp_path / 'a' / 'result', grid, ['pinhole'], ('--holdout-every', '4'))
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+
+    with open(tmp_path / 'a' / 'result' / 'per_image_reprojection.csv') as f:
+        rows = list(csv.DictReader(f))
+    assert [i for i, r in enumerate(rows) if r['holdout'] == '1'] == held
+    for i, r in enumerate(rows):
+        assert r['used'] == ('0' if i in held else '1')
+        # Held-out frames still get a fitted pose and a real error.
+        assert int(r['num_projected']) == ALL_CORNERS
+        assert 0.005 < float(r['mean_px']) < 0.5
+
+    status = json.loads((tmp_path / 'a' / 'result' / 'run_status.json').read_text())
+    assert status['frames_used'] == [len(images) - len(held)]
+    assert status['holdout_every'] == 4 and status['holdout_converged'] is True
+    assert status['holdout']['corners'] == len(held) * ALL_CORNERS
+    assert status['train']['corners'] == (len(images) - len(held)) * ALL_CORNERS
+    for part in ('train', 'holdout'):
+        st = status[part]
+        assert 0.005 < st['median_px'] <= st['p90_px'] < 0.5
+        assert st['mean_px'] <= st['rms_px'] < 0.5
+
+    # The saved intrinsics must equal a solve on a dataset without the
+    # held-out frames, so the held-out frames cannot have leaked in.
+    kept = [img for i, img in enumerate(images) if i not in held]
+    dataset_b = _mono_dataset(tmp_path / 'b', kept)
+    proc = _run(dataset_b, tmp_path / 'b' / 'result', grid, ['pinhole'])
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    (a,) = _intrinsics(tmp_path / 'a' / 'result')
+    (b,) = _intrinsics(tmp_path / 'b' / 'result')
+    for key in ('fx', 'fy', 'cx', 'cy'):
+        assert a[key] == pytest.approx(b[key], rel=1e-5)
+
+
+def test_no_holdout_reports_zero_holdout_rows(tmp_path, frames):
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames[:6]])
+    proc = _run(dataset, tmp_path / 'result', _aprilgrid(tmp_path), ['pinhole'])
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    with open(tmp_path / 'result' / 'per_image_reprojection.csv') as f:
+        rows = list(csv.DictReader(f))
+    assert [r['holdout'] for r in rows] == ['0'] * 6
+    status = json.loads((tmp_path / 'result' / 'run_status.json').read_text())
+    assert 'holdout' not in status and status['train']['corners'] == 6 * ALL_CORNERS
+
+
+def test_holdout_every_one_refused(tmp_path, frames):
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames[:4]])
+    proc = _run(dataset, tmp_path / 'result', _aprilgrid(tmp_path), ['pinhole'], ('--holdout-every', '1'))
+    assert proc.returncode == 1
+    assert '--holdout-every needs --no-gui' in proc.stderr
