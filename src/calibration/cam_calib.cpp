@@ -363,6 +363,11 @@ void CamCalib::computeProjections() {
     }
   }
 
+  // WHY: the polar and azimuth plotters are created only by initGui(), so a
+  // no-GUI run dereferenced null plotters here from initOptimization(). The
+  // projections above are still needed for the per-image report.
+  if (!show_gui) return;
+
   while (polar_data_log.size() < calib_opt->calib->intrinsics.size()) {
     polar_data_log.emplace_back(new pangolin::DataLog);
   }
@@ -410,6 +415,11 @@ void CamCalib::computeProjections() {
 }
 
 void CamCalib::detectCorners() {
+  if (!vio_dataset) {
+    std::cerr << "No dataset loaded. Press load_dataset first." << std::endl;
+    return;
+  }
+
   if (processing_thread) {
     processing_thread->join();
     processing_thread.reset();
@@ -745,19 +755,19 @@ void CamCalib::initCamPoses() {
             << std::endl;
 }
 
-void CamCalib::initCamExtrinsics() {
+bool CamCalib::initCamExtrinsics() {
   if (calib_init_poses.empty()) {
     std::cerr << "No initial camera poses. Press init_cam_poses initialize "
                  "camera poses "
               << std::endl;
-    return;
+    return false;
   }
 
   if (!calib_opt.get() || !calib_opt->calibInitialized()) {
     std::cerr << "No initial intrinsics. Press init_intrinsics initialize "
                  "intrinsics"
               << std::endl;
-    return;
+    return false;
   }
 
   // Camera graph. Stores the edge from i to j with weight w and timestamp. i
@@ -855,7 +865,19 @@ void CamCalib::initCamExtrinsics() {
     std::cout << "T_c0_c" << j << ":\n"
               << calib_opt->calib->T_i_c[j].matrix() << std::endl;
   }
-}  // namespace basalt
+
+  bool all_connected = true;
+  for (size_t j = 0; j < cameras_initialized.size(); j++) {
+    if (!cameras_initialized[j]) {
+      std::cerr << "Camera " << j
+                << " shares no frame with the others; its extrinsics stay "
+                   "identity"
+                << std::endl;
+      all_connected = false;
+    }
+  }
+  return all_connected;
+}
 
 void CamCalib::initOptimization() {
   if (!calib_opt) {
@@ -933,6 +955,18 @@ void CamCalib::loadDataset() {
   dataset_io->read(dataset_path);
 
   vio_dataset = dataset_io->get_data();
+
+  // WHY: a camera-count mismatch aborted later in resetCalib's assert (GUI)
+  // or reached the solver with the wrong model list. Refuse it at load.
+  if (!vio_dataset || cam_types.size() != vio_dataset->get_num_cams()) {
+    std::cerr << "ERROR: dataset has "
+              << (vio_dataset ? vio_dataset->get_num_cams() : 0)
+              << " camera(s) but " << cam_types.size()
+              << " --cam-types were given" << std::endl;
+    vio_dataset.reset();
+    return;
+  }
+
   setNumCameras(vio_dataset->get_num_cams());
 
   if (skip_images > 1) {
@@ -1244,5 +1278,327 @@ void CamCalib::drawImageOverlay(pangolin::View &v, size_t cam_id) {
 }
 
 bool CamCalib::hasCorners() const { return !calib_corners.empty(); }
+
+std::string CamCalib::datasetStamp() const {
+  BASALT_ASSERT(vio_dataset);
+
+  // The file whose rewrite marks a new dataset: data.csv for EuRoC (the
+  // stills converter writes the same timestamps for every dataset), the bag
+  // itself otherwise.
+  std::string key_file = dataset_path;
+  if (dataset_type == "euroc") key_file = dataset_path + "/mav0/cam0/data.csv";
+
+  std::error_code ec;
+  const std::string canonical = fs::weakly_canonical(dataset_path, ec).string();
+  const auto mtime = fs::last_write_time(key_file, ec);
+  const auto size = fs::is_regular_file(key_file, ec) ? fs::file_size(key_file, ec)
+                                                       : 0;
+
+  std::ostringstream os;
+  os << "dataset_path=" << canonical << '\n'
+     << "dataset_type=" << dataset_type << '\n'
+     << "key_file_mtime=" << mtime.time_since_epoch().count() << '\n'
+     << "key_file_size=" << size << '\n'
+     << "num_cams=" << vio_dataset->get_num_cams() << '\n'
+     << "num_frames=" << vio_dataset->get_image_timestamps().size() << '\n'
+     << "skip_images=" << skip_images << '\n'
+     << "aprilgrid=" << april_grid.getTagCols() << 'x'
+     << april_grid.getTagRows() << ','
+     << april_grid.aprilgrid_corner_pos_3d[2][0] << ','
+     << april_grid.aprilgrid_corner_pos_3d.back()[0] << ','
+     << april_grid.aprilgrid_corner_pos_3d.back()[1] << '\n';
+  return os.str();
+}
+
+size_t CamCalib::countUsedFrames(size_t cam_id) const {
+  BASALT_ASSERT(calib_opt);
+  BASALT_ASSERT(vio_dataset);
+
+  size_t used = 0;
+  for (const int64_t t_ns : vio_dataset->get_image_timestamps()) {
+    const auto it = calib_corners.find(TimeCamId(t_ns, cam_id));
+    if (it != calib_corners.end() &&
+        it->second.corner_ids.size() >= MIN_CORNERS &&
+        calib_opt->hasPose(t_ns)) {
+      used++;
+    }
+  }
+  return used;
+}
+
+namespace {
+
+bool removeIfExists(const std::string &path) {
+  std::error_code ec;
+  fs::remove(path, ec);
+  if (ec) {
+    std::cerr << "ERROR: cannot remove " << path << ": " << ec.message()
+              << std::endl;
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+int CamCalib::runHeadless(int max_iterations) {
+  BASALT_ASSERT(max_iterations > 0);
+  BASALT_ASSERT(!show_gui);
+
+  constexpr size_t MIN_FRAMES = 2;
+  constexpr size_t MIN_USED_FRAMES_PER_CAM = 3;
+
+  const std::string report_path = cache_path + "per_image_reprojection.csv";
+  const std::string status_path = cache_path + "run_status.json";
+  const std::string stamp_path =
+      cache_path + cache_dataset_name + "_dataset_stamp.txt";
+
+  // WHY: a failed run left the previous run's calibration.json and report in
+  // place, and loadDataset reloaded the old calibration.json as a starting
+  // point. Remove every output first so a failure leaves no stale result.
+  for (const std::string &p :
+       {cache_path + "calibration.json", cache_path + "calibration.yaml",
+        report_path, status_path}) {
+    if (!removeIfExists(p)) return 1;
+  }
+
+  loadDataset();
+  if (!vio_dataset) return 1;
+  if (vio_dataset->get_image_timestamps().size() < MIN_FRAMES) {
+    std::cerr << "ERROR: dataset has "
+              << vio_dataset->get_image_timestamps().size()
+              << " frame(s); at least " << MIN_FRAMES << " are needed: "
+              << dataset_path << std::endl;
+    return 1;
+  }
+
+  // WHY: every stills dataset gets the same synthetic timestamps, so corners
+  // or poses cached in --result-path by another dataset matched by timestamp
+  // and were reused silently, giving wrong intrinsics with exit 0.
+  const std::string stamp = datasetStamp();
+  if (!calib_corners.empty() || !calib_init_poses.empty()) {
+    std::ifstream is(stamp_path);
+    const std::string cached((std::istreambuf_iterator<char>(is)),
+                             std::istreambuf_iterator<char>());
+    if (cached != stamp) {
+      std::cerr << "ERROR: " << cache_path
+                << " holds cached corners or poses from another dataset, or "
+                   "without "
+                << stamp_path
+                << ". Use a fresh --result-path, or copy the stamp file with "
+                   "the corner cache."
+                << std::endl;
+      return 1;
+    }
+  }
+
+  if (calib_corners.empty()) detectCorners();
+  {
+    std::ofstream os(stamp_path);
+    os << stamp;
+    os.close();
+    if (!os) {
+      std::cerr << "ERROR: cannot write " << stamp_path << std::endl;
+      return 1;
+    }
+  }
+
+  size_t frames_with_corners = 0;
+  for (const auto &kv : calib_corners) {
+    if (!kv.second.corner_ids.empty()) frames_with_corners++;
+  }
+  if (frames_with_corners == 0) {
+    std::cerr << "ERROR: no AprilGrid corners detected in any image"
+              << std::endl;
+    return 1;
+  }
+
+  initCamIntrinsics();
+  if (!calib_opt || !calib_opt->calibInitialized()) {
+    std::cerr << "ERROR: intrinsics initialisation failed" << std::endl;
+    return 1;
+  }
+  for (size_t i = 0; i < calib_opt->calib->intrinsics.size(); i++) {
+    // WHY: resetCalib silently substitutes a default model for an unknown
+    // name (fov, typos), which then calibrated and exited 0.
+    if (calib_opt->calib->intrinsics[i].getName() != cam_types[i]) {
+      std::cerr << "ERROR: unknown camera model '" << cam_types[i]
+                << "'. Use pinhole, pinhole-radtan8, kb4, ds, eucm or ucm."
+                << std::endl;
+      return 1;
+    }
+    const auto p = calib_opt->calib->intrinsics[i].getParam();
+    if (!(p[0] > 0 && p[1] > 0)) {
+      std::cerr << "ERROR: camera " << i << " has no initial intrinsics"
+                << std::endl;
+      return 1;
+    }
+  }
+
+  initCamPoses();
+  if (calib_init_poses.empty()) {
+    std::cerr << "ERROR: no initial camera poses" << std::endl;
+    return 1;
+  }
+
+  if (!initCamExtrinsics()) {
+    std::cerr << "ERROR: camera extrinsics could not be initialised"
+              << std::endl;
+    return 1;
+  }
+  initOptimization();
+
+  // WHY: with no usable frame the solver sees an empty system, reports
+  // converged on the first step and the initial guess was saved with exit 0.
+  std::vector<size_t> used_frames(calib_opt->calib->intrinsics.size(), 0);
+  for (size_t c = 0; c < used_frames.size(); c++) {
+    used_frames[c] = countUsedFrames(c);
+    if (used_frames[c] < MIN_USED_FRAMES_PER_CAM) {
+      std::cerr << "ERROR: camera " << c << " has " << used_frames[c]
+                << " usable frame(s) (at least " << MIN_CORNERS
+                << " corners and an initial pose); at least "
+                << MIN_USED_FRAMES_PER_CAM << " are needed" << std::endl;
+      return 1;
+    }
+  }
+
+  bool converged = false;
+  for (int it = 0; it < max_iterations && !converged; it++) {
+    converged = optimizeWithParam(true);
+  }
+  if (!converged) {
+    std::cerr << "WARNING: optimiser did not converge in " << max_iterations
+              << " iterations; results saved anyway" << std::endl;
+  }
+
+  for (size_t i = 0; i < calib_opt->calib->intrinsics.size(); i++) {
+    if (!calib_opt->calib->intrinsics[i].getParam().allFinite() ||
+        !calib_opt->calib->T_i_c[i].matrix().allFinite()) {
+      std::cerr << "ERROR: camera " << i
+                << " calibration is not finite; nothing saved" << std::endl;
+      return 1;
+    }
+  }
+
+  computeProjections();
+  saveCalib();
+  std::error_code ec;
+  if (!fs::is_regular_file(cache_path + "calibration.json", ec) ||
+      fs::file_size(cache_path + "calibration.json", ec) == 0) {
+    std::cerr << "ERROR: calibration.json was not written to " << cache_path
+              << std::endl;
+    return 1;
+  }
+
+  if (!writeReprojectionReport(report_path)) return 1;
+
+  const int exit_code = converged ? 0 : 2;
+  std::ofstream os(status_path);
+  os << "{\n  \"exit_code\": " << exit_code
+     << ",\n  \"converged\": " << (converged ? "true" : "false")
+     << ",\n  \"dataset_path\": \""
+     << fs::weakly_canonical(dataset_path, ec).string()
+     << "\",\n  \"frames_used\": [";
+  for (size_t c = 0; c < used_frames.size(); c++) {
+    os << (c ? ", " : "") << used_frames[c];
+  }
+  os << "]\n}\n";
+  os.close();
+  if (!os) {
+    std::cerr << "ERROR: cannot write " << status_path << std::endl;
+    return 1;
+  }
+  return exit_code;
+}
+
+bool CamCalib::writeReprojectionReport(const std::string &path) {
+  if (!calib_opt || !vio_dataset) {
+    std::cerr << "ERROR: no calibration to report" << std::endl;
+    return false;
+  }
+  BASALT_ASSERT(!path.empty());
+  BASALT_ASSERT(calib_opt->calib->intrinsics.size() ==
+                vio_dataset->get_num_cams());
+
+  std::ofstream os(path);
+  if (!os.is_open()) {
+    std::cerr << "ERROR: cannot write " << path << std::endl;
+    return false;
+  }
+  os << "timestamp_ns,cam_id,num_corners,num_projected,used,mean_px,max_px\n";
+  os.precision(6);
+  os << std::fixed;
+
+  const size_t num_cams = calib_opt->calib->intrinsics.size();
+  std::vector<double> cam_sum(num_cams, 0.0);
+  std::vector<double> cam_max(num_cams, 0.0);
+  std::vector<size_t> cam_count(num_cams, 0);
+  std::vector<size_t> cam_frames(num_cams, 0);
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+
+  for (const int64_t t_ns : vio_dataset->get_image_timestamps()) {
+    for (size_t cam_id = 0; cam_id < num_cams; cam_id++) {
+      const TimeCamId tcid(t_ns, cam_id);
+      const auto cc_it = calib_corners.find(tcid);
+      const auto rc_it = reprojected_corners.find(tcid);
+      if (cc_it == calib_corners.end() || rc_it == reprojected_corners.end() ||
+          cc_it->second.corner_ids.empty()) {
+        continue;
+      }
+
+      const CalibCornerData &cc = cc_it->second;
+      const ProjectedCornerData &rc = rc_it->second;
+      const bool used =
+          cc.corner_ids.size() >= MIN_CORNERS && calib_opt->hasPose(t_ns);
+
+      double sum = 0.0;
+      double max_err = 0.0;
+      size_t n = 0;
+      // WHY: a frame outside the optimisation has no pose, so its
+      // projection used an identity pose and the errors were meaningless.
+      if (used) {
+        for (size_t k = 0; k < cc.corner_ids.size(); k++) {
+          const size_t id = static_cast<size_t>(cc.corner_ids[k]);
+          if (id >= rc.corners_proj.size() || !rc.corners_proj_success[id]) {
+            continue;
+          }
+          const double err = (cc.corners[k] - rc.corners_proj[id]).norm();
+          sum += err;
+          max_err = std::max(max_err, err);
+          n++;
+        }
+      }
+
+      const bool has_error = n > 0;
+      os << t_ns << ',' << cam_id << ',' << cc.corner_ids.size() << ',' << n
+         << ',' << (used ? 1 : 0) << ','
+         << (has_error ? sum / static_cast<double>(n) : nan) << ','
+         << (has_error ? max_err : nan) << '\n';
+
+      if (has_error) {
+        cam_sum[cam_id] += sum;
+        cam_count[cam_id] += n;
+        cam_max[cam_id] = std::max(cam_max[cam_id], max_err);
+        cam_frames[cam_id]++;
+      }
+    }
+  }
+
+  os.close();
+  if (!os) {
+    std::cerr << "ERROR: failed writing " << path << std::endl;
+    return false;
+  }
+
+  std::cout << "Per-image reprojection report: " << path << std::endl;
+  for (size_t c = 0; c < num_cams; c++) {
+    const double mean =
+        cam_count[c] > 0 ? cam_sum[c] / static_cast<double>(cam_count[c]) : 0;
+    std::cout << "  cam" << c << ": " << cam_frames[c] << " frames, "
+              << cam_count[c] << " corners, mean " << mean << " px, max "
+              << cam_max[c] << " px" << std::endl;
+  }
+  return true;
+}
 
 }  // namespace basalt

@@ -276,6 +276,10 @@ class PosesOptimization {
     aprilgrid_corners_measurements.back().corner_id = corner_id;
   }
 
+  /// @brief True when an initial pose was added for this timestamp, i.e. the
+  /// frame takes part in the optimisation.
+  bool hasPose(int64_t t_ns) const { return timestam_to_pose.count(t_ns) > 0; }
+
   void addPoseMeasurement(int64_t t_ns, const Sophus::SE3d &pose) {
     timestam_to_pose[t_ns] = pose;
   }

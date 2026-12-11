@@ -91,11 +91,9 @@ class EurocVioDataset : public VioDataset {
   std::vector<ImageData> get_image_data(int64_t t_ns) {
     std::vector<ImageData> res(num_cams);
 
-    const std::vector<std::string> folder = {"/mav0/cam0/", "/mav0/cam1/"};
-
     for (size_t i = 0; i < num_cams; i++) {
-      std::string full_image_path =
-          path + folder[i] + "data/" + image_path[t_ns];
+      std::string full_image_path = path + "/mav0/cam" + std::to_string(i) +
+                                    "/data/" + image_path[t_ns];
 
       if (fs::exists(full_image_path)) {
         cv::Mat img = cv::imread(full_image_path, cv::IMREAD_UNCHANGED);
@@ -159,7 +157,28 @@ class EurocIO : public DatasetIoInterface {
 
     data.reset(new EurocVioDataset);
 
-    data->num_cams = 2;
+    // WHY: num_cams was hard-coded to 2, so a single-camera dataset needed
+    // two --cam-types, camera 1 never initialised and calibration stopped.
+    // Count the consecutive mav0/camN/ folders that hold a data.csv instead.
+    constexpr size_t MAX_EUROC_CAMS = 16;
+    size_t num_cams = 0;
+    while (num_cams < MAX_EUROC_CAMS &&
+           fs::exists(path + "/mav0/cam" + std::to_string(num_cams) +
+                      "/data.csv")) {
+      num_cams++;
+    }
+    if (num_cams == 0) {
+      std::cerr << "No mav0/cam0/data.csv in " << path << std::endl;
+    }
+    const std::string next_dir =
+        path + "/mav0/cam" + std::to_string(num_cams + 1) + "/data.csv";
+    if (num_cams > 0 && (num_cams == MAX_EUROC_CAMS || fs::exists(next_dir))) {
+      std::cerr << "WARNING: using cam0 to cam" << num_cams - 1
+                << " only; camera folders must be numbered without gaps, at "
+                   "most "
+                << MAX_EUROC_CAMS << std::endl;
+    }
+    data->num_cams = num_cams;
     data->path = path;
 
     read_image_timestamps(path + "/mav0/cam0/");
@@ -176,13 +195,12 @@ class EurocIO : public DatasetIoInterface {
     }
 
     data->exposure_times.resize(data->num_cams);
-    if (fs::exists(path + "/mav0/cam0/exposure.csv")) {
-      std::cout << "Loading exposure times for cam0" << std::endl;
-      read_exposure(path + "/mav0/cam0/", data->exposure_times[0]);
-    }
-    if (fs::exists(path + "/mav0/cam1/exposure.csv")) {
-      std::cout << "Loading exposure times for cam1" << std::endl;
-      read_exposure(path + "/mav0/cam1/", data->exposure_times[1]);
+    for (size_t i = 0; i < data->num_cams; i++) {
+      const std::string cam_dir = path + "/mav0/cam" + std::to_string(i) + "/";
+      if (fs::exists(cam_dir + "exposure.csv")) {
+        std::cout << "Loading exposure times for cam" << i << std::endl;
+        read_exposure(cam_dir, data->exposure_times[i]);
+      }
     }
   }
 

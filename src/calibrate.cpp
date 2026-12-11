@@ -46,6 +46,7 @@ int main(int argc, char **argv) {
   std::string cache_dataset_name = "calib-cam";
   int skip_images = 1;
   std::string output_format = "json";
+  bool no_gui = false;
 
   CLI::App app{"Calibrate IMU"};
 
@@ -65,12 +66,17 @@ int main(int argc, char **argv) {
 
   app.add_option("--skip-images", skip_images, "Number of images to skip");
   app.add_option("--cam-types", cam_types,
-                 "Type of cameras (pinhole, pinhole-radtan8, ds, kb4, eucm, ucm, fov)")
+                 "Type of cameras (pinhole, pinhole-radtan8, ds, kb4, eucm, ucm)")
       ->required();
   app.add_option("--output-format", output_format,
                  "Output format: json (default) or yaml. "
                  "When yaml is chosen both calibration.json and calibration.yaml "
                  "are written — JSON is kept for the basalt_calibrate_imu pipeline step.");
+
+  app.add_flag("--no-gui", no_gui,
+               "Run every stage without the GUI: detect, init, optimise to "
+               "convergence, save, and write per_image_reprojection.csv. "
+               "Exit 0 converged, 1 a stage failed, 2 not converged.");
 
   try {
     app.parse(argc, argv);
@@ -80,8 +86,15 @@ int main(int argc, char **argv) {
 
   const bool save_yaml = (output_format == "yaml");
   basalt::CamCalib cv(dataset_path, dataset_type, aprilgrid_path, result_path,
-                      cache_dataset_name, skip_images, cam_types,
-                      /*show_gui=*/true, save_yaml);
+                      cache_dataset_name, skip_images, cam_types, !no_gui,
+                      save_yaml);
+
+  if (no_gui) {
+    // Upper bound on optimiser iterations; the GUI's opt_until_converge
+    // normally converges in tens.
+    constexpr int MAX_OPT_ITERATIONS = 200;
+    return cv.runHeadless(MAX_OPT_ITERATIONS);
+  }
 
   cv.renderingLoop();
 

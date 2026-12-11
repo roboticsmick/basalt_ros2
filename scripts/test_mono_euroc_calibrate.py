@@ -1,0 +1,347 @@
+"""End-to-end tests: basalt_calibrate --no-gui on synthetic EuRoC datasets.
+
+Renders a Kalibr-style AprilGrid seen by a known pinhole camera, runs the real
+binary, and checks the recovered intrinsics. Needs a built basalt_calibrate:
+set BASALT_CALIBRATE, or build into ros2_ws/build/basalt_ros2/.
+
+Run from src/basalt_ros2: python3 -m pytest scripts/test_mono_euroc_calibrate.py
+"""
+
+import csv
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import export_mono_intrinsics as emi  # noqa: E402
+import stills_to_euroc as s2e  # noqa: E402
+
+BINARY = Path(os.environ.get(
+    'BASALT_CALIBRATE', HERE.parents[2] / 'build' / 'basalt_ros2' / 'basalt_calibrate'))
+
+TAG_COLS, TAG_ROWS = 6, 6
+TAG_SIZE, TAG_SPACING = 0.088, 0.3
+TAG_PX = 80                                   # 10 cells of 8 texels
+PITCH_PX = round(TAG_PX * (1 + TAG_SPACING))  # 104
+GAP_PX = PITCH_PX - TAG_PX                    # 24
+MARGIN_PX = 60
+RES = TAG_SIZE / TAG_PX                       # metres per texel
+
+W, H = 800, 600
+K_TRUE = np.array([[600.0, 0, 395.0], [0, 600.0, 305.0], [0, 0, 1]])
+BASELINE = np.array([-0.10, 0.0, 0.0])        # cam1 position in cam0 frame
+ALL_CORNERS = TAG_COLS * TAG_ROWS * 4
+
+
+def _tag_image(dictionary, tag_id: int) -> np.ndarray:
+    """AprilTag 36h11 with Kalibr's 2-cell black border (OpenCV 4.6 and 4.7+ APIs)."""
+    if hasattr(cv2.aruco, 'generateImageMarker'):
+        tag = cv2.aruco.generateImageMarker(dictionary, tag_id, TAG_PX, borderBits=2)
+    else:
+        tag = cv2.aruco.drawMarker(dictionary, tag_id, TAG_PX, borderBits=2)
+    # NOTE: OpenCV draws 36h11 rotated 180 degrees from the Kalibr/ethz
+    # convention. Both decode the same id, but basalt's corner 0 then lands on
+    # the tag's top-right instead of bottom-left (measured 59 px median error).
+    return np.rot90(tag, 2)
+
+
+def _board_texture(perm: list[int] | None = None) -> np.ndarray:
+    """Kalibr AprilGrid: tag id = cols * y + x, y up, black squares at tag corners.
+
+    perm, when given, prints tag perm[i] in grid slot i: the ids still decode
+    but the geometry is wrong, so the frame fails pose initialisation.
+    """
+    board_px = (TAG_COLS - 1) * PITCH_PX + TAG_PX
+    size = board_px + 2 * MARGIN_PX
+    tex = np.full((size, size), 255, np.uint8)
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    for y in range(TAG_ROWS):
+        for x in range(TAG_COLS):
+            slot = TAG_COLS * y + x
+            tag = _tag_image(dictionary, perm[slot] if perm else slot)
+            c0 = MARGIN_PX + x * PITCH_PX
+            r0 = MARGIN_PX + board_px - y * PITCH_PX - TAG_PX
+            tex[r0:r0 + TAG_PX, c0:c0 + TAG_PX] = tag
+            for dr in (-GAP_PX, TAG_PX):
+                for dc in (-GAP_PX, TAG_PX):
+                    tex[r0 + dr:r0 + dr + GAP_PX, c0 + dc:c0 + dc + GAP_PX] = 0
+    return tex
+
+
+def _texel_to_board() -> np.ndarray:
+    """Homography from texel (u, v) to board metres (X, Y), pixel centres at integers."""
+    board_px = (TAG_COLS - 1) * PITCH_PX + TAG_PX
+    u0 = MARGIN_PX - 0.5
+    v0 = MARGIN_PX + board_px - 0.5
+    return np.array([[RES, 0, -u0 * RES], [0, -RES, v0 * RES], [0, 0, 1]])
+
+
+def _rot(ax: float, ay: float, az: float) -> np.ndarray:
+    rvec = np.array([ax, ay, az], float)
+    return cv2.Rodrigues(rvec)[0]
+
+
+def _poses(n: int) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Board-to-cam0 poses: tilted up to ~35 degrees, 0.9 to 1.3 m away."""
+    rng = np.random.default_rng(7)
+    centre = np.array([0.33, 0.33, 0.0])
+    poses = []
+    for _ in range(n):
+        R = _rot(np.pi + rng.uniform(-0.6, 0.6), rng.uniform(-0.6, 0.6), rng.uniform(-0.4, 0.4))
+        t = -R @ centre + np.array([rng.uniform(-0.08, 0.08), rng.uniform(-0.06, 0.06),
+                                    rng.uniform(0.9, 1.3)])
+        poses.append((R, t))
+    return poses
+
+
+def _render(tex: np.ndarray, R: np.ndarray, t: np.ndarray,
+            K: np.ndarray = K_TRUE, size: tuple[int, int] = (W, H)) -> np.ndarray | None:
+    """Render the board, or None if any grid corner falls near the image edge."""
+    corners = np.array([[x * TAG_SIZE * (1 + TAG_SPACING) + dx, y * TAG_SIZE * (1 + TAG_SPACING) + dy, 0]
+                        for y in range(TAG_ROWS) for x in range(TAG_COLS)
+                        for dx, dy in ((0, 0), (TAG_SIZE, 0), (TAG_SIZE, TAG_SIZE), (0, TAG_SIZE))])
+    cam = (R @ corners.T).T + t
+    px = (K @ cam.T).T
+    px = px[:, :2] / px[:, 2:]
+    w, h = size
+    if cam[:, 2].min() <= 0.1 or px[:, 0].min() < 30 or px[:, 0].max() > w - 30 \
+            or px[:, 1].min() < 30 or px[:, 1].max() > h - 30:
+        return None
+    homography = K @ np.column_stack([R[:, 0], R[:, 1], t]) @ _texel_to_board()
+    return cv2.warpPerspective(tex, homography, (w, h), flags=cv2.INTER_LINEAR,
+                               borderMode=cv2.BORDER_CONSTANT, borderValue=128)
+
+
+def _render_set(n: int) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Render n frames as (cam0, cam1) images; cam1 sits BASELINE from cam0."""
+    tex = _board_texture()
+    frames = []
+    for R, t in _poses(4 * n):
+        img0 = _render(tex, R, t)
+        img1 = _render(tex, R, t - BASELINE)
+        if img0 is not None and img1 is not None:
+            frames.append((img0, img1))
+        if len(frames) == n:
+            return frames
+    raise AssertionError(f'only {len(frames)} of {n} frames fit in the image')
+
+
+def _aprilgrid(tmp_path: Path) -> Path:
+    path = tmp_path / 'aprilgrid.json'
+    path.write_text(json.dumps({'tagCols': TAG_COLS, 'tagRows': TAG_ROWS,
+                                'tagSize': TAG_SIZE, 'tagSpacing': TAG_SPACING}))
+    return path
+
+
+def _run(dataset: Path, result: Path, grid: Path, cam_types: list[str]) -> subprocess.CompletedProcess:
+    assert BINARY.is_file(), f'build basalt_calibrate first, or set BASALT_CALIBRATE: {BINARY}'
+    cmd = [str(BINARY), '--no-gui', '--dataset-path', str(dataset), '--dataset-type', 'euroc',
+           '--aprilgrid', str(grid), '--result-path', str(result), '--cam-types', *cam_types]
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+
+
+def _intrinsics(result: Path) -> list[dict]:
+    calib = json.loads((result / 'calibration.json').read_text())['value0']
+    return [c['intrinsics'] for c in calib['intrinsics']]
+
+
+@pytest.fixture(scope='module')
+def frames():
+    return _render_set(12)
+
+
+def test_mono_euroc_calibrates_one_camera(tmp_path, frames):
+    stills = tmp_path / 'stills'
+    stills.mkdir()
+    for i, (img0, _) in enumerate(frames):
+        cv2.imwrite(str(stills / f'F{i:03d}.png'), img0)
+    dataset = tmp_path / 'ds'
+    s2e.convert(stills, dataset, 1)
+
+    proc = _run(dataset, tmp_path / 'result', _aprilgrid(tmp_path), ['pinhole'])
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert 'Number of cameras: 1' in proc.stdout
+
+    (intr,) = _intrinsics(tmp_path / 'result')
+    assert intr['fx'] == pytest.approx(K_TRUE[0, 0], rel=0.005)
+    assert intr['fy'] == pytest.approx(K_TRUE[1, 1], rel=0.005)
+    assert intr['cx'] == pytest.approx(K_TRUE[0, 2], abs=2.0)
+    assert intr['cy'] == pytest.approx(K_TRUE[1, 2], abs=2.0)
+
+    with open(tmp_path / 'result' / 'per_image_reprojection.csv') as f:
+        rows = list(csv.DictReader(f))
+    with open(dataset / 'manifest.csv') as f:
+        manifest = [int(r['timestamp_ns']) for r in csv.DictReader(f)]
+    assert [int(r['timestamp_ns']) for r in rows] == manifest
+    for r in rows:
+        assert r['used'] == '1' and r['cam_id'] == '0'
+        assert int(r['num_corners']) == ALL_CORNERS
+        assert int(r['num_projected']) == ALL_CORNERS
+        # A lower bound too, so an all-zero report cannot pass.
+        assert 0.005 < float(r['mean_px']) < 0.5
+        assert float(r['mean_px']) <= float(r['max_px']) < 2.0
+    status = json.loads((tmp_path / 'result' / 'run_status.json').read_text())
+    assert status['exit_code'] == 0 and status['frames_used'] == [len(frames)]
+    assert Path(status['dataset_path']) == dataset.resolve()
+
+
+def test_stereo_euroc_still_loads_two_cameras(tmp_path, frames):
+    dataset = tmp_path / 'ds'
+    for cam in (0, 1):
+        data = dataset / 'mav0' / f'cam{cam}' / 'data'
+        data.mkdir(parents=True)
+        lines = ['#timestamp [ns],filename']
+        for i, pair in enumerate(frames):
+            t_ns = s2e.FIRST_TIMESTAMP_NS + i * s2e.TIMESTAMP_STEP_NS
+            cv2.imwrite(str(data / f'{t_ns}.png'), pair[cam])
+            lines.append(f'{t_ns},{t_ns}.png')
+        (data.parent / 'data.csv').write_text('\n'.join(lines) + '\n')
+
+    proc = _run(dataset, tmp_path / 'result', _aprilgrid(tmp_path), ['pinhole', 'pinhole'])
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert 'Number of cameras: 2' in proc.stdout
+    for intr in _intrinsics(tmp_path / 'result'):
+        assert intr['fx'] == pytest.approx(K_TRUE[0, 0], rel=0.005)
+    with open(tmp_path / 'result' / 'per_image_reprojection.csv') as f:
+        assert {r['cam_id'] for r in csv.DictReader(f)} == {'0', '1'}
+    calib = json.loads((tmp_path / 'result' / 'calibration.json').read_text())['value0']
+    t_c0_c1 = calib['T_imu_cam'][1]
+    assert t_c0_c1['px'] == pytest.approx(BASELINE[0], abs=0.002)
+
+
+def test_cam_type_count_mismatch_fails_cleanly(tmp_path, frames):
+    stills = tmp_path / 'stills'
+    stills.mkdir()
+    for i, (img0, _) in enumerate(frames[:3]):
+        cv2.imwrite(str(stills / f'F{i:03d}.png'), img0)
+    dataset = tmp_path / 'ds'
+    s2e.convert(stills, dataset, 1)
+    proc = _run(dataset, tmp_path / 'result', _aprilgrid(tmp_path), ['pinhole', 'pinhole'])
+    assert proc.returncode == 1
+    assert '1 camera(s) but 2 --cam-types' in proc.stderr
+
+
+def _mono_dataset(tmp_path: Path, images: list[np.ndarray], name: str = 'ds', factor: int = 1) -> Path:
+    stills = tmp_path / f'{name}_stills'
+    stills.mkdir()
+    for i, img in enumerate(images):
+        cv2.imwrite(str(stills / f'F{i:03d}.png'), img)
+    dataset = tmp_path / name
+    s2e.convert(stills, dataset, factor)
+    return dataset
+
+
+def _shuffled_frames(n: int) -> list[np.ndarray]:
+    """Frames whose tag ids are shuffled on the board: detected, but no valid pose."""
+    perm = list(np.random.default_rng(3).permutation(TAG_COLS * TAG_ROWS))
+    tex = _board_texture(perm)
+    out = []
+    for R, t in _poses(4 * n):
+        img = _render(tex, R, t)
+        if img is not None:
+            out.append(img)
+        if len(out) == n:
+            return out
+    raise AssertionError('shuffled frames did not fit')
+
+
+def test_frame_without_a_pose_is_reported_unused(tmp_path, frames):
+    images = [f[0] for f in frames] + _shuffled_frames(1)
+    dataset = _mono_dataset(tmp_path, images)
+    proc = _run(dataset, tmp_path / 'result', _aprilgrid(tmp_path), ['pinhole'])
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    with open(tmp_path / 'result' / 'per_image_reprojection.csv') as f:
+        rows = list(csv.DictReader(f))
+    assert [r['used'] for r in rows] == ['1'] * len(frames) + ['0']
+    assert rows[-1]['mean_px'] == 'nan' and rows[-1]['num_projected'] == '0'
+    (intr,) = _intrinsics(tmp_path / 'result')
+    assert intr['fx'] == pytest.approx(K_TRUE[0, 0], rel=0.005)
+
+
+def test_no_usable_frame_exits_1(tmp_path):
+    dataset = _mono_dataset(tmp_path, _shuffled_frames(5))
+    proc = _run(dataset, tmp_path / 'result', _aprilgrid(tmp_path), ['pinhole'])
+    assert proc.returncode == 1, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert 'usable frame' in proc.stderr or 'no initial camera poses' in proc.stderr
+    assert not (tmp_path / 'result' / 'calibration.json').exists()
+
+
+def test_stale_cache_from_another_dataset_refused(tmp_path, frames):
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    first = _mono_dataset(tmp_path, [f[0] for f in frames], 'first')
+    assert _run(first, result, grid, ['pinhole']).returncode == 0
+    second = _mono_dataset(tmp_path, [f[1] for f in frames], 'second')
+    proc = _run(second, result, grid, ['pinhole'])
+    assert proc.returncode == 1
+    assert 'another dataset' in proc.stderr
+    assert not (result / 'calibration.json').exists()
+
+
+def test_corner_cache_reused_with_its_stamp(tmp_path, frames):
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    assert _run(dataset, tmp_path / 'a', grid, ['pinhole']).returncode == 0
+    (tmp_path / 'b').mkdir()
+    for name in ('calib-cam_detected_corners.cereal', 'calib-cam_dataset_stamp.txt'):
+        shutil.copy(tmp_path / 'a' / name, tmp_path / 'b' / name)
+    proc = _run(dataset, tmp_path / 'b', grid, ['pinhole'])
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert 'Loaded detected corners' in proc.stdout
+    assert 'Started detecting corners' not in proc.stdout
+
+
+def test_unknown_camera_model_refused(tmp_path, frames):
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames[:4]])
+    proc = _run(dataset, tmp_path / 'result', _aprilgrid(tmp_path), ['fov'])
+    assert proc.returncode == 1
+    assert "unknown camera model 'fov'" in proc.stderr
+
+
+def test_single_frame_refused(tmp_path, frames):
+    dataset = _mono_dataset(tmp_path, [frames[0][0]])
+    proc = _run(dataset, tmp_path / 'result', _aprilgrid(tmp_path), ['pinhole'])
+    assert proc.returncode == 1
+    assert 'at least 2 are needed' in proc.stderr
+
+
+def test_gap_in_camera_numbering_counts_cam0_only(tmp_path, frames):
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames[:4]])
+    shutil.copytree(dataset / 'mav0' / 'cam0', dataset / 'mav0' / 'cam2')
+    proc = _run(dataset, tmp_path / 'result', _aprilgrid(tmp_path), ['pinhole', 'pinhole'])
+    assert proc.returncode == 1
+    assert '1 camera(s) but 2 --cam-types' in proc.stderr
+    assert 'numbered without gaps' in proc.stderr
+
+
+def test_downscaled_dataset_exports_source_intrinsics(tmp_path):
+    # Render at twice the resolution with a camera whose centre is off-centre
+    # by a fraction of a pixel, calibrate at half size, export, compare.
+    k_full = np.array([[1200.0, 0, 790.3], [0, 1200.0, 610.7], [0, 0, 1]])
+    size = (2 * W, 2 * H)
+    tex = _board_texture()
+    images = []
+    for R, t in _poses(48):
+        img = _render(tex, R, t, k_full, size)
+        if img is not None:
+            images.append(img)
+        if len(images) == 12:
+            break
+    dataset = _mono_dataset(tmp_path, images, factor=2)
+    result = tmp_path / 'result'
+    proc = _run(dataset, result, _aprilgrid(tmp_path), ['pinhole'])
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    s = emi.export(result, dataset, tmp_path / 'export')
+    assert s['image_size'] == list(size)
+    assert s['fx'] == pytest.approx(k_full[0, 0], rel=0.005)
+    assert s['fy'] == pytest.approx(k_full[1, 1], rel=0.005)
+    assert s['cx'] == pytest.approx(k_full[0, 2], abs=1.5)
+    assert s['cy'] == pytest.approx(k_full[1, 2], abs=1.5)

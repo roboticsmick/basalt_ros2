@@ -4,6 +4,25 @@ All notable changes to `basalt_ros2`. Format follows Added / Changed / Fixed, ne
 
 This file tracks shipped changes. Planning and review detail lives in `dev/notes/`.
 
+## 2026-12-11
+
+### Added
+
+- `basalt_calibrate --no-gui` runs every stage in order (detect, init, optimise to convergence or 200 iterations, save) and writes `per_image_reprojection.csv`. Exit 0 converged, 1 a stage failed, 2 not converged. Verified: `scripts/test_mono_euroc_calibrate.py` recovers a synthetic pinhole camera (fx 600) to within 0.5%.
+- `scripts/stills_to_euroc.py` turns a folder of stills into a single-camera EuRoC dataset (8-bit grey, EXIF orientation ignored, synthetic timestamps, `manifest.csv`, optional integer `--downscale`). Tests: `scripts/test_stills_to_euroc.py`.
+- `scripts/export_mono_intrinsics.py` writes `calibration.json`, `intrinsics.json` and a per-image error list at the source resolution. Tests: `scripts/test_export_mono_intrinsics.py`.
+
+### Fixed
+
+- The EuRoC reader always reported two cameras, so a single-camera dataset could not be calibrated. It now counts the `mav0/camN/data.csv` folders present. Regression test: `test_mono_euroc_calibrates_one_camera`.
+- `CamCalib::computeProjections` dereferenced the GUI plotters when no GUI existed. Regression: the `--no-gui` calibration tests crash without the guard.
+- `--no-gui` saved the initial guess with exit 0 when no frame was usable (an empty system reports converged). It now needs at least 3 usable frames per camera and every camera connected by a shared frame. Regression test: `test_no_usable_frame_exits_1`.
+- Corners and poses cached in `--result-path` by another dataset were reused silently, because every stills dataset has the same synthetic timestamps. Caches now carry a dataset stamp and a mismatch exits 1; old outputs are removed at the start of a run. Regression tests: `test_stale_cache_from_another_dataset_refused`, `test_corner_cache_reused_with_its_stamp`.
+- An unknown `--cam-types` name (including `fov`) silently became `eucm`. It now exits 1. Regression test: `test_unknown_camera_model_refused`.
+- `per_image_reprojection.csv` gave errors for frames outside the solve against an identity pose; they are now `nan`, with a `num_projected` column the export weights by. Regression test: `test_frame_without_a_pose_is_reported_unused`.
+- A one-image dataset read past the end of the frame list; `--no-gui` now needs 2 frames. A camera-count mismatch now fails at load in GUI mode too, instead of aborting in an assert. Regression tests: `test_single_frame_refused`, `test_gap_in_camera_numbering_counts_cam0_only`.
+- `export_mono_intrinsics.py` now exports only a converged run made from `--dataset` (`run_status.json`), refuses non-finite intrinsics and an output folder that is an input. `stills_to_euroc.py` exits 1 on a missing input folder and removes a half-written dataset. Tests: `scripts/test_export_mono_intrinsics.py`, `scripts/test_stills_to_euroc.py`, and `test_downscaled_dataset_exports_source_intrinsics` end to end.
+
 ## 2026-09-27 (stage 2: reset path correctness)
 
 ### Added

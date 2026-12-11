@@ -261,6 +261,42 @@ cd $DEV_HOME/ros2_ws/build/basalt_ros2
   --output-format yaml
 ```
 
+#### Single camera from still images
+
+Calibrates one camera from a folder of JPEG or PNG stills of the AprilGrid, for example a GoPro. No IMU step follows.
+
+**1. Convert the stills to a single-camera EuRoC dataset.** Images are written as 8-bit grey in stored pixel order, with EXIF rotation ignored, and with synthetic timestamps. `manifest.csv` maps each timestamp back to its source file.
+
+```bash
+cd $DEV_HOME/ros2_ws/src/basalt_ros2
+python3 scripts/stills_to_euroc.py --input <stills folder> --output <dataset folder>
+```
+
+**2. Calibrate without the GUI.** Use a fresh `--result-path` for each dataset and each camera model. A run refuses a folder whose cached corners or poses come from another dataset, and writes `run_status.json` with its exit code, dataset path and frames used per camera.
+
+```bash
+cd $DEV_HOME/ros2_ws/build/basalt_ros2
+./basalt_calibrate --no-gui --dataset-path <dataset folder> --dataset-type euroc --aprilgrid $DEV_HOME/ros2_ws/src/basalt_ros2/config/calibration/aprilgrid.json --result-path <result folder> --cam-types pinhole-radtan8
+```
+
+To try another model on the same images, copy `calib-cam_detected_corners.cereal` and `calib-cam_dataset_stamp.txt` from the first result folder into a new one to skip corner detection.
+
+**3. Export the intrinsics.** Exports only a converged run (exit 0) made from `--dataset`, into a folder other than the result or dataset folder. Writes `calibration.json` (Basalt format), `intrinsics.json` (fx, fy, cx, cy, model, coefficients, image size, mean and max reprojection error over the frames used) and `per_image_reprojection.csv` (source filename, worst first; frames not used in the solve have `used` 0 and no error).
+
+```bash
+cd $DEV_HOME/ros2_ws/src/basalt_ros2
+python3 scripts/export_mono_intrinsics.py --result <result folder> --dataset <dataset folder> --output <export folder>
+```
+
+| Setting | Range | Default | What it does |
+| --- | --- | --- | --- |
+| `stills_to_euroc.py --downscale` | Integer that divides both image dimensions | 1 | Shrinks the images before detection. The export scales the intrinsics back to the source resolution. |
+| `basalt_calibrate --no-gui` | Flag | Off | Runs detect, init, optimise (up to 200 iterations) and save, then writes `per_image_reprojection.csv` and `run_status.json`. Exit 0 converged, 1 a stage failed or a camera has fewer than 3 usable frames, 2 not converged. |
+| `--cam-types` | `pinhole`, `pinhole-radtan8`, `kb4`, `ds`, `eucm`, `ucm` | Required | One model per camera. For in-camera dewarped images (GoPro Linear) use `pinhole-radtan8` or `pinhole`; `kb4` starts as a fisheye and drops most frames. |
+
+- Peak memory is about 15 GB when detecting corners on 27 MP images with 8 threads; downscale on smaller machines.
+- `--no-gui` also works for the stereo and multi-camera runs above.
+
 ### 2.5 Step 2: IMU Stereo Calibration
 
 Use the **same recording** and **same `--result-path`** as Step 1:

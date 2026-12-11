@@ -83,7 +83,9 @@ class CamCalib {
 
   void initCamPoses();
 
-  void initCamExtrinsics();
+  /// @return true when every camera is connected to camera 0 by a shared
+  /// frame; false leaves the unconnected cameras at identity.
+  bool initCamExtrinsics();
 
   void initOptimization();
 
@@ -101,6 +103,43 @@ class CamCalib {
   bool hasCorners() const;
 
   void setOptIntrinsics(bool opt) { opt_intr = opt; }
+
+  /**
+   * @brief Run every calibration stage in order without the GUI.
+   *
+   * Loads the dataset, detects corners (unless cached), initialises
+   * intrinsics, poses and extrinsics, optimises until converged or
+   * max_iterations is reached, saves the calibration and writes
+   * per_image_reprojection.csv to the result path.
+   *
+   * @param max_iterations Upper bound on optimiser iterations, > 0.
+   * @return 0 on a converged calibration, 1 on a failed stage,
+   *         2 when the optimiser did not converge (results still saved).
+   */
+  int runHeadless(int max_iterations);
+
+  /**
+   * @brief Write per-image reprojection errors as CSV.
+   *
+   * One row per (timestamp, camera) with detected corners. Errors are the
+   * pixel distances between detected and reprojected corners under the
+   * current calibration. Also prints the mean and max over the frames used
+   * by the optimiser.
+   *
+   * @param path Output CSV path.
+   * @return true when the file was written.
+   */
+  bool writeReprojectionReport(const std::string &path);
+
+ private:
+  /// @brief Text that identifies the loaded dataset, grid and settings; a
+  /// cache in --result-path is reused only when its stamp matches.
+  std::string datasetStamp() const;
+
+  /// @brief Frames of cam_id that take part in the optimisation.
+  size_t countUsedFrames(size_t cam_id) const;
+
+ public:
 
  private:
   static constexpr int UI_WIDTH = 300;
