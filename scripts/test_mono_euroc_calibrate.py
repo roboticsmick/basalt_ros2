@@ -142,9 +142,9 @@ def _aprilgrid(tmp_path: Path) -> Path:
 
 
 def _run(dataset: Path, result: Path, grid: Path, cam_types: list[str],
-         extra: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+         extra: tuple[str, ...] = (), prefix: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
     assert BINARY.is_file(), f'build basalt_calibrate first, or set BASALT_CALIBRATE: {BINARY}'
-    cmd = [str(BINARY), '--no-gui', '--dataset-path', str(dataset), '--dataset-type', 'euroc',
+    cmd = [*prefix, str(BINARY), '--no-gui', '--dataset-path', str(dataset), '--dataset-type', 'euroc',
            '--aprilgrid', str(grid), '--result-path', str(result), '--cam-types', *cam_types, *extra]
     return subprocess.run(cmd, capture_output=True, text=True, timeout=600)
 
@@ -405,3 +405,57 @@ def test_holdout_every_one_refused(tmp_path, frames):
     proc = _run(dataset, tmp_path / 'result', _aprilgrid(tmp_path), ['pinhole'], ('--holdout-every', '1'))
     assert proc.returncode == 1
     assert '--holdout-every needs --no-gui' in proc.stderr
+
+
+# More frames than two reduce leaves (REDUCE_GRAIN is 16 in poses_optimize.h),
+# so the parallel sums really split and join.
+REPEAT_FRAMES = 36
+
+
+@pytest.fixture(scope='module')
+def many_frames():
+    return _render_set(REPEAT_FRAMES)
+
+
+def _stereo_dataset(tmp_path: Path, pairs: list[tuple[np.ndarray, np.ndarray]]) -> Path:
+    dataset = tmp_path / 'ds'
+    for cam in (0, 1):
+        data = dataset / 'mav0' / f'cam{cam}' / 'data'
+        data.mkdir(parents=True)
+        lines = ['#timestamp [ns],filename']
+        for i, pair in enumerate(pairs):
+            t_ns = s2e.FIRST_TIMESTAMP_NS + i * s2e.TIMESTAMP_STEP_NS
+            cv2.imwrite(str(data / f'{t_ns}.png'), pair[cam])
+            lines.append(f'{t_ns},{t_ns}.png')
+        (data.parent / 'data.csv').write_text('\n'.join(lines) + '\n')
+    return dataset
+
+
+@pytest.mark.parametrize('cam_types', [['pinhole'], ['pinhole-radtan8'], ['pinhole', 'pinhole']],
+                         ids=['pinhole', 'radtan8', 'stereo'])
+def test_repeat_runs_give_byte_identical_calibration(tmp_path: Path, many_frames, cam_types: list[str]) -> None:
+    """Same dataset, fresh result folders, different core counts: same bytes.
+
+    Regression for H-G1: an unseeded pose RANSAC and a thread-order-dependent
+    cost sum made every run land on slightly different numbers.
+    """
+    if shutil.which('taskset') is None or len(os.sched_getaffinity(0)) < 4:
+        pytest.skip('taskset and 4 usable CPUs are needed to vary the core count')
+    grid = _aprilgrid(tmp_path)
+    if len(cam_types) == 2:
+        dataset = _stereo_dataset(tmp_path, many_frames)
+    else:
+        dataset = _mono_dataset(tmp_path, [f[0] for f in many_frames])
+    outputs = []
+    for name, cores in (('one', '0'), ('four', '0-3'), ('four_again', '0-3')):
+        proc = _run(dataset, tmp_path / name, grid, cam_types, prefix=('taskset', '-c', cores))
+        assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+        assert '[CONVERGED] ' in proc.stdout
+        status = json.loads((tmp_path / name / 'run_status.json').read_text())
+        # Guard: under 2 leaves the reduce never joins and this test proves nothing.
+        assert all(n > 32 for n in status['frames_used']), status['frames_used']
+        outputs.append(((tmp_path / name / 'calibration.json').read_bytes(),
+                        (tmp_path / name / 'per_image_reprojection.csv').read_bytes()))
+    assert len(outputs[0][0]) > 100
+    assert outputs[0] == outputs[1], 'one core and four cores disagree'
+    assert outputs[1] == outputs[2], 'two four-core runs disagree'

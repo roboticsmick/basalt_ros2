@@ -38,6 +38,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/calibration/calibration_helper.h>
 #include <basalt/optimization/poses_linearize.h>
 
+#include <cmath>
+
 #include <tbb/parallel_reduce.h>
 
 namespace basalt {
@@ -110,9 +112,28 @@ class PosesOptimization {
   bool calibInitialized() const { return calib != nullptr; }
   bool initialized() const { return true; }
 
-  // Returns true when converged
+  /// Measurements per reduce leaf. WHY: a floating-point sum depends on its
+  /// grouping, and the grouping of a deterministic reduce depends only on the
+  /// grain. A grain derived from the core count would bring back results that
+  /// change from machine to machine, so this stays a constant.
+  static constexpr size_t REDUCE_GRAIN = 16;
+
+  /// Accepted steps in a row that must pass the relative cost test.
+  static constexpr int REL_COST_STEPS_NEEDED = 2;
+
+  /// Default for the relative cost stop test, see optimize().
+  static constexpr double DEFAULT_REL_COST_THRESH = 1e-9;
+
+  /// @brief One Levenberg-Marquardt step.
+  /// @param stop_thresh converged when the largest parameter increment is
+  /// below this.
+  /// @param rel_cost_thresh converged when REL_COST_STEPS_NEEDED accepted
+  /// steps in a row each lower the cost by less than this fraction of the
+  /// cost. Zero or less turns the test off.
+  /// @return true when converged.
   bool optimize(bool opt_intrinsics, double huber_thresh, double stop_thresh,
-                double &error, int &num_points, double &reprojection_error) {
+                double &error, int &num_points, double &reprojection_error,
+                double rel_cost_thresh = DEFAULT_REL_COST_THRESH) {
     error = 0;
     num_points = 0;
 
@@ -124,8 +145,13 @@ class PosesOptimization {
 
     tbb::blocked_range<AprilgridCornersDataIter> april_range(
         aprilgrid_corners_measurements.begin(),
-        aprilgrid_corners_measurements.end());
-    tbb::parallel_reduce(april_range, lopt);
+        aprilgrid_corners_measurements.end(), REDUCE_GRAIN);
+    // WHY: tbb::parallel_reduce splits the range by which threads are free,
+    // so the cost and the normal equations were summed in a different order
+    // on every run and the last bits of the result changed. The deterministic
+    // reduce with a simple partitioner always splits the same way.
+    tbb::parallel_deterministic_reduce(april_range, lopt,
+                                       tbb::simple_partitioner());
 
     error = lopt.error;
     num_points = lopt.num_points;
@@ -138,6 +164,7 @@ class PosesOptimization {
     Eigen::VectorXd Hdiag = lopt.accum.Hdiagonal();
 
     bool converged = false;
+    const char *stop_reason = "";
     bool step = false;
     int max_iter = 10;
 
@@ -152,7 +179,10 @@ class PosesOptimization {
 
       Eigen::VectorXd inc = -lopt.accum.solve(&Hdiag_lambda);
       double max_inc = inc.array().abs().maxCoeff();
-      if (max_inc < stop_thresh) converged = true;
+      if (max_inc < stop_thresh) {
+        converged = true;
+        stop_reason = "max increment below stop_thresh";
+      }
 
       for (auto &kv : timestam_to_pose) {
         kv.second *=
@@ -170,7 +200,8 @@ class PosesOptimization {
       }
 
       ComputeErrorPosesOpt<double> eopt(problem_size, timestam_to_pose, ccd);
-      tbb::parallel_reduce(april_range, eopt);
+      tbb::parallel_deterministic_reduce(april_range, eopt,
+                                         tbb::simple_partitioner());
 
       double f_diff = (lopt.error - eopt.error);
       double l_diff = 0.5 * inc.dot(inc * lambda - lopt.accum.getB());
@@ -179,7 +210,10 @@ class PosesOptimization {
 
       double step_quality = f_diff / l_diff;
 
-      if (step_quality < 0) {
+      // WHY: a NaN cost made step_quality NaN, "NaN < 0" is false, so the
+      // step was accepted and NaN poses and intrinsics could be saved. Only a
+      // finite cost with a step quality that is not negative is accepted.
+      if (!(step_quality >= 0) || !std::isfinite(eopt.error)) {
         std::cout << "\t[REJECTED] lambda:" << lambda
                   << " step_quality: " << step_quality
                   << " max_inc: " << max_inc << " Error: " << eopt.error
@@ -205,13 +239,31 @@ class PosesOptimization {
         num_points = eopt.num_points;
         reprojection_error = eopt.reprojection_error;
 
+        // WHY: max_inc is an absolute test over mixed units (pixels, radians,
+        // metres, distortion terms), so on some datasets it never fired and
+        // the run ended on the iteration cap with a "did not converge"
+        // warning, although the cost had stopped moving. A relative cost
+        // drop is unit-free. Only an accepted step that did not raise the
+        // cost can trigger it.
+        // One small step is not enough: a single heavily damped step is
+        // small whatever the state of the fit. Two accepted steps in a row
+        // must both pass.
+        const bool small_step = rel_cost_thresh > 0 && f_diff >= 0 &&
+                                f_diff <= rel_cost_thresh * lopt.error;
+        small_cost_steps = small_step ? small_cost_steps + 1 : 0;
+        if (!converged && small_cost_steps >= REL_COST_STEPS_NEEDED) {
+          converged = true;
+          stop_reason = "relative cost decrease below rel_cost_thresh";
+        }
+
         step = true;
       }
       max_iter--;
     }
 
     if (converged) {
-      std::cout << "[CONVERGED]" << std::endl;
+      small_cost_steps = 0;
+      std::cout << "[CONVERGED] " << stop_reason << std::endl;
     }
 
     return converged;
@@ -256,6 +308,8 @@ class PosesOptimization {
 
   void init() {
     recompute_size();
+    // A new problem must not inherit a small-step count from the last one.
+    small_cost_steps = 0;
 
     ccd.calibration = calib.get();
     ccd.aprilgrid_corner_pos_3d = &aprilgrid_corner_pos_3d;
@@ -303,6 +357,9 @@ class PosesOptimization {
   Scalar lambda, min_lambda, max_lambda, lambda_vee;
 
   size_t problem_size;
+
+  /// Accepted steps in a row under the relative cost threshold.
+  int small_cost_steps = 0;
 
   std::unordered_map<int64_t, size_t> offset_poses;
   std::vector<size_t> offset_cam_intrinsics;

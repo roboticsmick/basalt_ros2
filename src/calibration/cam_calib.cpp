@@ -950,11 +950,25 @@ void CamCalib::initOptimization() {
     }
   }
 
+  // WHY: calib_corners is a concurrent hash map filled by the parallel corner
+  // detector, so its iteration order is not guaranteed to repeat. The solver
+  // sums measurements in the order they are added, and a different order
+  // changes the last bits of the result. Sorting fixes the order.
+  std::vector<TimeCamId> ordered_frames;
+  ordered_frames.reserve(calib_corners.size());
   for (const auto &kv : calib_corners) {
     if (invalid_frames.count(kv.first) == 0)
-      calib_opt->addAprilgridMeasurement(kv.first.frame_id, kv.first.cam_id,
-                                         kv.second.corners,
-                                         kv.second.corner_ids);
+      ordered_frames.emplace_back(kv.first);
+  }
+  std::sort(ordered_frames.begin(), ordered_frames.end(),
+            [](const TimeCamId &a, const TimeCamId &b) {
+              return a.frame_id != b.frame_id ? a.frame_id < b.frame_id
+                                              : a.cam_id < b.cam_id;
+            });
+  for (const TimeCamId &tcid : ordered_frames) {
+    const CalibCornerData &corners = calib_corners.at(tcid);
+    calib_opt->addAprilgridMeasurement(tcid.frame_id, tcid.cam_id,
+                                       corners.corners, corners.corner_ids);
   }
 
   calib_opt->init();

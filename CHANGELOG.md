@@ -10,6 +10,16 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 - `basalt_calibrate --no-gui --holdout-every N` keeps every N-th frame out of the solve, fits the held-out poses afterwards with the calibration fixed, and reports their error separately. `per_image_reprojection.csv` gains a `holdout` column, and `run_status.json` gains `train` and `holdout` blocks (corners, mean, RMS, median, p90 in px). Tests: `test_holdout_frames_are_scored_but_not_solved`, `test_no_holdout_reports_zero_holdout_rows`, `test_holdout_every_one_refused`.
 
+### Changed
+
+- Two `basalt_calibrate --no-gui` runs on the same dataset now give a byte-identical `calibration.json`, on any core count. The pose-init RANSAC uses a fixed seed, up to 200 trials and a refit on its inliers; the solver sums in a fixed order. Results differ slightly from earlier versions: on the GoPro radtan8 set fx moved from 2669.68 to 2669.72 and one more frame gets a pose (135).
+- The camera solver also stops when two accepted steps in a row each lower the cost by less than 1e-9 of the cost, and the `[CONVERGED]` log line names the test that fired.
+
+### Fixed
+
+- A solver step with a NaN cost was accepted and could be saved. It is now rejected.
+- A failed or non-finite pose-init RANSAC result could abort the program. The frame is now skipped.
+
 ## 2026-12-11
 
 ### Added

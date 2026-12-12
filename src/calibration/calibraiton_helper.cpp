@@ -60,6 +60,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 namespace basalt {
 
+/// Upper bound on pose-init RANSAC trials per frame. OpenGV stops earlier once
+/// its 99% confidence test is met, so clean frames do not pay for the bound.
+static constexpr int RANSAC_MAX_ITERATIONS = 200;
+
 template <class CamT>
 bool estimateTransformation(
     const CamT &cam_calib,
@@ -113,8 +117,14 @@ bool estimateTransformation(
   std::shared_ptr<opengv::sac_problems::absolute_pose::AbsolutePoseSacProblem>
       absposeproblem_ptr(
           new opengv::sac_problems::absolute_pose::AbsolutePoseSacProblem(
-              adapter, opengv::sac_problems::absolute_pose::
-                           AbsolutePoseSacProblem::KNEIP));
+              adapter,
+              opengv::sac_problems::absolute_pose::AbsolutePoseSacProblem::
+                  KNEIP,
+              // WHY: OpenGV seeds its sampler from the clock by default, so
+              // each run drew different point sets, started the optimiser
+              // from different poses and saved a different calibration.
+              // false selects OpenGV's fixed seed.
+              false));
   ransac.sac_model_ = absposeproblem_ptr;
 
   // Validate focal length parameter
@@ -124,17 +134,44 @@ bool estimateTransformation(
   }
 
   ransac.threshold_ = 1.0 - cos(atan(sqrt(2.0) * 1 / cam_calib.getParam()[0]));
-  ransac.max_iterations_ = 50;
+  ransac.max_iterations_ = RANSAC_MAX_ITERATIONS;
 
-  ransac.computeModel();
+  // WHY: OpenGV keeps the first model it can compute even if it is not
+  // finite, and on failure leaves the coefficients unset. Building an SE3 from
+  // such a matrix aborts inside Sophus, which the caller's try block cannot
+  // catch. Reject it here instead. A finite model with too few inliers still
+  // falls through and returns its pose with false, as before, because the
+  // camera-IMU stage reads that pose.
+  if (!ransac.computeModel() || !ransac.model_coefficients_.allFinite()) {
+    num_inliers = 0;
+    return false;
+  }
 
-  T_target_camera =
-      Sophus::SE3d(ransac.model_coefficients_.topLeftCorner<3, 3>(),
-                   ransac.model_coefficients_.topRightCorner<3, 1>());
+  opengv::transformation_t model = ransac.model_coefficients_;
+  std::vector<int> inliers = ransac.inliers_;
 
-  num_inliers = ransac.inliers_.size();
+  // WHY: the RANSAC pose comes from a minimal 4-point sample, so its accuracy
+  // depended on which sample happened to win. Refitting on every inlier makes
+  // the start pose depend on the data, not on the draw. The refit is kept only
+  // if it is finite and loses no inlier.
+  opengv::transformation_t refined;
+  absposeproblem_ptr->optimizeModelCoefficients(inliers, model, refined);
+  if (refined.allFinite()) {
+    std::vector<int> refined_inliers;
+    absposeproblem_ptr->selectWithinDistance(refined, ransac.threshold_,
+                                             refined_inliers);
+    if (refined_inliers.size() >= inliers.size()) {
+      model = refined;
+      inliers = refined_inliers;
+    }
+  }
 
-  return ransac.inliers_.size() > 8;
+  T_target_camera = Sophus::SE3d(model.topLeftCorner<3, 3>(),
+                                 model.topRightCorner<3, 1>());
+
+  num_inliers = inliers.size();
+
+  return inliers.size() > 8;
 }
 
 void CalibHelper::detectCorners(const VioDatasetPtr &vio_data,
