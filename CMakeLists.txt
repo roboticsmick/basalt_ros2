@@ -289,6 +289,11 @@ if(BASALT_BUILD_CALIBRATION_TOOLS)
     src/calibration/cam_imu_calib.cpp
   )
   target_link_libraries(basalt_calibrate_imu basalt pangolin basalt::cli11 yaml-cpp)
+
+  # Guards that cannot be reached through basalt_calibrate. Run by
+  # scripts/test_mono_euroc_calibrate.py; not installed.
+  add_executable(basalt_calib_guards_selftest test/calib_guards_selftest.cpp)
+  target_link_libraries(basalt_calib_guards_selftest basalt)
 endif()
 
 ############### CUSTOM MESSAGES ##################

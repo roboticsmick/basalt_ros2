@@ -977,6 +977,45 @@ void CamCalib::initOptimization() {
   std::cout << "Initialized optimization." << std::endl;
 }  // namespace basalt
 
+namespace {
+
+/// @brief Drop cached corner sets that cannot belong to this run.
+/// @param corners map loaded from the corner cache, filtered in place.
+/// @param timestamps image timestamps of the dataset.
+/// @param num_cams cameras in this run.
+/// @param grid_size corners on the AprilGrid; 0 skips the id range check.
+/// @return number of entries dropped.
+size_t dropForeignCorners(CalibCornerMap &corners,
+                          const std::vector<int64_t> &timestamps,
+                          size_t num_cams, size_t grid_size) {
+  const std::unordered_set<int64_t> known(timestamps.begin(),
+                                          timestamps.end());
+  CalibCornerMap kept;
+  size_t dropped = 0;
+  for (const auto &kv : corners) {
+    const CalibCornerData &cd = kv.second;
+    bool ok = known.count(kv.first.frame_id) > 0 &&
+              kv.first.cam_id < num_cams &&
+              cd.corners.size() == cd.corner_ids.size() &&
+              cd.corners.size() == cd.radii.size();
+    for (size_t i = 0; ok && i < cd.corners.size(); i++) {
+      ok = cd.corners[i].allFinite() && std::isfinite(cd.radii[i]) &&
+           (grid_size == 0 ||
+            (cd.corner_ids[i] >= 0 &&
+             static_cast<size_t>(cd.corner_ids[i]) < grid_size));
+    }
+    if (ok) {
+      kept.emplace(kv.first, cd);
+    } else {
+      dropped++;
+    }
+  }
+  if (dropped > 0) corners.swap(kept);
+  return dropped;
+}
+
+}  // namespace
+
 void CamCalib::loadDataset() {
   basalt::DatasetIoInterfacePtr dataset_io =
       basalt::DatasetIoFactory::getDatasetIo(dataset_type);
@@ -1022,6 +1061,27 @@ void CamCalib::loadDataset() {
       calib_corners_rejected.clear();
       archive(calib_corners);
       archive(calib_corners_rejected);
+
+      // WHY: the cache was trusted as written. An entry for a timestamp or
+      // camera this run does not have, with corner ids off the grid, with
+      // arrays of different lengths or with a non-finite corner reached the
+      // solver and indexed past the poses, the intrinsics or the grid, or
+      // turned the cost into NaN. Entries that do not fit are dropped here,
+      // before any stage reads them.
+      const size_t dropped = dropForeignCorners(
+          calib_corners, vio_dataset->get_image_timestamps(),
+          vio_dataset->get_num_cams(),
+          april_grid.aprilgrid_corner_pos_3d.size());
+      // Rejected corners are only drawn, so their ids are not range checked.
+      (void)dropForeignCorners(calib_corners_rejected,
+                               vio_dataset->get_image_timestamps(),
+                               vio_dataset->get_num_cams(), 0);
+      if (dropped > 0) {
+        std::cerr << "WARNING: ignored " << dropped
+                  << " cached corner set(s) that do not fit this dataset or "
+                     "grid"
+                  << std::endl;
+      }
 
       std::cout << "Loaded detected corners from: " << path << std::endl;
     } else {
@@ -1578,7 +1638,17 @@ int CamCalib::runHeadless(int max_iterations) {
 
   bool converged = false;
   for (int it = 0; it < max_iterations && !converged; it++) {
-    converged = optimizeWithParam(true);
+    std::map<std::string, double> stats;
+    converged = optimizeWithParam(true, &stats);
+    // WHY: the solver leaves the state unchanged when the cost is not
+    // finite, so the finite check below passed and the untouched initial
+    // guess was saved as if it were a calibration. Fail before saving.
+    const auto cost = stats.find("energy_error");
+    if (cost == stats.end() || !std::isfinite(cost->second)) {
+      std::cerr << "ERROR: optimisation cost is not finite; nothing saved"
+                << std::endl;
+      return 1;
+    }
   }
   if (!converged) {
     std::cerr << "WARNING: optimiser did not converge in " << max_iterations

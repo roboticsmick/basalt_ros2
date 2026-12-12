@@ -160,6 +160,16 @@ class PosesOptimization {
     std::cout << "[LINEARIZE] Error: " << lopt.error << " num points "
               << lopt.num_points << std::endl;
 
+    // WHY: a non-finite corner or pose makes the whole cost NaN. The solve
+    // then returned a NaN increment, and applying it aborted inside Sophus.
+    // No step can be trusted from here, so stop before touching the state.
+    if (!std::isfinite(lopt.error)) {
+      std::cerr << "ERROR: cost is not finite; the calibration state is left "
+                   "unchanged"
+                << std::endl;
+      return false;
+    }
+
     lopt.accum.setup_solver();
     Eigen::VectorXd Hdiag = lopt.accum.Hdiagonal();
 
@@ -178,6 +188,17 @@ class PosesOptimization {
         Hdiag_lambda[i] = std::max(Hdiag_lambda[i], min_lambda);
 
       Eigen::VectorXd inc = -lopt.accum.solve(&Hdiag_lambda);
+      // WHY: a failed factorisation gives a non-finite increment, and
+      // applying one aborts inside Sophus. Treat it as a rejected step and
+      // retry with more damping.
+      if (!inc.allFinite()) {
+        std::cout << "\t[REJECTED] lambda:" << lambda
+                  << " increment is not finite" << std::endl;
+        lambda = std::min(max_lambda, lambda_vee * lambda);
+        lambda_vee *= 2;
+        max_iter--;
+        continue;
+      }
       double max_inc = inc.array().abs().maxCoeff();
       if (max_inc < stop_thresh) {
         converged = true;

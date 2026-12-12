@@ -19,6 +19,8 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 - A solver step with a NaN cost was accepted and could be saved. It is now rejected.
 - A failed or non-finite pose-init RANSAC result could abort the program. The frame is now skipped.
+- A corner cache holding frames, cameras or corner ids that the dataset or grid does not have terminated the program. Those entries are now dropped at load with a warning.
+- Non-finite corner data aborted the camera solver. It now stops with an error and leaves the calibration unchanged.
 
 ## 2026-12-11
 

@@ -459,3 +459,61 @@ def test_repeat_runs_give_byte_identical_calibration(tmp_path: Path, many_frames
     assert len(outputs[0][0]) > 100
     assert outputs[0] == outputs[1], 'one core and four cores disagree'
     assert outputs[1] == outputs[2], 'two four-core runs disagree'
+
+
+def _swap_in_foreign_cache(tmp_path: Path, dataset: Path, grid: Path, foreign: Path) -> Path:
+    """Result folder whose stamp matches dataset but whose corner cache is foreign's."""
+    result = tmp_path / 'victim'
+    assert _run(dataset, result, grid, ['pinhole']).returncode == 0
+    for name in ('calibration.json', 'calib-cam_init_poses.cereal', 'run_status.json',
+                 'per_image_reprojection.csv'):
+        (result / name).unlink(missing_ok=True)
+    shutil.copy(foreign / 'calib-cam_detected_corners.cereal', result / 'calib-cam_detected_corners.cereal')
+    return result
+
+
+def test_cache_with_frames_outside_the_dataset_is_filtered(tmp_path: Path, frames) -> None:
+    """Regression for H-G1e: cached corners for a timestamp the dataset lacks
+    reached the solver with no pose and terminated the program."""
+    grid = _aprilgrid(tmp_path)
+    big = _mono_dataset(tmp_path, [f[0] for f in frames], 'big')
+    assert _run(big, tmp_path / 'big_result', grid, ['pinhole']).returncode == 0
+    small = _mono_dataset(tmp_path, [f[0] for f in frames[:6]], 'small')
+    result = _swap_in_foreign_cache(tmp_path, small, grid, tmp_path / 'big_result')
+
+    proc = _run(small, result, grid, ['pinhole'])
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert 'Loaded detected corners' in proc.stdout
+    assert 'ignored 6 cached corner set(s)' in proc.stderr
+    (intr,) = _intrinsics(result)
+    assert intr['fx'] == pytest.approx(K_TRUE[0, 0], rel=0.005)
+    status = json.loads((result / 'run_status.json').read_text())
+    assert status['frames_used'] == [6]
+
+
+def test_cache_with_an_extra_camera_is_filtered(tmp_path: Path, frames) -> None:
+    """Regression for H-G1e: cached corners for a camera the run does not have
+    indexed past the end of the intrinsics."""
+    grid = _aprilgrid(tmp_path)
+    stereo = _stereo_dataset(tmp_path, frames)
+    assert _run(stereo, tmp_path / 'stereo_result', grid, ['pinhole', 'pinhole']).returncode == 0
+    mono = _mono_dataset(tmp_path, [f[0] for f in frames], 'mono')
+    result = _swap_in_foreign_cache(tmp_path, mono, grid, tmp_path / 'stereo_result')
+
+    proc = _run(mono, result, grid, ['pinhole'])
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert f'ignored {len(frames)} cached corner set(s)' in proc.stderr
+    (intr,) = _intrinsics(result)
+    assert intr['fx'] == pytest.approx(K_TRUE[0, 0], rel=0.005)
+
+
+def test_calibration_guards_selftest() -> None:
+    """Regression for H-G1c and H-G1d: non-finite corners must not abort the
+    pose initialisation, and a NaN cost must not be accepted by the solver."""
+    selftest = BINARY.with_name('basalt_calib_guards_selftest')
+    if not selftest.is_file():
+        pytest.skip(f'basalt_calib_guards_selftest is not built next to {BINARY}')
+    proc = subprocess.run([str(selftest)], capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert 'PASS ransac_survives_non_finite_corners' in proc.stdout
+    assert 'PASS solver_rejects_nan_cost' in proc.stdout
