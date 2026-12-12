@@ -72,6 +72,7 @@ class PosesOptimization {
     BASALT_ASSERT(cam_types.size() == num_cams);
 
     calib.reset(new Calibration<Scalar>);
+    fixed_intrinsics.clear();
 
     for (size_t i = 0; i < cam_types.size(); i++) {
       calib->intrinsics.emplace_back(
@@ -93,6 +94,7 @@ class PosesOptimization {
     if (is.good()) {
       cereal::JSONInputArchive archive(is);
       calib.reset(new Calibration<Scalar>);
+      fixed_intrinsics.clear();
       archive(*calib);
       std::cout << "Loaded calibration from: " << path << std::endl;
     } else {
@@ -107,6 +109,26 @@ class PosesOptimization {
 
       archive(*calib);
     }
+  }
+
+  /// @brief Hold some intrinsic parameters of one camera fixed in optimize().
+  ///
+  /// The parameters keep their current value. The list is dropped when the
+  /// calibration is reset or loaded, because the model may change.
+  /// @param cam_id camera index, below the number of cameras.
+  /// @param indices parameter indices in the model's getParam() order, each
+  /// in [0, getN()). Empty frees every parameter of this camera.
+  /// @return false, with nothing changed, when there is no calibration or an
+  /// argument is out of range.
+  [[nodiscard]] bool setFixedIntrinsics(size_t cam_id, const std::vector<int> &indices) {
+    if (!calib || cam_id >= calib->intrinsics.size()) return false;
+    const int n = static_cast<int>(calib->intrinsics[cam_id].getN());
+    for (const int k : indices) {
+      if (k < 0 || k >= n) return false;
+    }
+    fixed_intrinsics.resize(calib->intrinsics.size());
+    fixed_intrinsics[cam_id] = indices;
+    return true;
   }
 
   bool calibInitialized() const { return calib != nullptr; }
@@ -171,6 +193,8 @@ class PosesOptimization {
 
     ccd.opt_intrinsics = opt_intrinsics;
     ccd.huber_thresh = huber_thresh;
+    ccd.fixed_intrinsics =
+        fixed_intrinsics.empty() ? nullptr : &fixed_intrinsics;
 
     LinearizePosesOpt<double, SparseHashAccumulator<double>> lopt(
         problem_size, timestam_to_pose, ccd);
@@ -205,6 +229,7 @@ class PosesOptimization {
         max_iter--;
         continue;
       }
+      if (!fixed_intrinsics.empty()) zeroFixedIncrement(inc);
       double max_inc = inc.array().abs().maxCoeff();
       if (max_inc < stop_thresh) {
         converged = true;
@@ -458,6 +483,20 @@ class PosesOptimization {
     }
   }
 
+  /// @brief Set the increment of every fixed intrinsic parameter to zero.
+  ///
+  /// Their rows of the normal equations are already zero, so the solve
+  /// returns zero for them; this makes "fixed" exact whatever the solver.
+  /// @param[in,out] inc increment for all parameters.
+  void zeroFixedIncrement(Eigen::VectorXd &inc) const {
+    BASALT_ASSERT(fixed_intrinsics.size() == calib->intrinsics.size());
+    for (size_t i = 0; i < fixed_intrinsics.size(); i++) {
+      for (const int k : fixed_intrinsics[i]) {
+        inc[offset_cam_intrinsics[i] + static_cast<size_t>(k)] = 0;
+      }
+    }
+  }
+
   /// @brief Count an accepted step towards the relative cost stop test.
   /// @param small_step true when the cost drop of this step was small.
   /// @return true when REL_COST_STEPS_NEEDED small steps came in a row.
@@ -487,6 +526,9 @@ class PosesOptimization {
   std::unordered_map<int64_t, size_t> offset_poses;
   std::vector<size_t> offset_cam_intrinsics;
   std::vector<size_t> offset_T_i_c;
+
+  /// Per camera, intrinsic parameter indices held fixed; empty = all free.
+  std::vector<std::vector<int>> fixed_intrinsics;
 
   // frame poses
   Eigen::aligned_unordered_map<int64_t, Sophus::SE3d> timestam_to_pose;

@@ -1535,6 +1535,37 @@ bool CamCalib::fitHoldoutPoses(int max_iterations) {
   return converged;
 }
 
+bool CamCalib::applyRadtan8Preset() {
+  // k3, k4, k5, k6 in the pinhole-radtan8 parameter vector
+  // [fx, fy, cx, cy, k1, k2, p1, p2, k3, k4, k5, k6].
+  const std::vector<int> high_terms = {8, 9, 10, 11};
+  for (size_t i = 0; i < calib_opt->calib->intrinsics.size(); i++) {
+    const auto &cam = calib_opt->calib->intrinsics[i];
+    if (cam.getName() != "pinhole-radtan8") {
+      std::cerr << "ERROR: --radtan8-terms 4 needs pinhole-radtan8, camera "
+                << i << " is " << cam.getName() << std::endl;
+      return false;
+    }
+    const auto p = cam.getParam();
+    for (const int k : high_terms) {
+      // WHY: a fixed term keeps its value, so it has to be zero already for
+      // the result to be a four-term model.
+      if (p[k] != 0.0) {
+        std::cerr << "ERROR: camera " << i << " starts with a non-zero "
+                  << "higher-order term; cannot fix it at zero" << std::endl;
+        return false;
+      }
+    }
+    if (!calib_opt->setFixedIntrinsics(i, high_terms)) {
+      std::cerr << "ERROR: cannot fix k3 to k6 of camera " << i << std::endl;
+      return false;
+    }
+  }
+  std::cout << "radtan8 terms: 4 (k1, k2, p1, p2); k3 to k6 fixed at 0"
+            << std::endl;
+  return true;
+}
+
 int CamCalib::runHeadless(int max_iterations) {
   BASALT_ASSERT(max_iterations > 0);
   BASALT_ASSERT(!show_gui);
@@ -1629,6 +1660,8 @@ int CamCalib::runHeadless(int max_iterations) {
     }
   }
 
+  if (radtan8_terms_ == 4 && !applyRadtan8Preset()) return 1;
+
   initCamPoses();
   if (calib_init_poses.empty()) {
     std::cerr << "ERROR: no initial camera poses" << std::endl;
@@ -1715,6 +1748,9 @@ int CamCalib::runHeadless(int max_iterations) {
     os << (c ? ", " : "") << used_frames[c];
   }
   os << "],\n  \"train\": " << errorStatsJson(train_errors_px_);
+  // WHY: default runs are compared byte for byte with stored results, so
+  // this field appears only for the four-term preset.
+  if (radtan8_terms_ == 4) os << ",\n  \"radtan8_terms\": 4";
   if (holdout_every_ > 0) {
     os << ",\n  \"holdout_every\": " << holdout_every_
        << ",\n  \"holdout_converged\": "

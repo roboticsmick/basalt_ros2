@@ -519,6 +519,8 @@ def test_calibration_guards_selftest() -> None:
     assert 'PASS solver_rejects_nan_cost' in proc.stdout
     assert 'PASS step_decision_rejects_non_finite' in proc.stdout
     assert 'PASS cost_drop_decision' in proc.stdout
+    assert 'PASS fixed_intrinsics_stay_fixed' in proc.stdout
+    assert 'PASS mask_zeroes_only_fixed_blocks' in proc.stdout
 
 
 def test_holdout_and_cache_reuse_repeat_byte_identical(tmp_path: Path, many_frames) -> None:
@@ -542,4 +544,80 @@ def test_holdout_and_cache_reuse_repeat_byte_identical(tmp_path: Path, many_fram
         assert (tmp_path / 'fresh' / name).read_bytes() == (tmp_path / 'cached' / name).read_bytes(), name
     status = json.loads((tmp_path / 'cached' / 'run_status.json').read_text())
     assert status['holdout']['corners'] > 0
+
+
+def test_radtan8_terms_presets(tmp_path: Path, frames) -> None:
+    """H-G2: --radtan8-terms 8 gives the same bytes as no option, and 4 holds
+    k3 to k6 at exactly zero while k1, k2, p1, p2 are still estimated.
+
+    Identity with results from before the option existed is checked on the
+    GoPro set by hand, not here."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    cam = ['pinhole-radtan8']
+    outputs = {}
+    for name, extra in (('default', ()), ('eight', ('--radtan8-terms', '8')), ('four', ('--radtan8-terms', '4'))):
+        proc = _run(dataset, tmp_path / name, grid, cam, extra)
+        assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+        outputs[name] = [(tmp_path / name / f).read_bytes()
+                         for f in ('calibration.json', 'per_image_reprojection.csv', 'run_status.json')]
+    assert outputs['default'] == outputs['eight']
+    assert outputs['default'][0] != outputs['four'][0]
+    (full,) = _intrinsics(tmp_path / 'default')
+    (four,) = _intrinsics(tmp_path / 'four')
+    assert any(full[k] != 0.0 for k in ('k3', 'k4', 'k5', 'k6')), full
+    assert all(four[k] == 0.0 for k in ('k3', 'k4', 'k5', 'k6')), four
+    assert all(four[k] != 0.0 for k in ('k1', 'k2', 'p1', 'p2')), four
+    assert four['fx'] == pytest.approx(K_TRUE[0, 0], rel=0.005)
+    assert json.loads((tmp_path / 'four' / 'run_status.json').read_text())['radtan8_terms'] == 4
+    assert 'radtan8_terms' not in json.loads((tmp_path / 'default' / 'run_status.json').read_text())
+
+
+def test_radtan8_terms_refused_for_another_model(tmp_path: Path, frames) -> None:
+    """H-G2: the four-term preset on a model without k3 to k6 must fail, not
+    fix four unrelated parameters."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    proc = _run(dataset, tmp_path / 'out', grid, ['kb4'], ('--radtan8-terms', '4'))
+    assert proc.returncode == 1, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert '--radtan8-terms 4 needs pinhole-radtan8' in proc.stderr
+    assert not (tmp_path / 'out' / 'calibration.json').exists()
+
+
+@pytest.mark.parametrize('terms', ['3', '5'])
+def test_radtan8_terms_other_values_refused(tmp_path: Path, frames, terms: str) -> None:
+    """H-G2: only 8 and 4 are presets; anything else must fail at the command line."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    proc = _run(dataset, tmp_path / 'out', grid, ['pinhole-radtan8'], ('--radtan8-terms', terms))
+    # 105 is CLI11's validation error; an abort further in would also be non-zero.
+    assert proc.returncode == 105, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert '--radtan8-terms' in proc.stderr
+    assert not (tmp_path / 'out' / 'calibration.json').exists()
+
+
+def test_radtan8_terms_four_needs_no_gui(tmp_path: Path, frames) -> None:
+    """H-G2: the preset is headless only and must be refused before any window opens."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    cmd = [str(BINARY), '--dataset-path', str(dataset), '--dataset-type', 'euroc', '--aprilgrid', str(grid),
+           '--result-path', str(tmp_path / 'out'), '--cam-types', 'pinhole-radtan8', '--radtan8-terms', '4']
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert '--radtan8-terms 4 needs --no-gui' in proc.stderr
+    # The result folder is created when the dataset loads, so it must not exist.
+    assert not (tmp_path / 'out').exists()
+
+
+def test_radtan8_four_terms_with_holdout(tmp_path: Path, frames) -> None:
+    """H-G2: the four-term preset and held-out scoring work together."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    proc = _run(dataset, tmp_path / 'out', grid, ['pinhole-radtan8'], ('--radtan8-terms', '4', '--holdout-every', '4'))
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    status = json.loads((tmp_path / 'out' / 'run_status.json').read_text())
+    assert status['radtan8_terms'] == 4
+    assert status['holdout']['corners'] > 0
+    (intr,) = _intrinsics(tmp_path / 'out')
+    assert all(intr[k] == 0.0 for k in ('k3', 'k4', 'k5', 'k6')), intr
 

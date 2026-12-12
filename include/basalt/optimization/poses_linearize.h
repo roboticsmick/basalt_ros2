@@ -97,6 +97,26 @@ struct LinearizePosesOpt : public LinearizeBase<Scalar> {
     num_points = 0;
   }
 
+  /// @brief Remove fixed intrinsic parameters from one measurement's blocks.
+  ///
+  /// Zeroes the rows and columns of the fixed parameters, so they are
+  /// decoupled from the poses and the free parameters and their gradient is
+  /// zero. The damped solve then gives them a zero increment.
+  /// @param[in,out] cph accumulated blocks of one image.
+  /// @param fixed parameter indices to hold, each in [0, N).
+  template <int N>
+  static void zeroFixedIntrinsics(
+      typename LinearizeBase<Scalar>::template PoseCalibH<N>& cph,
+      const std::vector<int>& fixed) {
+    for (const int k : fixed) {
+      BASALT_ASSERT(k >= 0 && k < N);
+      cph.H_intr_pose_accum.row(k).setZero();
+      cph.H_intr_accum.row(k).setZero();
+      cph.H_intr_accum.col(k).setZero();
+      cph.b_intr_accum[k] = 0;
+    }
+  }
+
   void operator()(const tbb::blocked_range<AprilgridCornersDataIter>& r) {
     for (const AprilgridCornersData& acd : r) {
       std::visit(
@@ -152,6 +172,14 @@ struct LinearizePosesOpt : public LinearizeBase<Scalar> {
             }
 
             if (this->common_data.opt_intrinsics) {
+              // WHY: fixed parameters must be removed before the blocks
+              // reach the accumulator; it has no way to drop them later.
+              const auto* fixed = this->common_data.fixed_intrinsics;
+              if (fixed != nullptr && !fixed->at(acd.cam_id).empty()) {
+                zeroFixedIntrinsics<INTRINSICS_SIZE>(cph,
+                                                     fixed->at(acd.cam_id));
+              }
+
               accum.template addH<INTRINSICS_SIZE, POSE_SIZE>(
                   io, po, cph.H_intr_pose_accum * Adj);
 

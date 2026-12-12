@@ -147,6 +147,87 @@ bool costDropDecision() {
   return check(ok, "cost_drop_decision");
 }
 
+/// H-G2: fixed intrinsic parameters keep their exact value through a solve
+/// while the free ones move, and a bad index or camera is refused.
+bool fixedIntrinsicsStayFixed() {
+  basalt::PosesOptimization po;
+  po.resetCalib(1, {"pinhole-radtan8"});
+  Eigen::Matrix<double, 12, 1> truth;
+  truth << 600, 600, 400, 300, -0.2, 0.05, 0.001, -0.001, 0.01, 0.02, -0.01,
+      0.005;
+  po.calib->intrinsics[0].applyInc(truth);
+  po.calib->T_i_c[0] = Sophus::SE3d();
+  const auto grid = makeGrid();
+  po.setAprilgridCorners3d(grid);
+
+  for (int f = 0; f < NUM_FRAMES; f++) {
+    const Sophus::SE3d T_w_c = makePose(f);
+    Eigen::aligned_vector<Eigen::Vector2d> corners;
+    std::vector<int> ids;
+    for (size_t i = 0; i < grid.size(); i++) {
+      Eigen::Vector2d px;
+      const Eigen::Vector4d p_c = T_w_c.inverse() * grid[i];
+      if (!po.calib->intrinsics[0].project(p_c, px)) return check(false, "setup");
+      corners.emplace_back(px);
+      ids.emplace_back(static_cast<int>(i));
+    }
+    po.addPoseMeasurement(1000 + f, T_w_c);
+    po.addAprilgridMeasurement(1000 + f, 0, corners, ids);
+  }
+
+  // Start from a four-term model, so the data pulls on k3 to k6.
+  po.calib->intrinsics[0].setFromInit(Eigen::Vector4d(590, 590, 405, 295));
+  const std::vector<int> fixed = {8, 9, 10, 11};
+  bool ok = !po.setFixedIntrinsics(1, fixed) &&
+            !po.setFixedIntrinsics(0, {12}) && !po.setFixedIntrinsics(0, {-1}) &&
+            po.setFixedIntrinsics(0, fixed);
+  po.init();
+
+  bool converged = false;
+  for (int it = 0; it < MAX_STEPS && ok && !converged; it++) {
+    double error = 0;
+    double reprojection_error = 0;
+    int num_points = 0;
+    converged =
+        po.optimize(true, 1.0, 1e-8, error, num_points, reprojection_error);
+    ok = std::isfinite(error);
+  }
+  const Eigen::VectorXd p = po.calib->intrinsics[0].getParam();
+  for (const int k : fixed) ok = ok && p[k] == 0.0;
+  ok = ok && p[4] != 0.0 && p[5] != 0.0 && p[0] != 590.0;
+  return check(ok, "fixed_intrinsics_stay_fixed");
+}
+
+/// H-G2: the mask zeroes the rows, columns and gradient of the fixed
+/// parameters in one image's blocks and leaves every other entry alone.
+bool maskZeroesOnlyFixedBlocks() {
+  using Lin = basalt::LinearizePosesOpt<double,
+                                        basalt::SparseHashAccumulator<double>>;
+  constexpr int N = 12;
+  basalt::LinearizeBase<double>::PoseCalibH<N> cph;
+  cph.H_intr_pose_accum.setOnes();
+  cph.H_intr_accum.setOnes();
+  cph.b_intr_accum.setOnes();
+  cph.H_pose_accum.setOnes();
+  cph.b_pose_accum.setOnes();
+  const std::vector<int> fixed = {8, 9, 10, 11};
+  Lin::zeroFixedIntrinsics<N>(cph, fixed);
+
+  bool ok = cph.H_pose_accum.minCoeff() == 1.0 &&
+            cph.b_pose_accum.minCoeff() == 1.0;
+  for (int r = 0; r < N && ok; r++) {
+    const bool r_fixed = r >= 8;
+    ok = cph.b_intr_accum[r] == (r_fixed ? 0.0 : 1.0);
+    for (int c = 0; c < 6 && ok; c++) {
+      ok = cph.H_intr_pose_accum(r, c) == (r_fixed ? 0.0 : 1.0);
+    }
+    for (int c = 0; c < N && ok; c++) {
+      ok = cph.H_intr_accum(r, c) == ((r_fixed || c >= 8) ? 0.0 : 1.0);
+    }
+  }
+  return check(ok, "mask_zeroes_only_fixed_blocks");
+}
+
 }  // namespace
 
 int main() {
@@ -154,5 +235,7 @@ int main() {
   if (!solverRejectsNanCost()) return 1;
   if (!stepDecisionRejectsNonFinite()) return 1;
   if (!costDropDecision()) return 1;
+  if (!fixedIntrinsicsStayFixed()) return 1;
+  if (!maskZeroesOnlyFixedBlocks()) return 1;
   return 0;
 }

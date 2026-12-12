@@ -37,6 +37,28 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <CLI/CLI.hpp>
 
+/// @brief Check the options that only work with --no-gui.
+/// @param no_gui true for a headless run.
+/// @param holdout_every value of --holdout-every.
+/// @param radtan8_terms value of --radtan8-terms.
+/// @return false, after printing the reason, when a combination is refused.
+// WHY: called before the dataset is loaded, so a refused run fails at once
+// and never opens a window or creates the result folder.
+static bool headlessOptionsAreValid(bool no_gui, int holdout_every,
+                                    int radtan8_terms) {
+  if (holdout_every == 1 || (holdout_every > 0 && !no_gui)) {
+    std::cerr << "ERROR: --holdout-every needs --no-gui and a value of 0 or "
+                 "at least 2"
+              << std::endl;
+    return false;
+  }
+  if (radtan8_terms == 4 && !no_gui) {
+    std::cerr << "ERROR: --radtan8-terms 4 needs --no-gui" << std::endl;
+    return false;
+  }
+  return true;
+}
+
 int main(int argc, char **argv) {
   std::string dataset_path;
   std::string dataset_type;
@@ -48,7 +70,7 @@ int main(int argc, char **argv) {
   std::string output_format = "json";
   bool no_gui = false;
   int holdout_every = 0;
-
+  int radtan8_terms = 8;
   CLI::App app{"Calibrate IMU"};
 
   app.add_option("--dataset-path", dataset_path, "Path to dataset")->required();
@@ -57,7 +79,6 @@ int main(int argc, char **argv) {
   app.add_option("--dataset-type", dataset_type,
                  "Dataset type: euroc, bag (ROS1), bag2/mcap/db3 (ROS2), uzh, kitti")
       ->required();
-
   app.add_option("--aprilgrid", aprilgrid_path,
                  "Path to Aprilgrid config file)")
       ->required();
@@ -84,24 +105,27 @@ int main(int argc, char **argv) {
                  "report its reprojection error separately (0 = off, else >= 2).")
       ->check(CLI::Range(0, 1000000));
 
+  app.add_option("--radtan8-terms", radtan8_terms,
+                 "With --no-gui and pinhole-radtan8: distortion terms to "
+                 "estimate. 8 = k1 k2 p1 p2 k3 k4 k5 k6 (default), "
+                 "4 = k1 k2 p1 p2 with k3 to k6 fixed at 0.")
+      ->check(CLI::IsMember({4, 8}));
+
   try {
     app.parse(argc, argv);
   } catch (const CLI::ParseError &e) {
     return app.exit(e);
   }
 
+  if (!headlessOptionsAreValid(no_gui, holdout_every, radtan8_terms)) return 1;
+
   const bool save_yaml = (output_format == "yaml");
   basalt::CamCalib cv(dataset_path, dataset_type, aprilgrid_path, result_path,
                       cache_dataset_name, skip_images, cam_types, !no_gui,
                       save_yaml);
 
-  if (holdout_every == 1 || (holdout_every > 0 && !no_gui)) {
-    std::cerr << "ERROR: --holdout-every needs --no-gui and a value of 0 or "
-                 "at least 2"
-              << std::endl;
-    return 1;
-  }
   cv.setHoldoutEvery(holdout_every);
+  cv.setRadtan8Terms(radtan8_terms);
 
   if (no_gui) {
     // Upper bound on optimiser iterations; the GUI's opt_until_converge
@@ -111,6 +135,5 @@ int main(int argc, char **argv) {
   }
 
   cv.renderingLoop();
-
   return 0;
 }

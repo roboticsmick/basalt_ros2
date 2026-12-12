@@ -8,6 +8,7 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Added
 
+- `basalt_calibrate --no-gui --radtan8-terms 4` estimates only k1, k2, p1, p2 of a `pinhole-radtan8` camera and holds k3 to k6 at exactly 0. The default, 8, is unchanged and gives byte-identical output to before. `PosesOptimization::setFixedIntrinsics` holds any chosen intrinsic parameters fixed in the camera-only solve; the camera-IMU solve does not use it yet.
 - `basalt_calibrate --no-gui --holdout-every N` keeps every N-th frame out of the solve, fits the held-out poses afterwards with the calibration fixed, and reports their error separately. `per_image_reprojection.csv` gains a `holdout` column, and `run_status.json` gains `train` and `holdout` blocks (corners, mean, RMS, median, p90 in px). Tests: `test_holdout_frames_are_scored_but_not_solved`, `test_no_holdout_reports_zero_holdout_rows`, `test_holdout_every_one_refused`.
 
 ### Changed

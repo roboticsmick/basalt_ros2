@@ -116,6 +116,11 @@ struct LinearizeBase {
 
     bool opt_intrinsics;
 
+    /// Per camera, the intrinsic parameter indices held fixed while
+    /// opt_intrinsics is on. nullptr means every parameter is free. Read by
+    /// the camera-only solve; the camera-IMU solve ignores it.
+    const std::vector<std::vector<int>>* fixed_intrinsics = nullptr;
+
     // Cam-IMU options
     bool opt_cam_time_offset;
     bool opt_g;

@@ -122,6 +122,20 @@ class CamCalib {
   }
 
   /**
+   * @brief Choose how many pinhole-radtan8 distortion terms are estimated.
+   *
+   * 8 estimates k1, k2, p1, p2, k3, k4, k5, k6 (the default). 4 estimates
+   * k1, k2, p1, p2 and holds k3 to k6 at exactly zero. Headless runs only,
+   * and with 4 every camera must be pinhole-radtan8.
+   *
+   * @param terms 8 or 4.
+   */
+  void setRadtan8Terms(int terms) {
+    BASALT_ASSERT(terms == 8 || terms == 4);
+    radtan8_terms_ = terms;
+  }
+
+  /**
    * @brief Run every calibration stage in order without the GUI.
    *
    * Loads the dataset, detects corners (unless cached), initialises
@@ -174,6 +188,11 @@ class CamCalib {
   /// calibration fixed. @return true when the pose fit converged.
   bool fitHoldoutPoses(int max_iterations);
 
+  /// @brief Apply the four-term preset to the solver: fix k3 to k6 of every
+  /// camera. @return false when a camera is not pinhole-radtan8 or its k3 to
+  /// k6 are not zero.
+  bool applyRadtan8Preset();
+
  public:
 
  private:
@@ -214,6 +233,7 @@ class CamCalib {
   bool save_yaml_;
 
   int holdout_every_ = 0;                        //!< 0 = no held-out frames
+  int radtan8_terms_ = 8;  //!< distortion terms estimated, 8 or 4
   /// Timestamps held out. Ordered, so the held-out poses and measurements
   /// are added in the same order on every run.
   std::set<int64_t> holdout_frames_;

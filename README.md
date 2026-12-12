@@ -293,6 +293,7 @@ python3 scripts/export_mono_intrinsics.py --result <result folder> --dataset <da
 | `stills_to_euroc.py --downscale` | Integer that divides both image dimensions | 1 | Shrinks the images before detection. The export scales the intrinsics back to the source resolution. |
 | `basalt_calibrate --no-gui` | Flag | Off | Runs detect, init, optimise (up to 200 iterations) and save, then writes `per_image_reprojection.csv` and `run_status.json`. Exit 0 converged, 1 a stage failed or a camera has fewer than 3 usable frames, 2 not converged. |
 | `basalt_calibrate --holdout-every` | 0, or an integer of 2 or more | 0 | With `--no-gui`, keeps every N-th frame out of the solve and reports its error separately, as the `holdout` block in `run_status.json` and the `holdout` column in the CSV. Compare camera models on this figure. |
+| `basalt_calibrate --radtan8-terms` | 8 or 4 | 8 | With `--no-gui` and `pinhole-radtan8` on every camera. 8 estimates k1, k2, p1, p2, k3, k4, k5, k6. 4 estimates k1, k2, p1, p2 and holds k3 to k6 at exactly 0, and `run_status.json` records `"radtan8_terms": 4`. Compare the two with `--holdout-every` before choosing 4. |
 | `--cam-types` | `pinhole`, `pinhole-radtan8`, `kb4`, `ds`, `eucm`, `ucm` | Required | One model per camera. For in-camera dewarped images (GoPro Linear) use `pinhole-radtan8` or `pinhole`; `kb4` starts as a fisheye and drops most frames. |
 
 - Peak memory is about 15 GB when detecting corners on 27 MP images with 8 threads; downscale on smaller machines.
