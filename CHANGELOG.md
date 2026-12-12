@@ -14,6 +14,7 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 - Two `basalt_calibrate --no-gui` runs on the same dataset now give a byte-identical `calibration.json`, on any core count. The pose-init RANSAC uses a fixed seed, up to 200 trials and a refit on its inliers; the solver sums in a fixed order. Results differ slightly from earlier versions: on the GoPro radtan8 set fx moved from 2669.68 to 2669.72 and one more frame gets a pose (135).
 - The camera solver also stops when two accepted steps in a row each lower the cost by less than 1e-9 of the cost, and the `[CONVERGED]` log line names the test that fired.
+- Pose initialisation logs how many poses kept their inlier refit, and held-out frames are fitted in timestamp order so `run_status.json` repeats too.
 
 ### Fixed
 
@@ -21,6 +22,8 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 - A failed or non-finite pose-init RANSAC result could abort the program. The frame is now skipped.
 - A corner cache holding frames, cameras or corner ids that the dataset or grid does not have terminated the program. Those entries are now dropped at load with a warning.
 - Non-finite corner data aborted the camera solver. It now stops with an error and leaves the calibration unchanged.
+- The camera-IMU stage used a failed pose initialisation as a real pose (identity). Those frames are now skipped. Not yet run on data.
+- The held-out pose fit ran to the iteration cap on a non-finite cost. It now stops and reports the failure.
 
 ## 2026-12-11
 
@@ -40,6 +43,17 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 - `per_image_reprojection.csv` gave errors for frames outside the solve against an identity pose; they are now `nan`, with a `num_projected` column the export weights by. Regression test: `test_frame_without_a_pose_is_reported_unused`.
 - A one-image dataset read past the end of the frame list; `--no-gui` now needs 2 frames. A camera-count mismatch now fails at load in GUI mode too, instead of aborting in an assert. Regression tests: `test_single_frame_refused`, `test_gap_in_camera_numbering_counts_cam0_only`.
 - `export_mono_intrinsics.py` now exports only a converged run made from `--dataset` (`run_status.json`), refuses non-finite intrinsics and an output folder that is an input. `stills_to_euroc.py` exits 1 on a missing input folder and removes a half-written dataset. Tests: `scripts/test_export_mono_intrinsics.py`, `scripts/test_stills_to_euroc.py`, and `test_downscaled_dataset_exports_source_intrinsics` end to end.
+
+## 2026-11-10
+
+### Added
+
+- `scripts/generate_stereo_camera_info.py`, which turns a Basalt two-camera calibration into rectified `plumb_bob` camera_info YAMLs (Kalibr layout, with R and P including the stereo Tx term). Radtan8 intrinsics are refitted to plumb_bob and the fit error is printed, and `--output-size` rescales to a different deployed resolution. Verified on the OAK-FFC-3P stereo calibration: refit max error 0.13 px, 120 mm baseline recovered, output keys match `dev/ros_kalibr/down_camera_left.yaml`.
+- `kb4` input support in `generate_stereo_camera_info.py` (Basalt kb4 is the OpenCV fisheye model), for rigs where `pinhole-radtan8` does not converge. Verified on a synthetic kb4 calibration with tan-series coefficients: refit max error 0.05 px (0.01 px with `--fit-k3`), with the injected k1 of 0.02 recovered as 0.019.
+
+### Fixed
+
+- `generate_stereo_camera_info.py` failed with `KeyError: 'fx'` on a Basalt `calibration.yaml`, because the YAML writer stores kb4 intrinsics as an unnamed `raw_params` list. Both layouts are now accepted. Regression test: `scripts/test_generate_stereo_camera_info.py` (YAML and JSON forms give identical output).
 
 ## 2026-09-27 (stage 2: reset path correctness)
 

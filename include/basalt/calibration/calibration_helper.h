@@ -106,10 +106,13 @@ class CalibHelper {
     return sqrt(square(a) + square(b));
   }
 
+  /// @param[out] refit_kept optional; true when the refit on the RANSAC
+  /// inliers replaced the minimal-sample pose.
   static void computeInitialPose(
       const Calibration<double>::Ptr& calib, size_t cam_id,
       const Eigen::aligned_vector<Eigen::Vector4d>& aprilgrid_corner_pos_3d,
-      const basalt::CalibCornerData& cd, basalt::CalibInitPoseData& cp);
+      const basalt::CalibCornerData& cd, basalt::CalibInitPoseData& cp,
+      bool* refit_kept = nullptr);
 
   static size_t computeReprojectionError(
       const UnifiedCamera<double>& cam_calib,

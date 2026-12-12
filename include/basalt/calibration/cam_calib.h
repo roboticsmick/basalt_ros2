@@ -45,6 +45,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <iostream>
 #include <limits>
+#include <set>
 #include <unordered_set>
 #include <vector>
 #include <thread>
@@ -148,6 +149,13 @@ class CamCalib {
   bool writeReprojectionReport(const std::string &path);
 
  private:
+  /// @brief Load the detected-corner cache if present and drop entries that do
+  /// not fit the dataset or grid.
+  void loadCachedCorners();
+
+  /// @brief Load the initial-pose cache if present.
+  void loadCachedInitPoses();
+
   /// @brief Text that identifies the loaded dataset, grid and settings; a
   /// cache in --result-path is reused only when its stamp matches.
   std::string datasetStamp() const;
@@ -206,7 +214,9 @@ class CamCalib {
   bool save_yaml_;
 
   int holdout_every_ = 0;                        //!< 0 = no held-out frames
-  std::unordered_set<int64_t> holdout_frames_;   //!< timestamps held out
+  /// Timestamps held out. Ordered, so the held-out poses and measurements
+  /// are added in the same order on every run.
+  std::set<int64_t> holdout_frames_;
   std::vector<double> train_errors_px_;    //!< per-corner, filled by report
   std::vector<double> holdout_errors_px_;  //!< per-corner, filled by report
 

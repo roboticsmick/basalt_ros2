@@ -517,3 +517,29 @@ def test_calibration_guards_selftest() -> None:
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
     assert 'PASS ransac_survives_non_finite_corners' in proc.stdout
     assert 'PASS solver_rejects_nan_cost' in proc.stdout
+    assert 'PASS step_decision_rejects_non_finite' in proc.stdout
+    assert 'PASS cost_drop_decision' in proc.stdout
+
+
+def test_holdout_and_cache_reuse_repeat_byte_identical(tmp_path: Path, many_frames) -> None:
+    """A fresh 1-core run and a 4-core run from its corner cache, both with
+    held-out frames, must agree on every output file (H-G1f)."""
+    if shutil.which('taskset') is None or len(os.sched_getaffinity(0)) < 4:
+        pytest.skip('taskset and 4 usable CPUs are needed to vary the core count')
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in many_frames])
+    extra = ('--holdout-every', '5')
+    proc = _run(dataset, tmp_path / 'fresh', grid, ['pinhole'], extra, prefix=('taskset', '-c', '0'))
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    (tmp_path / 'cached').mkdir()
+    for name in ('calib-cam_detected_corners.cereal', 'calib-cam_dataset_stamp.txt'):
+        shutil.copy(tmp_path / 'fresh' / name, tmp_path / 'cached' / name)
+    proc = _run(dataset, tmp_path / 'cached', grid, ['pinhole'], extra, prefix=('taskset', '-c', '0-3'))
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert 'Loaded detected corners' in proc.stdout
+    assert 'Inlier refit kept for' in proc.stdout
+    for name in ('calibration.json', 'per_image_reprojection.csv', 'run_status.json'):
+        assert (tmp_path / 'fresh' / name).read_bytes() == (tmp_path / 'cached' / name).read_bytes(), name
+    status = json.loads((tmp_path / 'cached' / 'run_status.json').read_text())
+    assert status['holdout']['corners'] > 0
+

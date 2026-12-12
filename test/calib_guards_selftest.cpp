@@ -123,10 +123,36 @@ bool solverRejectsNanCost() {
   return check(ok, "solver_rejects_nan_cost");
 }
 
+/// H-G1d: a step whose new cost or quality is not finite is never accepted.
+bool stepDecisionRejectsNonFinite() {
+  using PO = basalt::PosesOptimization;
+  const double inf = std::numeric_limits<double>::infinity();
+  const bool ok = PO::stepAccepted(0.5, 10.0) && PO::stepAccepted(0.0, 10.0) &&
+                  !PO::stepAccepted(-0.1, 10.0) &&
+                  !PO::stepAccepted(NAN_D, 10.0) &&
+                  !PO::stepAccepted(0.5, NAN_D) && !PO::stepAccepted(0.5, inf);
+  return check(ok, "step_decision_rejects_non_finite");
+}
+
+/// H-G1: the relative cost test fires only on a small, non-negative drop.
+bool costDropDecision() {
+  using PO = basalt::PosesOptimization;
+  const bool ok = PO::costDropIsSmall(1e-10, 1.0, 1e-9) &&
+                  PO::costDropIsSmall(0.0, 1.0, 1e-9) &&
+                  !PO::costDropIsSmall(1e-8, 1.0, 1e-9) &&
+                  !PO::costDropIsSmall(-1e-12, 1.0, 1e-9) &&
+                  !PO::costDropIsSmall(NAN_D, 1.0, 1e-9) &&
+                  !PO::costDropIsSmall(1e-10, NAN_D, 1e-9) &&
+                  !PO::costDropIsSmall(1e-10, 1.0, 0.0);
+  return check(ok, "cost_drop_decision");
+}
+
 }  // namespace
 
 int main() {
   if (!ransacSurvivesNonFiniteCorners()) return 1;
   if (!solverRejectsNanCost()) return 1;
+  if (!stepDecisionRejectsNonFinite()) return 1;
+  if (!costDropDecision()) return 1;
   return 0;
 }

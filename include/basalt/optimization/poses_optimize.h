@@ -124,9 +124,37 @@ class PosesOptimization {
   /// Default for the relative cost stop test, see optimize().
   static constexpr double DEFAULT_REL_COST_THRESH = 1e-9;
 
+  /// @brief True when a trial step is taken: the step quality is not negative
+  /// and the new cost is finite.
+  /// @param step_quality actual over predicted cost decrease; NaN is rejected.
+  /// @param new_cost cost after the trial step.
+  // WHY: a NaN cost made step_quality NaN, "NaN < 0" is false, so the
+  // step was accepted and NaN poses and intrinsics could be saved. Only a
+  // finite cost with a step quality that is not negative is accepted.
+  static bool stepAccepted(double step_quality, double new_cost) {
+    return step_quality >= 0 && std::isfinite(new_cost);
+  }
+
+  /// @brief True when the cost drop of an accepted step is small enough to
+  /// count towards the relative cost stop test.
+  /// @param f_diff cost before minus cost after the step.
+  /// @param cost cost before the step.
+  /// @param rel_cost_thresh fraction of the cost; zero or less turns it off.
+  static bool costDropIsSmall(double f_diff, double cost,
+                              double rel_cost_thresh) {
+    return rel_cost_thresh > 0 && f_diff >= 0 &&
+           f_diff <= rel_cost_thresh * cost;
+  }
+
   /// @brief One Levenberg-Marquardt step.
+  /// @param opt_intrinsics also optimise the intrinsics, not only the poses.
+  /// @param huber_thresh Huber loss threshold in pixels.
   /// @param stop_thresh converged when the largest parameter increment is
   /// below this.
+  /// @param[out] error cost after an accepted step, else the cost before it;
+  /// not finite if the data is not.
+  /// @param[out] num_points corners that entered the cost.
+  /// @param[out] reprojection_error summed reprojection error in pixels.
   /// @param rel_cost_thresh converged when REL_COST_STEPS_NEEDED accepted
   /// steps in a row each lower the cost by less than this fraction of the
   /// cost. Zero or less turns the test off.
@@ -134,6 +162,10 @@ class PosesOptimization {
   bool optimize(bool opt_intrinsics, double huber_thresh, double stop_thresh,
                 double &error, int &num_points, double &reprojection_error,
                 double rel_cost_thresh = DEFAULT_REL_COST_THRESH) {
+    // Only the value no caller passes from user input is asserted; the GUI
+    // values are checked by the caller.
+    BASALT_ASSERT(rel_cost_thresh < 1);
+
     error = 0;
     num_points = 0;
 
@@ -146,27 +178,8 @@ class PosesOptimization {
     tbb::blocked_range<AprilgridCornersDataIter> april_range(
         aprilgrid_corners_measurements.begin(),
         aprilgrid_corners_measurements.end(), REDUCE_GRAIN);
-    // WHY: tbb::parallel_reduce splits the range by which threads are free,
-    // so the cost and the normal equations were summed in a different order
-    // on every run and the last bits of the result changed. The deterministic
-    // reduce with a simple partitioner always splits the same way.
-    tbb::parallel_deterministic_reduce(april_range, lopt,
-                                       tbb::simple_partitioner());
-
-    error = lopt.error;
-    num_points = lopt.num_points;
-    reprojection_error = lopt.reprojection_error;
-
-    std::cout << "[LINEARIZE] Error: " << lopt.error << " num points "
-              << lopt.num_points << std::endl;
-
-    // WHY: a non-finite corner or pose makes the whole cost NaN. The solve
-    // then returned a NaN increment, and applying it aborted inside Sophus.
-    // No step can be trusted from here, so stop before touching the state.
-    if (!std::isfinite(lopt.error)) {
-      std::cerr << "ERROR: cost is not finite; the calibration state is left "
-                   "unchanged"
-                << std::endl;
+    if (!linearizeCost(lopt, april_range, error, num_points,
+                       reprojection_error)) {
       return false;
     }
 
@@ -179,13 +192,7 @@ class PosesOptimization {
     int max_iter = 10;
 
     while (!step && max_iter > 0 && !converged) {
-      Eigen::aligned_unordered_map<int64_t, Sophus::SE3d>
-          timestam_to_pose_backup = timestam_to_pose;
-      Calibration<Scalar> calib_backup = *calib;
-
-      Eigen::VectorXd Hdiag_lambda = Hdiag * lambda;
-      for (int i = 0; i < Hdiag_lambda.size(); i++)
-        Hdiag_lambda[i] = std::max(Hdiag_lambda[i], min_lambda);
+      Eigen::VectorXd Hdiag_lambda = dampedDiagonal(Hdiag);
 
       Eigen::VectorXd inc = -lopt.accum.solve(&Hdiag_lambda);
       // WHY: a failed factorisation gives a non-finite increment, and
@@ -194,8 +201,7 @@ class PosesOptimization {
       if (!inc.allFinite()) {
         std::cout << "\t[REJECTED] lambda:" << lambda
                   << " increment is not finite" << std::endl;
-        lambda = std::min(max_lambda, lambda_vee * lambda);
-        lambda_vee *= 2;
+        increaseDamping();
         max_iter--;
         continue;
       }
@@ -205,79 +211,12 @@ class PosesOptimization {
         stop_reason = "max increment below stop_thresh";
       }
 
-      for (auto &kv : timestam_to_pose) {
-        kv.second *=
-            Sophus::se3_expd(inc.segment<POSE_SIZE>(offset_poses[kv.first]));
-      }
-
-      for (size_t i = 0; i < calib->T_i_c.size(); i++) {
-        calib->T_i_c[i] *=
-            Sophus::se3_expd(inc.segment<POSE_SIZE>(offset_T_i_c[i]));
-      }
-
-      for (size_t i = 0; i < calib->intrinsics.size(); i++) {
-        auto &c = calib->intrinsics[i];
-        c.applyInc(inc.segment(offset_cam_intrinsics[i], c.getN()));
-      }
-
-      ComputeErrorPosesOpt<double> eopt(problem_size, timestam_to_pose, ccd);
-      tbb::parallel_deterministic_reduce(april_range, eopt,
-                                         tbb::simple_partitioner());
-
-      double f_diff = (lopt.error - eopt.error);
-      double l_diff = 0.5 * inc.dot(inc * lambda - lopt.accum.getB());
-
-      // std::cout << "f_diff " << f_diff << " l_diff " << l_diff << std::endl;
-
-      double step_quality = f_diff / l_diff;
-
-      // WHY: a NaN cost made step_quality NaN, "NaN < 0" is false, so the
-      // step was accepted and NaN poses and intrinsics could be saved. Only a
-      // finite cost with a step quality that is not negative is accepted.
-      if (!(step_quality >= 0) || !std::isfinite(eopt.error)) {
-        std::cout << "\t[REJECTED] lambda:" << lambda
-                  << " step_quality: " << step_quality
-                  << " max_inc: " << max_inc << " Error: " << eopt.error
-                  << " num points " << eopt.num_points << std::endl;
-        lambda = std::min(max_lambda, lambda_vee * lambda);
-        lambda_vee *= 2;
-
-        timestam_to_pose = timestam_to_pose_backup;
-        *calib = calib_backup;
-      } else {
-        std::cout << "\t[ACCEPTED] lambda:" << lambda
-                  << " step_quality: " << step_quality
-                  << " max_inc: " << max_inc << " Error: " << eopt.error
-                  << " num points " << eopt.num_points << std::endl;
-
-        lambda = std::max(
-            min_lambda,
-            lambda *
-                std::max(1.0 / 3, 1 - std::pow(2 * step_quality - 1, 3.0)));
-        lambda_vee = 2;
-
-        error = eopt.error;
-        num_points = eopt.num_points;
-        reprojection_error = eopt.reprojection_error;
-
-        // WHY: max_inc is an absolute test over mixed units (pixels, radians,
-        // metres, distortion terms), so on some datasets it never fired and
-        // the run ended on the iteration cap with a "did not converge"
-        // warning, although the cost had stopped moving. A relative cost
-        // drop is unit-free. Only an accepted step that did not raise the
-        // cost can trigger it.
-        // One small step is not enough: a single heavily damped step is
-        // small whatever the state of the fit. Two accepted steps in a row
-        // must both pass.
-        const bool small_step = rel_cost_thresh > 0 && f_diff >= 0 &&
-                                f_diff <= rel_cost_thresh * lopt.error;
-        small_cost_steps = small_step ? small_cost_steps + 1 : 0;
-        if (!converged && small_cost_steps >= REL_COST_STEPS_NEEDED) {
-          converged = true;
-          stop_reason = "relative cost decrease below rel_cost_thresh";
-        }
-
-        step = true;
+      bool rel_cost_converged = false;
+      step = trialStep(lopt, april_range, inc, max_inc, rel_cost_thresh, error,
+                       num_points, reprojection_error, rel_cost_converged);
+      if (rel_cost_converged && !converged) {
+        converged = true;
+        stop_reason = "relative cost decrease below rel_cost_thresh";
       }
       max_iter--;
     }
@@ -372,6 +311,169 @@ class PosesOptimization {
   std::shared_ptr<Calibration<Scalar>> calib;
 
  private:
+  /// @brief Linearise the problem and report the cost.
+  /// @param[in,out] lopt linearisation; holds the normal equations after.
+  /// @param april_range measurements to reduce over.
+  /// @param[out] error cost before the step.
+  /// @param[out] num_points corners that entered the cost.
+  /// @param[out] reprojection_error summed reprojection error in pixels.
+  /// @return false when the cost is not finite, in which case the state is
+  /// left unchanged.
+  bool linearizeCost(
+      LinearizeT &lopt,
+      const tbb::blocked_range<AprilgridCornersDataIter> &april_range,
+      double &error, int &num_points, double &reprojection_error) {
+    // WHY: tbb::parallel_reduce splits the range by which threads are free,
+    // so the cost and the normal equations were summed in a different order
+    // on every run and the last bits of the result changed. The deterministic
+    // reduce with a simple partitioner always splits the same way.
+    tbb::parallel_deterministic_reduce(april_range, lopt,
+                                       tbb::simple_partitioner());
+
+    error = lopt.error;
+    num_points = lopt.num_points;
+    reprojection_error = lopt.reprojection_error;
+
+    std::cout << "[LINEARIZE] Error: " << lopt.error << " num points "
+              << lopt.num_points << std::endl;
+
+    // WHY: a non-finite corner or pose makes the whole cost NaN. The solve
+    // then returned a NaN increment, and applying it aborted inside Sophus.
+    // No step can be trusted from here, so stop before touching the state.
+    if (!std::isfinite(lopt.error)) {
+      std::cerr << "ERROR: cost is not finite; the calibration state is left "
+                   "unchanged"
+                << std::endl;
+      return false;
+    }
+    return true;
+  }
+
+  /// @brief Diagonal damping for the solve: Hdiag times lambda, floored at
+  /// min_lambda.
+  Eigen::VectorXd dampedDiagonal(const Eigen::VectorXd &Hdiag) const {
+    Eigen::VectorXd Hdiag_lambda = Hdiag * lambda;
+    for (int i = 0; i < Hdiag_lambda.size(); i++)
+      Hdiag_lambda[i] = std::max(Hdiag_lambda[i], min_lambda);
+    return Hdiag_lambda;
+  }
+
+  /// @brief Print one trial step line; tag is "ACCEPTED" or "REJECTED".
+  void logTrialStep(const char *tag, double step_quality, double max_inc,
+                    double cost, int points) const {
+    std::cout << "\t[" << tag << "] lambda:" << lambda
+              << " step_quality: " << step_quality << " max_inc: " << max_inc
+              << " Error: " << cost << " num points " << points << std::endl;
+  }
+
+  /// @brief Apply an increment, evaluate the new cost and accept or roll back.
+  /// @param[in,out] lopt linearisation of the current state.
+  /// @param april_range measurements to reduce over.
+  /// @param inc finite increment for all parameters.
+  /// @param max_inc largest absolute entry of inc, for the log line.
+  /// @param rel_cost_thresh see optimize().
+  /// @param[out] error cost after the step, set only when accepted.
+  /// @param[out] num_points corners in the cost, set only when accepted.
+  /// @param[out] reprojection_error set only when accepted.
+  /// @param[out] rel_cost_converged set true when the relative cost test fires.
+  /// @return true when the step was accepted.
+  bool trialStep(LinearizeT &lopt,
+                 const tbb::blocked_range<AprilgridCornersDataIter> &april_range,
+                 const Eigen::VectorXd &inc, double max_inc,
+                 double rel_cost_thresh, double &error, int &num_points,
+                 double &reprojection_error, bool &rel_cost_converged) {
+    Eigen::aligned_unordered_map<int64_t, Sophus::SE3d>
+        timestam_to_pose_backup = timestam_to_pose;
+    Calibration<Scalar> calib_backup = *calib;
+
+    applyIncrement(inc);
+
+    ComputeErrorPosesOpt<double> eopt(problem_size, timestam_to_pose, ccd);
+    tbb::parallel_deterministic_reduce(april_range, eopt,
+                                       tbb::simple_partitioner());
+
+    double f_diff = (lopt.error - eopt.error);
+    double l_diff = 0.5 * inc.dot(inc * lambda - lopt.accum.getB());
+
+    // std::cout << "f_diff " << f_diff << " l_diff " << l_diff << std::endl;
+
+    double step_quality = f_diff / l_diff;
+
+    if (!stepAccepted(step_quality, eopt.error)) {
+      logTrialStep("REJECTED", step_quality, max_inc, eopt.error,
+                   eopt.num_points);
+      increaseDamping();
+
+      timestam_to_pose = timestam_to_pose_backup;
+      *calib = calib_backup;
+      return false;
+    }
+
+    logTrialStep("ACCEPTED", step_quality, max_inc, eopt.error,
+                 eopt.num_points);
+
+    decreaseDamping(step_quality);
+
+    error = eopt.error;
+    num_points = eopt.num_points;
+    reprojection_error = eopt.reprojection_error;
+
+    rel_cost_converged = updateSmallStepCount(
+        costDropIsSmall(f_diff, lopt.error, rel_cost_thresh));
+    return true;
+  }
+
+  /// @brief Raise the damping after a rejected step.
+  void increaseDamping() {
+    lambda = std::min(max_lambda, lambda_vee * lambda);
+    lambda_vee *= 2;
+  }
+
+  /// @brief Lower the damping after an accepted step.
+  /// @param step_quality actual over predicted cost decrease, not negative.
+  void decreaseDamping(double step_quality) {
+    lambda = std::max(
+        min_lambda,
+        lambda * std::max(1.0 / 3, 1 - std::pow(2 * step_quality - 1, 3.0)));
+    lambda_vee = 2;
+  }
+
+  /// @brief Apply a parameter increment to the poses, the extrinsics and the
+  /// intrinsics.
+  /// @param inc increment for all parameters, laid out by the offset tables.
+  void applyIncrement(const Eigen::VectorXd &inc) {
+    for (auto &kv : timestam_to_pose) {
+      kv.second *=
+          Sophus::se3_expd(inc.segment<POSE_SIZE>(offset_poses[kv.first]));
+    }
+
+    for (size_t i = 0; i < calib->T_i_c.size(); i++) {
+      calib->T_i_c[i] *=
+          Sophus::se3_expd(inc.segment<POSE_SIZE>(offset_T_i_c[i]));
+    }
+
+    for (size_t i = 0; i < calib->intrinsics.size(); i++) {
+      auto &c = calib->intrinsics[i];
+      c.applyInc(inc.segment(offset_cam_intrinsics[i], c.getN()));
+    }
+  }
+
+  /// @brief Count an accepted step towards the relative cost stop test.
+  /// @param small_step true when the cost drop of this step was small.
+  /// @return true when REL_COST_STEPS_NEEDED small steps came in a row.
+  // WHY: max_inc is an absolute test over mixed units (pixels, radians,
+  // metres, distortion terms), so on some datasets it never fired and
+  // the run ended on the iteration cap with a "did not converge"
+  // warning, although the cost had stopped moving. A relative cost
+  // drop is unit-free. Only an accepted step that did not raise the
+  // cost can trigger it.
+  // One small step is not enough: a single heavily damped step is
+  // small whatever the state of the fit. Two accepted steps in a row
+  // must both pass.
+  bool updateSmallStepCount(bool small_step) {
+    small_cost_steps = small_step ? small_cost_steps + 1 : 0;
+    return small_cost_steps >= REL_COST_STEPS_NEEDED;
+  }
   typename LinearizePosesOpt<
       Scalar, SparseHashAccumulator<Scalar>>::CalibCommonData ccd;
 

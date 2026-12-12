@@ -5,16 +5,27 @@
 # Usage:
 # Terminal 1: Launch the camera from the OAK-FFC-3P camera module
 #   ros2 launch depthai_ros_driver_v3 driver.launch.py \
-#     params_file:=$(pwd)/src/depthai-ros/depthai_ros_driver/config/oak_ffc_3p_rgb_stereo_calibration.yaml \
+#     params_file:=$DEV_HOME/ros2_ws/src/basalt_ros2/config/depthai-ros/oak_ffc_3p_rgb_stereo_calibration.yaml \
 #     camera_model:=OAK-FFC-3P
 #
-# Then record (in a second terminal):
-#   Terminal 2: Record all 3 cameras (30-60 seconds) for calibration
+# Terminal 2: Record all 3 cameras, 30 to 60 seconds, for calibration
 #   ros2 bag record -o stereo_rgb_imu_calibration_record \
 #     /oak/left/image_raw \
-#     /oak/rgb/image_raw \
+#     /oak/rgb/image_raw/compressed \
+#     /oak/rgb/camera_info \
 #     /oak/right/image_raw
 #
+# NOTE: RGB publishes as compressed MJPEG only, so /oak/rgb/image_raw does not
+# exist. Recording it would silently produce a bag with no colour frames.
+#
+# WHY the path above is spelled out rather than built from the shell: launch_ros
+# parses this file with substitutions enabled, so a shell style
+# dollar-parenthesis expression anywhere in it, comments included, aborts the
+# launch with "Unknown substitution: pwd" before any node loads. Use an absolute
+# path or an environment variable, never one of those.
+#
+# RGB matches the survey config, 3840x2160 and MJPEG at quality 97, so the
+# camera is characterised through the same image pipeline it is used through.
 
 /oak:
   ros__parameters:
@@ -25,22 +36,66 @@
     rgb:
       i_publish_topic: true
       i_board_socket_id: 0  # CAM_A - IMX577
-      i_fps: 20.0            # Low FPS for detailed 4K imagery without excessive bandwidth
-      i_width: 1920
-      i_height: 1080
+      i_fps: 4.0            # Low FPS for detailed 4K imagery without excessive bandwidth
+      i_width: 3840
+      i_height: 2160
       i_synced: true
-      # === IMAGE QUALITY (from calibration script defaults) ===
+      # === COMPRESSION ===
+      # Matches the survey config, so calibration runs through the same image
+      # pipeline the survey does. That matters more than the small JPEG loss:
+      # any systematic effect of the encoder is then common to both, rather
+      # than being a difference between how the camera was calibrated and how
+      # it is used. Profile is an int enum, 4 = MJPEG.
+      i_low_bandwidth: true
+      i_low_bandwidth_profile: 4
+      i_low_bandwidth_quality: 97
+      # NOTE: this publishes /oak/rgb/image_raw/compressed ONLY. There is no
+      # raw RGB topic while it is set, so the bag record command in the header
+      # of this file records the compressed topic.
+      i_publish_compressed: true
+      # === TONE ===
+      # Marine baseline, see README.md in this directory for the measurements.
+      # Held neutral deliberately. Corner detection runs on luma, and every
+      # non neutral tone setting on this ISP narrows the histogram rather than
+      # reshaping it, which costs corner contrast for nothing.
+      r_set_contrast: true
+      r_contrast: 0
+      r_set_saturation: true
+      r_saturation: 0
+      r_set_brightness: false
+      r_brightness: 0                   # Never raise. +3 pins a colour channel on 52% of pixels.
+      r_set_ae_compensation: true
+      r_ae_compensation: 0
+      r_ae_lock: false
+
+      # === IMAGE QUALITY ===
+      # Was sharpness 1, luma denoise 3. Both moved for calibration accuracy:
+      # sharpening overshoot biases where a corner appears to sit, and luma
+      # denoise 3 measured a 28% loss of detectable features against level 2.
       r_set_sharpness: true
-      r_sharpness: 1                    # Range 0-4
+      r_sharpness: 0
       r_set_luma_denoise: true
-      r_luma_denoise: 3                 # Range 0-4
+      r_luma_denoise: 2
       r_set_chroma_denoise: true
-      r_chroma_denoise: 2              # Range 0-4
+      r_chroma_denoise: 2
+
+      # === WHITE BALANCE ===
+      # Fixed, so the recorded bag does not drift colour between frames. The
+      # value declares the illuminant, and water strips red with depth.
+      # Calibrate in the same water you survey in and this matches the survey.
+      r_set_man_whitebalance: true
+      r_whitebalance: 7000
+
       # === EXPOSURE (auto mode with AE limit) ===
+      # Deliberately looser than the 5000 us survey cap. Board motion here is
+      # operator controlled and can simply be slowed, so there is no reason to
+      # spend the light. See README.md for the survey blur budget.
       r_set_man_exposure: false         # Auto exposure
       r_set_auto_exposure_limit: true
       r_auto_exposure_limit: 6000       # AE limit in microseconds
-      # Manual mode defaults (activate by setting r_set_man_exposure: true)
+      # Manual mode defaults (activate by setting r_set_man_exposure: true).
+      # NOTE: turning r_set_man_exposure on disables auto exposure entirely,
+      # which makes r_auto_exposure_limit and r_ae_compensation inert.
       r_exposure: 6000                  # Manual exposure time in microseconds
       r_iso: 800                        # Manual ISO (100-1600)
     left:

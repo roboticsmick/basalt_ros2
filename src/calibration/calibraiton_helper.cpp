@@ -62,15 +62,23 @@ namespace basalt {
 
 /// Upper bound on pose-init RANSAC trials per frame. OpenGV stops earlier once
 /// its 99% confidence test is met, so clean frames do not pay for the bound.
+// WHY: at 50 trials a frame with many bad corners could end without a
+// consensus pose and was dropped from the solve; which frames were dropped
+// then depended on the sample order.
 static constexpr int RANSAC_MAX_ITERATIONS = 200;
 
+/// @brief Build the unit bearing vectors and matching 3D target points.
+/// @param[out] bearingVectors unit bearing vector per usable corner.
+/// @param[out] points target point per usable corner, same order.
+/// @return false when the input is inconsistent or has fewer than 8 usable
+/// corners.
 template <class CamT>
-bool estimateTransformation(
+static bool buildBearingPairs(
     const CamT &cam_calib,
     const Eigen::aligned_vector<Eigen::Vector2d> &corners,
     const std::vector<int> &corner_ids,
     const Eigen::aligned_vector<Eigen::Vector4d> &aprilgrid_corner_pos_3d,
-    Sophus::SE3d &T_target_camera, size_t &num_inliers) {
+    opengv::bearingVectors_t &bearingVectors, opengv::points_t &points) {
   // Validate inputs
   if (corners.size() != corner_ids.size()) {
     std::cerr << "ERROR: corners.size() (" << corners.size()
@@ -81,9 +89,6 @@ bool estimateTransformation(
   if (corners.empty()) {
     return false;
   }
-
-  opengv::bearingVectors_t bearingVectors;
-  opengv::points_t points;
 
   for (size_t i = 0; i < corners.size(); i++) {
     // Validate corner_id bounds
@@ -105,7 +110,51 @@ bool estimateTransformation(
     points.push_back(point);
   }
 
-  if (bearingVectors.size() < 8) {
+  return bearingVectors.size() >= 8;
+}
+
+/// @brief Refit the pose on all RANSAC inliers and keep it if it is no worse.
+/// @param problem the RANSAC problem the inliers came from.
+/// @param threshold inlier distance threshold of the RANSAC run.
+/// @param[in,out] model pose; replaced when the refit is kept.
+/// @param[in,out] inliers inlier indices; replaced when the refit is kept.
+/// @return true when the refit was kept.
+static bool refinePoseOnInliers(
+    opengv::sac_problems::absolute_pose::AbsolutePoseSacProblem &problem,
+    double threshold, opengv::transformation_t &model,
+    std::vector<int> &inliers) {
+  // WHY: the RANSAC pose comes from a minimal 4-point sample, so its accuracy
+  // depended on which sample happened to win. Refitting on every inlier makes
+  // the start pose depend on the data, not on the draw. The refit is kept only
+  // if it is finite and loses no inlier.
+  opengv::transformation_t refined;
+  problem.optimizeModelCoefficients(inliers, model, refined);
+  if (refined.allFinite()) {
+    std::vector<int> refined_inliers;
+    problem.selectWithinDistance(refined, threshold, refined_inliers);
+    if (refined_inliers.size() >= inliers.size()) {
+      model = refined;
+      inliers = refined_inliers;
+      return true;
+    }
+  }
+  return false;
+}
+
+template <class CamT>
+bool estimateTransformation(
+    const CamT &cam_calib,
+    const Eigen::aligned_vector<Eigen::Vector2d> &corners,
+    const std::vector<int> &corner_ids,
+    const Eigen::aligned_vector<Eigen::Vector4d> &aprilgrid_corner_pos_3d,
+    Sophus::SE3d &T_target_camera, size_t &num_inliers,
+    bool *refit_kept = nullptr) {
+  if (refit_kept != nullptr) *refit_kept = false;
+
+  opengv::bearingVectors_t bearingVectors;
+  opengv::points_t points;
+  if (!buildBearingPairs(cam_calib, corners, corner_ids,
+                         aprilgrid_corner_pos_3d, bearingVectors, points)) {
     return false;
   }
 
@@ -140,8 +189,7 @@ bool estimateTransformation(
   // finite, and on failure leaves the coefficients unset. Building an SE3 from
   // such a matrix aborts inside Sophus, which the caller's try block cannot
   // catch. Reject it here instead. A finite model with too few inliers still
-  // falls through and returns its pose with false, as before, because the
-  // camera-IMU stage reads that pose.
+  // falls through and returns its pose with false, as before.
   if (!ransac.computeModel() || !ransac.model_coefficients_.allFinite()) {
     num_inliers = 0;
     return false;
@@ -150,27 +198,19 @@ bool estimateTransformation(
   opengv::transformation_t model = ransac.model_coefficients_;
   std::vector<int> inliers = ransac.inliers_;
 
-  // WHY: the RANSAC pose comes from a minimal 4-point sample, so its accuracy
-  // depended on which sample happened to win. Refitting on every inlier makes
-  // the start pose depend on the data, not on the draw. The refit is kept only
-  // if it is finite and loses no inlier.
-  opengv::transformation_t refined;
-  absposeproblem_ptr->optimizeModelCoefficients(inliers, model, refined);
-  if (refined.allFinite()) {
-    std::vector<int> refined_inliers;
-    absposeproblem_ptr->selectWithinDistance(refined, ransac.threshold_,
-                                             refined_inliers);
-    if (refined_inliers.size() >= inliers.size()) {
-      model = refined;
-      inliers = refined_inliers;
-    }
+  if (refinePoseOnInliers(*absposeproblem_ptr, ransac.threshold_, model,
+                          inliers) &&
+      refit_kept != nullptr) {
+    *refit_kept = true;
   }
+
 
   T_target_camera = Sophus::SE3d(model.topLeftCorner<3, 3>(),
                                  model.topRightCorner<3, 1>());
 
   num_inliers = inliers.size();
 
+  // The pose is written in both cases; false marks it as too weak to use.
   return inliers.size() > 8;
 }
 
@@ -242,6 +282,7 @@ void CalibHelper::initCamPoses(
 
   std::cout << "Computing initial poses for " << corners.size() << " frames..." << std::endl;
 
+  size_t refits_kept = 0;
   // Sequential processing (CalibInitPoseMap is now std::unordered_map which handles Eigen alignment)
   for (size_t j = 0; j < corners.size(); ++j) {
     TimeCamId tcid = corners[j];
@@ -263,11 +304,17 @@ void CalibHelper::initCamPoses(
     }
 
     CalibInitPoseData cp;
-    computeInitialPose(calib, tcid.cam_id, aprilgrid_corner_pos_3d, ccd, cp);
+    bool refit_kept = false;
+    computeInitialPose(calib, tcid.cam_id, aprilgrid_corner_pos_3d, ccd, cp,
+                       &refit_kept);
+    if (refit_kept) refits_kept++;
     calib_init_poses[tcid] = cp;
   }
 
   std::cout << "  Done. Computed " << calib_init_poses.size() << " initial poses." << std::endl;
+  // A low count means most poses are raw 4-point RANSAC results.
+  std::cout << "  Inlier refit kept for " << refits_kept << " of "
+            << calib_init_poses.size() << " poses." << std::endl;
 }
 
 bool CalibHelper::initializeIntrinsics(
@@ -503,7 +550,8 @@ bool CalibHelper::initializeIntrinsicsPinhole(
 void CalibHelper::computeInitialPose(
     const Calibration<double>::Ptr &calib, size_t cam_id,
     const Eigen::aligned_vector<Eigen::Vector4d> &aprilgrid_corner_pos_3d,
-    const CalibCornerData &cd, CalibInitPoseData &cp) {
+    const CalibCornerData &cd, CalibInitPoseData &cp, bool *refit_kept) {
+  if (refit_kept != nullptr) *refit_kept = false;
   // Check corner count
   if (cd.corners.size() < 8) {
     cp.num_inliers = 0;
@@ -527,7 +575,7 @@ void CalibHelper::computeInitialPose(
           Sophus::SE3d T_target_camera;
           success = estimateTransformation(cam, cd.corners, cd.corner_ids,
                                            aprilgrid_corner_pos_3d, cp.T_a_c,
-                                           num_inliers);
+                                           num_inliers, refit_kept);
         },
         calib->intrinsics[cam_id].variant);
   } catch (const std::exception& e) {

@@ -1016,6 +1016,64 @@ size_t dropForeignCorners(CalibCornerMap &corners,
 
 }  // namespace
 
+void CamCalib::loadCachedCorners() {
+  std::string path =
+      cache_path + cache_dataset_name + "_detected_corners.cereal";
+
+  std::ifstream is(path, std::ios::binary);
+
+  if (is.good()) {
+    cereal::BinaryInputArchive archive(is);
+
+    calib_corners.clear();
+    calib_corners_rejected.clear();
+    archive(calib_corners);
+    archive(calib_corners_rejected);
+
+    // WHY: the cache was trusted as written. An entry for a timestamp or
+    // camera this run does not have, with corner ids off the grid, with
+    // arrays of different lengths or with a non-finite corner reached the
+    // solver and indexed past the poses, the intrinsics or the grid, or
+    // turned the cost into NaN. Entries that do not fit are dropped here,
+    // before any stage reads them.
+    const size_t dropped = dropForeignCorners(
+        calib_corners, vio_dataset->get_image_timestamps(),
+        vio_dataset->get_num_cams(),
+        april_grid.aprilgrid_corner_pos_3d.size());
+    // Rejected corners are only drawn, so their ids are not range checked.
+    (void)dropForeignCorners(calib_corners_rejected,
+                             vio_dataset->get_image_timestamps(),
+                             vio_dataset->get_num_cams(), 0);
+    if (dropped > 0) {
+      std::cerr << "WARNING: ignored " << dropped
+                << " cached corner set(s) that do not fit this dataset or "
+                   "grid"
+                << std::endl;
+    }
+
+    std::cout << "Loaded detected corners from: " << path << std::endl;
+  } else {
+    std::cout << "No pre-processed detected corners found" << std::endl;
+  }
+}
+
+void CamCalib::loadCachedInitPoses() {
+  std::string path = cache_path + cache_dataset_name + "_init_poses.cereal";
+
+  std::ifstream is(path, std::ios::binary);
+
+  if (is.good()) {
+    cereal::BinaryInputArchive archive(is);
+
+    calib_init_poses.clear();
+    archive(calib_init_poses);
+
+    std::cout << "Loaded initial poses from: " << path << std::endl;
+  } else {
+    std::cout << "No pre-processed initial poses found" << std::endl;
+  }
+}
+
 void CamCalib::loadDataset() {
   basalt::DatasetIoInterfacePtr dataset_io =
       basalt::DatasetIoFactory::getDatasetIo(dataset_type);
@@ -1047,65 +1105,9 @@ void CamCalib::loadDataset() {
     vio_dataset->get_image_timestamps() = new_image_timestamps;
   }
 
-  // load detected corners if they exist
-  {
-    std::string path =
-        cache_path + cache_dataset_name + "_detected_corners.cereal";
+  loadCachedCorners();
 
-    std::ifstream is(path, std::ios::binary);
-
-    if (is.good()) {
-      cereal::BinaryInputArchive archive(is);
-
-      calib_corners.clear();
-      calib_corners_rejected.clear();
-      archive(calib_corners);
-      archive(calib_corners_rejected);
-
-      // WHY: the cache was trusted as written. An entry for a timestamp or
-      // camera this run does not have, with corner ids off the grid, with
-      // arrays of different lengths or with a non-finite corner reached the
-      // solver and indexed past the poses, the intrinsics or the grid, or
-      // turned the cost into NaN. Entries that do not fit are dropped here,
-      // before any stage reads them.
-      const size_t dropped = dropForeignCorners(
-          calib_corners, vio_dataset->get_image_timestamps(),
-          vio_dataset->get_num_cams(),
-          april_grid.aprilgrid_corner_pos_3d.size());
-      // Rejected corners are only drawn, so their ids are not range checked.
-      (void)dropForeignCorners(calib_corners_rejected,
-                               vio_dataset->get_image_timestamps(),
-                               vio_dataset->get_num_cams(), 0);
-      if (dropped > 0) {
-        std::cerr << "WARNING: ignored " << dropped
-                  << " cached corner set(s) that do not fit this dataset or "
-                     "grid"
-                  << std::endl;
-      }
-
-      std::cout << "Loaded detected corners from: " << path << std::endl;
-    } else {
-      std::cout << "No pre-processed detected corners found" << std::endl;
-    }
-  }
-
-  // load initial poses if they exist
-  {
-    std::string path = cache_path + cache_dataset_name + "_init_poses.cereal";
-
-    std::ifstream is(path, std::ios::binary);
-
-    if (is.good()) {
-      cereal::BinaryInputArchive archive(is);
-
-      calib_init_poses.clear();
-      archive(calib_init_poses);
-
-      std::cout << "Loaded initial poses from: " << path << std::endl;
-    } else {
-      std::cout << "No pre-processed initial poses found" << std::endl;
-    }
-  }
+  loadCachedInitPoses();
 
   // load calibration if exist
   {
@@ -1150,6 +1152,14 @@ bool CamCalib::optimizeWithParam(bool print_info,
     double error;
     double reprojection_error;
     int num_points;
+
+    // WHY: the GUI sliders can be dragged past their range, and a Huber
+    // threshold of zero or less gives meaningless weights. Refuse the step.
+    if (!(huber_thresh > 0)) {
+      std::cerr << "ERROR: huber_thresh must be above 0, got " << huber_thresh
+                << "; step skipped" << std::endl;
+      return false;
+    }
 
     auto start = std::chrono::high_resolution_clock::now();
 
@@ -1504,10 +1514,20 @@ bool CamCalib::fitHoldoutPoses(int max_iterations) {
   const bool opt_intr_before = opt_intr;
   opt_intr = false;
   bool converged = false;
-  for (int it = 0; it < max_iterations && !converged; it++) {
-    converged = optimizeWithParam(false);
+  bool finite_cost = true;
+  for (int it = 0; it < max_iterations && !converged && finite_cost; it++) {
+    std::map<std::string, double> stats;
+    converged = optimizeWithParam(false, &stats);
+    const auto cost = stats.find("energy_error");
+    finite_cost = cost != stats.end() && std::isfinite(cost->second);
   }
   opt_intr = opt_intr_before;
+  // WHY: with a non-finite cost the solver changes nothing, so the loop ran
+  // to the iteration cap for no result. Stop at once and report it.
+  if (!finite_cost) {
+    std::cerr << "ERROR: held-out pose fit cost is not finite" << std::endl;
+    return false;
+  }
   if (!converged) {
     std::cerr << "WARNING: held-out pose fit did not converge in "
               << max_iterations << " iterations" << std::endl;

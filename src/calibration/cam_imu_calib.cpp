@@ -330,11 +330,20 @@ void CamImuCalib::initCamImuTransform() {
     TimeCamId tcid0(timestamp0_ns, 0);
     TimeCamId tcid1(timestamp1_ns, 0);
 
-    if (calib_init_poses.find(tcid0) == calib_init_poses.end()) continue;
-    if (calib_init_poses.find(tcid1) == calib_init_poses.end()) continue;
+    const auto cp0 = calib_init_poses.find(tcid0);
+    const auto cp1 = calib_init_poses.find(tcid1);
+    if (cp0 == calib_init_poses.end() || cp1 == calib_init_poses.end()) continue;
+    // WHY: a frame whose pose init failed or is weak is still stored, with a
+    // low num_inliers and an identity or poor pose. Only presence was
+    // checked, so such a pose next to a good one gave a false rotation rate
+    // for the gyro alignment.
+    if (cp0->second.num_inliers < MIN_CORNERS ||
+        cp1->second.num_inliers < MIN_CORNERS) {
+      continue;
+    }
 
-    Sophus::SE3d T_a_c0 = calib_init_poses.at(tcid0).T_a_c;
-    Sophus::SE3d T_a_c1 = calib_init_poses.at(tcid1).T_a_c;
+    Sophus::SE3d T_a_c0 = cp0->second.T_a_c;
+    Sophus::SE3d T_a_c1 = cp1->second.T_a_c;
 
     double dt = (timestamp1_ns - timestamp0_ns) * 1e-9;
 
@@ -359,6 +368,18 @@ void CamImuCalib::initCamImuTransform() {
     }
 
     rot_vel_imu.push_back(vio_dataset->get_gyro_data()[idx].data);
+  }
+
+  // WHY: with no usable pose pair the matrix inverted below is zero and a
+  // NaN rotation reached Sophus, which aborts. Three pairs are the minimum
+  // for a 3x3 fit.
+  constexpr size_t MIN_ROT_VEL_PAIRS = 3;
+  if (rot_vel_cam.size() < MIN_ROT_VEL_PAIRS) {
+    std::cerr << "ERROR: only " << rot_vel_cam.size()
+              << " consecutive frame pair(s) have a usable initial pose; "
+                 "camera-IMU rotation not initialised"
+              << std::endl;
+    return;
   }
 
   BASALT_ASSERT_STREAM(rot_vel_cam.size() == rot_vel_imu.size(),
@@ -452,7 +473,12 @@ void CamImuCalib::initOptimization() {
     TimeCamId tcid(timestamp_ns, 0);
     const auto cp_it = calib_init_poses.find(tcid);
 
-    if (cp_it != calib_init_poses.end()) {
+    // WHY: a failed or weak pose init is stored with a low num_inliers and
+    // an identity or poor pose. Only presence was checked, so it entered the
+    // spline as a real pose measurement and could set the gravity
+    // initialisation.
+    if (cp_it != calib_init_poses.end() &&
+        cp_it->second.num_inliers >= MIN_CORNERS) {
       Sophus::SE3d T_a_i =
           cp_it->second.T_a_c * calib_opt->getCamT_i_c(0).inverse();
 
@@ -484,6 +510,15 @@ void CamImuCalib::initOptimization() {
   std::cout << "IMU dt: " << dt << " freq: " << 1.0 / dt << std::endl;
 
   calib_opt->calib->imu_update_rate = 1.0 / dt;
+
+  // WHY: with no usable initial pose nothing was added above, the spline
+  // read the front of an empty pose list and gravity was never set.
+  if (!g_initialized) {
+    std::cerr << "ERROR: no frame has a usable initial pose, or gravity could "
+                 "not be initialised; optimisation not set up"
+              << std::endl;
+    return;
+  }
 
   calib_opt->setG(g_a_init);
   calib_opt->init();
