@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -228,6 +230,168 @@ bool maskZeroesOnlyFixedBlocks() {
   return check(ok, "mask_zeroes_only_fixed_blocks");
 }
 
+/// Add frame f with exact pinhole(600, 600, 400, 300) corners; a corrupt
+/// frame gets corner errors of up to 20 px that no pose can absorb.
+void addExactFrame(basalt::PosesOptimization &po,
+                   const Eigen::aligned_vector<Eigen::Vector4d> &grid, int f,
+                   bool corrupt) {
+  const Sophus::SE3d T_w_c = makePose(f);
+  Eigen::aligned_vector<Eigen::Vector2d> corners;
+  std::vector<int> ids;
+  for (size_t i = 0; i < grid.size(); i++) {
+    const Eigen::Vector4d p_c = T_w_c.inverse() * grid[i];
+    Eigen::Vector2d px(600 * p_c[0] / p_c[2] + 400, 600 * p_c[1] / p_c[2] + 300);
+    if (corrupt) px[0] += 20.0 * std::sin(static_cast<double>(i));
+    corners.emplace_back(px);
+    ids.emplace_back(static_cast<int>(i));
+  }
+  po.addPoseMeasurement(1000 + f, T_w_c);
+  po.addAprilgridMeasurement(1000 + f, 0, corners, ids);
+}
+
+/// Solve to convergence. @return fx, or NaN when the cost is not finite.
+double solveForFx(basalt::PosesOptimization &po) {
+  po.init();
+  bool converged = false;
+  for (int it = 0; it < 5 * MAX_STEPS && !converged; it++) {
+    double error = 0;
+    double reprojection_error = 0;
+    int num_points = 0;
+    converged =
+        po.optimize(true, 1.0, 1e-8, error, num_points, reprojection_error);
+    if (!std::isfinite(error)) return NAN_D;
+  }
+  return po.calib->intrinsics[0].getParam()[0];
+}
+
+/// H-G3a: after the measurements are cleared and a frame's pose erased, a
+/// refit on the remaining frames is free of the removed frame.
+bool measurementsCanBeReplaced() {
+  constexpr int BAD_FRAME = NUM_FRAMES - 1;
+  basalt::PosesOptimization po;
+  setPinhole(po);
+  const auto grid = makeGrid();
+  po.setAprilgridCorners3d(grid);
+  for (int f = 0; f < NUM_FRAMES; f++) {
+    addExactFrame(po, grid, f, f == BAD_FRAME);
+  }
+  po.calib->intrinsics[0].setFromInit(Eigen::Vector4d(590, 590, 405, 295));
+  const double fx_bad = solveForFx(po);
+  bool ok = std::isfinite(fx_bad) && std::abs(fx_bad - 600.0) > 1e-3;
+
+  po.clearAprilgridMeasurements();
+  ok = ok && po.erasePose(1000 + BAD_FRAME) && !po.hasPose(1000 + BAD_FRAME) &&
+       !po.erasePose(1000 + BAD_FRAME);
+  for (int f = 0; f < BAD_FRAME; f++) addExactFrame(po, grid, f, false);
+  const double fx_good = solveForFx(po);
+  ok = ok && std::abs(fx_good - 600.0) < 1e-6 && po.hasPose(1000);
+  return check(ok, "measurements_can_be_replaced");
+}
+
+/// H-G3b: a corner over the threshold or with a non-finite error is
+/// rejected, one at the threshold is kept, and the decision is undone when
+/// the errors drop.
+bool rejectRuleSelectsCorners() {
+  using basalt::TimeCamId;
+  basalt::CornerRejectRule rule;
+  rule.threshold_px = 5.0;
+  rule.min_kept = 2;
+  std::map<TimeCamId, std::vector<double>> errors;
+  errors[TimeCamId(200, 0)] = {1.0, 5.0, 7.0, 0.5, NAN_D, 0.1};
+  errors[TimeCamId(100, 0)] = {0.2, 9.0, 0.3, 0.4};
+  errors[TimeCamId(300, 0)] = {0.2, 0.3};
+
+  const basalt::CornerRejection first =
+      basalt::selectRejectedCorners(errors, rule);
+  basalt::CornerRejection expected;
+  expected.corners[TimeCamId(100, 0)] = {1};
+  expected.corners[TimeCamId(200, 0)] = {2, 4};
+  bool ok = first == expected && first.frames.empty() &&
+            first == basalt::selectRejectedCorners(errors, rule);
+
+  // A better model brings every corner back under the threshold.
+  errors[TimeCamId(100, 0)][1] = 4.0;
+  errors[TimeCamId(200, 0)][2] = 4.9;
+  errors[TimeCamId(200, 0)][4] = 0.3;
+  const basalt::CornerRejection second =
+      basalt::selectRejectedCorners(errors, rule);
+  ok = ok && second != first && second.corners.empty() &&
+       second.frames.empty();
+
+  ok = ok && basalt::scaledRejectThreshold(1.0, 800) == 1.0 &&
+       basalt::scaledRejectThreshold(0.5, 4872) == 0.5 * 4872.0 / 800.0;
+  return check(ok, "reject_rule_selects_corners");
+}
+
+/// H-G3b: a frame is dropped when more than the allowed fraction of its
+/// corners is rejected or too few are left, and not at exactly the fraction.
+bool rejectRuleDropsFrames() {
+  using basalt::TimeCamId;
+  basalt::CornerRejectRule rule;
+  rule.threshold_px = 1.0;
+  rule.max_rejected_fraction = 0.5;
+  rule.min_kept = 2;
+  std::map<TimeCamId, std::vector<double>> errors;
+  errors[TimeCamId(1, 0)] = {9, 9, 9, 0, 0, 0};  // exactly half: stays
+  errors[TimeCamId(2, 0)] = {9, 9, 9, 9, 0, 0};  // over half: dropped
+  errors[TimeCamId(3, 0)] = {9, 0, 0, 0, 0, 0};  // one corner: stays
+  basalt::CornerRejection r = basalt::selectRejectedCorners(errors, rule);
+  bool ok = r.frames == std::set<TimeCamId>{TimeCamId(2, 0)} &&
+            r.corners.size() == 3 &&
+            r.corners.at(TimeCamId(2, 0)) == std::vector<size_t>{0, 1, 2, 3};
+
+  // Frame 3 keeps 5 of 6: under the fraction, but too few once 6 are needed.
+  rule.min_kept = 6;
+  rule.max_rejected_fraction = 1.0;
+  r = basalt::selectRejectedCorners(errors, rule);
+  ok = ok && r.frames.size() == 3;
+  rule.min_kept = 5;
+  r = basalt::selectRejectedCorners(errors, rule);
+  ok = ok && r.frames == std::set<TimeCamId>{TimeCamId(1, 0), TimeCamId(2, 0)};
+  return check(ok, "reject_rule_drops_frames");
+}
+
+/// Run runRejectPasses with a scripted list of scores and count the calls.
+basalt::RejectPassResult scriptedPasses(
+    const std::vector<basalt::CornerRejection> &scores, int max_passes,
+    int fail_at_pass, size_t &score_calls) {
+  basalt::CornerRejection current;
+  score_calls = 0;
+  return basalt::runRejectPasses(
+      max_passes, current,
+      [&]() { return scores.at(score_calls++); },
+      [fail_at_pass](int pass) { return pass != fail_at_pass; });
+}
+
+/// H-G3h5: the passes stop when the rejected set repeats, the model from the
+/// last allowed refit is still scored, and a failed refit ends the passes.
+bool rejectPassesStopRule() {
+  using basalt::TimeCamId;
+  basalt::CornerRejection none, a, b, c;
+  a.corners[TimeCamId(1, 0)] = {0};
+  b.corners[TimeCamId(1, 0)] = {1};
+  c.corners[TimeCamId(2, 0)] = {0};
+  size_t calls = 0;
+
+  basalt::RejectPassResult r = scriptedPasses({none}, 3, -1, calls);
+  bool ok = r.ok && r.stable && r.refits == 0 && calls == 1;
+
+  r = scriptedPasses({a, a}, 3, -1, calls);
+  ok = ok && r.ok && r.stable && r.refits == 1 && calls == 2;
+
+  // Settles on the last allowed refit: one more score must confirm it.
+  r = scriptedPasses({a, b, c, c}, 3, -1, calls);
+  ok = ok && r.ok && r.stable && r.refits == 3 && calls == 4;
+
+  // Never settles: capped at 3 refits and reported as not stable.
+  r = scriptedPasses({a, b, a, b}, 3, -1, calls);
+  ok = ok && r.ok && !r.stable && r.refits == 3 && calls == 4;
+
+  r = scriptedPasses({a, b, c, c}, 3, 1, calls);
+  ok = ok && !r.ok && !r.stable && r.refits == 1 && calls == 2;
+  return check(ok, "reject_passes_stop_rule");
+}
+
 }  // namespace
 
 int main() {
@@ -237,5 +401,9 @@ int main() {
   if (!costDropDecision()) return 1;
   if (!fixedIntrinsicsStayFixed()) return 1;
   if (!maskZeroesOnlyFixedBlocks()) return 1;
+  if (!measurementsCanBeReplaced()) return 1;
+  if (!rejectRuleSelectsCorners()) return 1;
+  if (!rejectRuleDropsFrames()) return 1;
+  if (!rejectPassesStopRule()) return 1;
   return 0;
 }

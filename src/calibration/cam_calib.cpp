@@ -1418,7 +1418,8 @@ size_t CamCalib::countUsedFrames(size_t cam_id) const {
     const auto it = calib_corners.find(TimeCamId(t_ns, cam_id));
     if (it != calib_corners.end() &&
         it->second.corner_ids.size() >= MIN_CORNERS &&
-        calib_opt->hasPose(t_ns)) {
+        calib_opt->hasPose(t_ns) &&
+        rejection_.frames.count(TimeCamId(t_ns, cam_id)) == 0) {
       used++;
     }
   }
@@ -1566,12 +1567,197 @@ bool CamCalib::applyRadtan8Preset() {
   return true;
 }
 
+namespace {
+
+/// A camera needs this many frames in the solve.
+constexpr size_t MIN_USED_FRAMES_PER_CAM = 3;
+
+/// @brief Copy the corners of one frame without the rejected ones.
+/// @param rejected indices into cd.corners, ascending.
+void keepCorners(const CalibCornerData &cd, const std::vector<size_t> &rejected,
+                 Eigen::aligned_vector<Eigen::Vector2d> &corners,
+                 std::vector<int> &ids) {
+  size_t next = 0;
+  for (size_t k = 0; k < cd.corners.size(); k++) {
+    if (next < rejected.size() && rejected[next] == k) {
+      next++;
+      continue;
+    }
+    corners.emplace_back(cd.corners[k]);
+    ids.emplace_back(cd.corner_ids[k]);
+  }
+  BASALT_ASSERT(next == rejected.size());
+}
+
+}  // namespace
+
+bool CamCalib::solveToConvergence(int max_iterations, bool &converged) {
+  BASALT_ASSERT(max_iterations > 0);
+  converged = false;
+  for (int it = 0; it < max_iterations && !converged; it++) {
+    std::map<std::string, double> stats;
+    converged = optimizeWithParam(true, &stats);
+    // WHY: the solver leaves the state unchanged when the cost is not
+    // finite, so a later finite check passed and the untouched initial
+    // guess was saved as if it were a calibration. Fail before saving.
+    const auto cost = stats.find("energy_error");
+    if (cost == stats.end() || !std::isfinite(cost->second)) {
+      std::cerr << "ERROR: optimisation cost is not finite; nothing saved"
+                << std::endl;
+      return false;
+    }
+  }
+  return true;
+}
+
+std::map<TimeCamId, std::vector<double>> CamCalib::scoreTrainingCorners() {
+  BASALT_ASSERT(calib_opt);
+  const auto &grid = april_grid.aprilgrid_corner_pos_3d;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+
+  std::map<TimeCamId, std::vector<double>> errors;
+  for (const TimeCamId &tcid : reject_frames_) {
+    const CalibCornerData &cd = calib_corners.at(tcid);
+    const auto dropped = dropped_poses_.find(tcid.frame_id);
+    const Sophus::SE3d T_w_i = dropped != dropped_poses_.end()
+                                   ? dropped->second
+                                   : calib_opt->getT_w_i(tcid.frame_id);
+    const Sophus::SE3d T_c_w =
+        (T_w_i * calib_opt->calib->T_i_c[tcid.cam_id]).inverse();
+
+    std::vector<double> &frame_errors = errors[tcid];
+    frame_errors.reserve(cd.corners.size());
+    for (size_t k = 0; k < cd.corners.size(); k++) {
+      const size_t id = static_cast<size_t>(cd.corner_ids[k]);
+      BASALT_ASSERT(id < grid.size());
+      Eigen::Vector2d proj;
+      const Eigen::Vector4d p_c = T_c_w * grid[id];
+      const bool ok =
+          calib_opt->calib->intrinsics[tcid.cam_id].project(p_c, proj);
+      frame_errors.emplace_back(ok ? (cd.corners[k] - proj).norm() : nan);
+    }
+  }
+  return errors;
+}
+
+CornerRejection CamCalib::selectRejection(
+    const std::map<TimeCamId, std::vector<double>> &errors_px) const {
+  const size_t num_cams = calib_opt->calib->intrinsics.size();
+  BASALT_ASSERT(calib_opt->calib->resolution.size() == num_cams);
+
+  CornerRejection all;
+  for (size_t c = 0; c < num_cams; c++) {
+    CornerRejectRule rule;
+    rule.threshold_px = scaledRejectThreshold(
+        reject_px_at_800_, calib_opt->calib->resolution[c][1]);
+    rule.min_kept = MIN_CORNERS;
+
+    std::map<TimeCamId, std::vector<double>> cam_errors;
+    for (const auto &kv : errors_px) {
+      if (kv.first.cam_id == c) cam_errors.emplace(kv);
+    }
+    CornerRejection r = selectRejectedCorners(cam_errors, rule);
+    all.corners.insert(r.corners.begin(), r.corners.end());
+    all.frames.insert(r.frames.begin(), r.frames.end());
+  }
+  return all;
+}
+
+void CamCalib::applyRejection() {
+  // A timestamp keeps its pose while any of its cameras has measurements.
+  std::set<int64_t> solved;
+  for (const TimeCamId &tcid : reject_frames_) {
+    if (rejection_.frames.count(tcid) == 0) solved.insert(tcid.frame_id);
+  }
+  for (const TimeCamId &tcid : reject_frames_) {
+    const int64_t t_ns = tcid.frame_id;
+    const bool in_solve = solved.count(t_ns) > 0;
+    // WHY: a pose with no measurement has an all-zero block in the normal
+    // equations, so it is taken out of the solve. Its value is kept, so the
+    // frame can still be scored and can return.
+    if (!in_solve && calib_opt->hasPose(t_ns)) {
+      dropped_poses_[t_ns] = calib_opt->getT_w_i(t_ns);
+      calib_opt->erasePose(t_ns);
+    } else if (in_solve && !calib_opt->hasPose(t_ns)) {
+      calib_opt->addPoseMeasurement(t_ns, dropped_poses_.at(t_ns));
+      dropped_poses_.erase(t_ns);
+    }
+  }
+
+  calib_opt->clearAprilgridMeasurements();
+  for (const TimeCamId &tcid : reject_frames_) {
+    if (rejection_.frames.count(tcid) > 0) continue;
+    const CalibCornerData &cd = calib_corners.at(tcid);
+    const auto it = rejection_.corners.find(tcid);
+    if (it == rejection_.corners.end()) {
+      calib_opt->addAprilgridMeasurement(tcid.frame_id, tcid.cam_id, cd.corners,
+                                         cd.corner_ids);
+      continue;
+    }
+    Eigen::aligned_vector<Eigen::Vector2d> corners;
+    std::vector<int> ids;
+    keepCorners(cd, it->second, corners, ids);
+    calib_opt->addAprilgridMeasurement(tcid.frame_id, tcid.cam_id, corners,
+                                       ids);
+  }
+  calib_opt->init();
+}
+
+bool CamCalib::rejectAndRefit(int max_iterations, bool &converged) {
+  constexpr int MAX_PASSES = 6;
+  BASALT_ASSERT(reject_px_at_800_ > 0);
+  BASALT_ASSERT(calib_opt && vio_dataset);
+
+  // The frames initOptimization put in the solve, in the order it used.
+  reject_frames_.clear();
+  for (const auto &kv : calib_corners) {
+    if (kv.second.corner_ids.size() >= MIN_CORNERS &&
+        calib_opt->hasPose(kv.first.frame_id) &&
+        holdout_frames_.count(kv.first.frame_id) == 0) {
+      reject_frames_.emplace_back(kv.first);
+    }
+  }
+  std::sort(reject_frames_.begin(), reject_frames_.end());
+
+  const auto score = [this]() { return selectRejection(scoreTrainingCorners()); };
+  const auto refit = [this, max_iterations, &converged](int pass) {
+    applyRejection();
+    size_t num_corners = 0;
+    for (const auto &kv : rejection_.corners) num_corners += kv.second.size();
+    std::cout << "Reject pass " << pass + 1 << ": " << num_corners
+              << " corners rejected in " << rejection_.corners.size()
+              << " frames, " << rejection_.frames.size() << " frames dropped"
+              << std::endl;
+
+    for (size_t c = 0; c < calib_opt->calib->intrinsics.size(); c++) {
+      if (countUsedFrames(c) < MIN_USED_FRAMES_PER_CAM) {
+        std::cerr << "ERROR: rejection leaves camera " << c << " with "
+                  << countUsedFrames(c) << " frame(s); at least "
+                  << MIN_USED_FRAMES_PER_CAM << " are needed" << std::endl;
+        return false;
+      }
+    }
+    return solveToConvergence(max_iterations, converged);
+  };
+  const RejectPassResult res =
+      runRejectPasses(MAX_PASSES, rejection_, score, refit);
+  reject_passes_ = res.refits;
+  reject_stable_ = res.stable;
+  if (!res.ok) return false;
+  std::cout << "Rejection " << (reject_stable_ ? "stable" : "not stable")
+            << " after " << reject_passes_ << " refit(s)" << std::endl;
+  if (!reject_stable_) {
+    std::cerr << "WARNING: rejected corners still changing after "
+              << MAX_PASSES << " passes; results saved anyway" << std::endl;
+  }
+  return true;
+}
+
 int CamCalib::runHeadless(int max_iterations) {
   BASALT_ASSERT(max_iterations > 0);
   BASALT_ASSERT(!show_gui);
 
   constexpr size_t MIN_FRAMES = 2;
-  constexpr size_t MIN_USED_FRAMES_PER_CAM = 3;
 
   const std::string report_path = cache_path + "per_image_reprojection.csv";
   const std::string status_path = cache_path + "run_status.json";
@@ -1673,6 +1859,10 @@ int CamCalib::runHeadless(int max_iterations) {
               << std::endl;
     return 1;
   }
+  // NOTE: rejection state is per run; the report and the frame count read
+  // rejection_, so it must not carry over from an earlier call.
+  rejection_ = CornerRejection();
+  dropped_poses_.clear();
   initOptimization();
 
   // WHY: with no usable frame the solver sees an empty system, reports
@@ -1690,17 +1880,11 @@ int CamCalib::runHeadless(int max_iterations) {
   }
 
   bool converged = false;
-  for (int it = 0; it < max_iterations && !converged; it++) {
-    std::map<std::string, double> stats;
-    converged = optimizeWithParam(true, &stats);
-    // WHY: the solver leaves the state unchanged when the cost is not
-    // finite, so the finite check below passed and the untouched initial
-    // guess was saved as if it were a calibration. Fail before saving.
-    const auto cost = stats.find("energy_error");
-    if (cost == stats.end() || !std::isfinite(cost->second)) {
-      std::cerr << "ERROR: optimisation cost is not finite; nothing saved"
-                << std::endl;
-      return 1;
+  if (!solveToConvergence(max_iterations, converged)) return 1;
+  if (reject_px_at_800_ > 0) {
+    if (!rejectAndRefit(max_iterations, converged)) return 1;
+    for (size_t c = 0; c < used_frames.size(); c++) {
+      used_frames[c] = countUsedFrames(c);
     }
   }
   if (!converged) {
@@ -1737,7 +1921,9 @@ int CamCalib::runHeadless(int max_iterations) {
 
   if (!writeReprojectionReport(report_path)) return 1;
 
-  const int exit_code = converged ? 0 : 2;
+  // Exit 2 also covers a rejected set that never settled.
+  const bool settled = reject_px_at_800_ <= 0 || reject_stable_;
+  const int exit_code = (converged && settled) ? 0 : 2;
   std::ofstream os(status_path);
   os << "{\n  \"exit_code\": " << exit_code
      << ",\n  \"converged\": " << (converged ? "true" : "false")
@@ -1751,6 +1937,7 @@ int CamCalib::runHeadless(int max_iterations) {
   // WHY: default runs are compared byte for byte with stored results, so
   // this field appears only for the four-term preset.
   if (radtan8_terms_ == 4) os << ",\n  \"radtan8_terms\": 4";
+  if (reject_px_at_800_ > 0) os << rejectStatusJson();
   if (holdout_every_ > 0) {
     os << ",\n  \"holdout_every\": " << holdout_every_
        << ",\n  \"holdout_converged\": "
@@ -1766,6 +1953,102 @@ int CamCalib::runHeadless(int max_iterations) {
   return exit_code;
 }
 
+std::string CamCalib::rejectStatusJson() const {
+  size_t num_corners = 0;
+  for (const auto &kv : rejection_.corners) {
+    // A dropped frame is counted as a frame, not by its corners.
+    if (rejection_.frames.count(kv.first) == 0) num_corners += kv.second.size();
+  }
+  std::ostringstream os;
+  os << ",\n  \"reject\": {\"px_at_800\": " << reject_px_at_800_
+     << ", \"refits\": " << reject_passes_
+     << ", \"stable\": " << (reject_stable_ ? "true" : "false")
+     << ", \"corners_rejected\": " << num_corners
+     << ", \"frames_dropped\": " << rejection_.frames.size() << "}";
+  return os.str();
+}
+
+namespace {
+
+/// Sum, largest and number of the corner errors of one frame.
+struct FrameErrorStats {
+  double sum = 0.0;
+  double max = 0.0;
+  size_t n = 0;
+
+  void add(const FrameErrorStats &o) {
+    sum += o.sum;
+    n += o.n;
+    max = std::max(max, o.max);
+  }
+};
+
+/// One line of per_image_reprojection.csv.
+struct ReportRow {
+  TimeCamId tcid;
+  size_t num_corners = 0;
+  size_t num_rejected = 0;
+  FrameErrorStats st;
+  bool used = false;
+  bool holdout = false;
+  bool dropped = false;
+};
+
+/// @brief Write one report line.
+/// @param with_reject also write the two rejection columns.
+void writeReportRow(std::ostream &os, const ReportRow &row, bool with_reject) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const bool has_error = row.st.n > 0;
+  os << row.tcid.frame_id << ',' << row.tcid.cam_id << ',' << row.num_corners
+     << ',' << row.st.n << ',' << (row.used ? 1 : 0) << ','
+     << (has_error ? row.st.sum / static_cast<double>(row.st.n) : nan) << ','
+     << (has_error ? row.st.max : nan) << ',' << (row.holdout ? 1 : 0);
+  if (with_reject) {
+    os << ',' << row.num_rejected << ',' << (row.dropped ? 1 : 0);
+  }
+  os << '\n';
+}
+
+/// @brief Reprojection errors of one frame's corners that projected.
+/// @param rejected indices into cc.corners left out of the solve, ascending,
+/// or nullptr; those corners are not counted.
+/// @param[out] errors_px every counted error is appended.
+FrameErrorStats frameErrors(const CalibCornerData &cc,
+                            const ProjectedCornerData &rc,
+                            const std::vector<size_t> *rejected,
+                            std::vector<double> &errors_px) {
+  FrameErrorStats st;
+  for (size_t k = 0; k < cc.corner_ids.size(); k++) {
+    const size_t id = static_cast<size_t>(cc.corner_ids[k]);
+    if (id >= rc.corners_proj.size() || !rc.corners_proj_success[id]) continue;
+    if (rejected &&
+        std::binary_search(rejected->begin(), rejected->end(), k)) {
+      continue;
+    }
+    const double err = (cc.corners[k] - rc.corners_proj[id]).norm();
+    st.sum += err;
+    st.max = std::max(st.max, err);
+    st.n++;
+    errors_px.push_back(err);
+  }
+  return st;
+}
+
+/// @brief Print the per-camera totals of the frames used in the solve.
+void printCamTotals(const std::vector<FrameErrorStats> &cam_total,
+                    const std::vector<size_t> &cam_frames) {
+  BASALT_ASSERT(cam_total.size() == cam_frames.size());
+  for (size_t c = 0; c < cam_total.size(); c++) {
+    const FrameErrorStats &t = cam_total[c];
+    const double mean = t.n > 0 ? t.sum / static_cast<double>(t.n) : 0;
+    std::cout << "  cam" << c << ": " << cam_frames[c] << " frames, " << t.n
+              << " corners, mean " << mean << " px, max " << t.max << " px"
+              << std::endl;
+  }
+}
+
+}  // namespace
+
 bool CamCalib::writeReprojectionReport(const std::string &path) {
   if (!calib_opt || !vio_dataset) {
     std::cerr << "ERROR: no calibration to report" << std::endl;
@@ -1780,20 +2063,20 @@ bool CamCalib::writeReprojectionReport(const std::string &path) {
     std::cerr << "ERROR: cannot write " << path << std::endl;
     return false;
   }
+  // WHY: runs without --reject-px are compared byte for byte with stored
+  // results, so the two rejection columns appear only with the option on.
+  const bool with_reject = reject_px_at_800_ > 0;
   os << "timestamp_ns,cam_id,num_corners,num_projected,used,mean_px,max_px,"
-        "holdout\n";
+        "holdout"
+     << (with_reject ? ",num_rejected,frame_dropped\n" : "\n");
   train_errors_px_.clear();
   holdout_errors_px_.clear();
   os.precision(6);
   os << std::fixed;
 
   const size_t num_cams = calib_opt->calib->intrinsics.size();
-  std::vector<double> cam_sum(num_cams, 0.0);
-  std::vector<double> cam_max(num_cams, 0.0);
-  std::vector<size_t> cam_count(num_cams, 0);
+  std::vector<FrameErrorStats> cam_total(num_cams);
   std::vector<size_t> cam_frames(num_cams, 0);
-  const double nan = std::numeric_limits<double>::quiet_NaN();
-
   for (const int64_t t_ns : vio_dataset->get_image_timestamps()) {
     for (size_t cam_id = 0; cam_id < num_cams; cam_id++) {
       const TimeCamId tcid(t_ns, cam_id);
@@ -1808,39 +2091,28 @@ bool CamCalib::writeReprojectionReport(const std::string &path) {
       const ProjectedCornerData &rc = rc_it->second;
       const bool has_pose =
           cc.corner_ids.size() >= MIN_CORNERS && calib_opt->hasPose(t_ns);
-      const bool holdout = holdout_frames_.count(t_ns) > 0;
+      ReportRow row;
+      row.tcid = tcid;
+      row.num_corners = cc.corner_ids.size();
+      row.holdout = holdout_frames_.count(t_ns) > 0;
+      row.dropped = rejection_.frames.count(tcid) > 0;
+      const auto rej_it = rejection_.corners.find(tcid);
+      const std::vector<size_t> *rejected =
+          rej_it == rejection_.corners.end() ? nullptr : &rej_it->second;
+      row.num_rejected = rejected ? rejected->size() : 0;
       // used means the frame took part in the intrinsics solve.
-      const bool used = has_pose && !holdout;
+      row.used = has_pose && !row.holdout && !row.dropped;
 
-      double sum = 0.0;
-      double max_err = 0.0;
-      size_t n = 0;
       // WHY: a frame outside the optimisation has no pose, so its
       // projection used an identity pose and the errors were meaningless.
-      if (has_pose) {
-        for (size_t k = 0; k < cc.corner_ids.size(); k++) {
-          const size_t id = static_cast<size_t>(cc.corner_ids[k]);
-          if (id >= rc.corners_proj.size() || !rc.corners_proj_success[id]) {
-            continue;
-          }
-          const double err = (cc.corners[k] - rc.corners_proj[id]).norm();
-          sum += err;
-          max_err = std::max(max_err, err);
-          n++;
-          (holdout ? holdout_errors_px_ : train_errors_px_).push_back(err);
-        }
+      if (has_pose && !row.dropped) {
+        row.st = frameErrors(cc, rc, rejected,
+                             row.holdout ? holdout_errors_px_ : train_errors_px_);
       }
+      writeReportRow(os, row, with_reject);
 
-      const bool has_error = n > 0;
-      os << t_ns << ',' << cam_id << ',' << cc.corner_ids.size() << ',' << n
-         << ',' << (used ? 1 : 0) << ','
-         << (has_error ? sum / static_cast<double>(n) : nan) << ','
-         << (has_error ? max_err : nan) << ',' << (holdout ? 1 : 0) << '\n';
-
-      if (has_error && used) {
-        cam_sum[cam_id] += sum;
-        cam_count[cam_id] += n;
-        cam_max[cam_id] = std::max(cam_max[cam_id], max_err);
+      if (row.st.n > 0 && row.used) {
+        cam_total[cam_id].add(row.st);
         cam_frames[cam_id]++;
       }
     }
@@ -1853,13 +2125,7 @@ bool CamCalib::writeReprojectionReport(const std::string &path) {
   }
 
   std::cout << "Per-image reprojection report: " << path << std::endl;
-  for (size_t c = 0; c < num_cams; c++) {
-    const double mean =
-        cam_count[c] > 0 ? cam_sum[c] / static_cast<double>(cam_count[c]) : 0;
-    std::cout << "  cam" << c << ": " << cam_frames[c] << " frames, "
-              << cam_count[c] << " corners, mean " << mean << " px, max "
-              << cam_max[c] << " px" << std::endl;
-  }
+  printCamTotals(cam_total, cam_frames);
   return true;
 }
 

@@ -136,6 +136,30 @@ class CamCalib {
   }
 
   /**
+   * @brief Reject outlier corners after the solve and refit.
+   *
+   * After the first solve every training corner is scored against the
+   * current model. Corners over the threshold are left out, a frame that
+   * loses more than half its corners or keeps fewer than MIN_CORNERS is
+   * dropped, and the solve is repeated until the rejected set stops
+   * changing or 6 passes. Held-out frames are never rejected. Headless
+   * runs only.
+   *
+   * A frame whose timestamp is dropped for every camera is scored with the
+   * pose it had when it was dropped; the pose is not refitted, so the frame
+   * returns only if the new intrinsics and extrinsics alone bring its
+   * corners under the threshold. A run whose rejected set is still changing
+   * after the last pass exits with code 2.
+   *
+   * @param px_at_800 threshold in pixels for an 800 px high image, scaled
+   * by image height / 800; 0 disables.
+   */
+  void setRejectPx(double px_at_800) {
+    BASALT_ASSERT(px_at_800 >= 0);
+    reject_px_at_800_ = px_at_800;
+  }
+
+  /**
    * @brief Run every calibration stage in order without the GUI.
    *
    * Loads the dataset, detects corners (unless cached), initialises
@@ -145,7 +169,8 @@ class CamCalib {
    *
    * @param max_iterations Upper bound on optimiser iterations, > 0.
    * @return 0 on a converged calibration, 1 on a failed stage,
-   *         2 when the optimiser did not converge (results still saved).
+   *         2 when the optimiser did not converge or the rejected set did
+   *         not settle (results still saved).
    */
   int runHeadless(int max_iterations);
 
@@ -193,6 +218,32 @@ class CamCalib {
   /// k6 are not zero.
   bool applyRadtan8Preset();
 
+  /// @brief Step the optimiser until it converges or the cap is reached.
+  /// @param[out] converged true when the stop test fired.
+  /// @return false when the cost is not finite; nothing may be saved then.
+  bool solveToConvergence(int max_iterations, bool &converged);
+
+  /// @brief Reprojection error of every corner of every frame in
+  /// reject_frames_, against the current model. A dropped frame is scored
+  /// with the pose it had when it was dropped.
+  std::map<TimeCamId, std::vector<double>> scoreTrainingCorners();
+
+  /// @brief Apply the rejection rule per camera, with the threshold scaled
+  /// by that camera's image height.
+  CornerRejection selectRejection(
+      const std::map<TimeCamId, std::vector<double>> &errors_px) const;
+
+  /// @brief Rebuild the solver's measurements and poses from rejection_.
+  void applyRejection();
+
+  /// @brief Score, reject and refit until the rejected set is stable.
+  /// @param[in,out] converged result of the last solve.
+  /// @return false when a refit fails or leaves a camera too few frames.
+  bool rejectAndRefit(int max_iterations, bool &converged);
+
+  /// @brief The "reject" member of run_status.json, with its leading comma.
+  std::string rejectStatusJson() const;
+
  public:
 
  private:
@@ -237,6 +288,14 @@ class CamCalib {
   /// Timestamps held out. Ordered, so the held-out poses and measurements
   /// are added in the same order on every run.
   std::set<int64_t> holdout_frames_;
+  double reject_px_at_800_ = 0.0;  //!< 0 = no rejection
+  /// Training frames the rejection scores, in solver order.
+  std::vector<TimeCamId> reject_frames_;
+  CornerRejection rejection_;  //!< what the current solve leaves out
+  /// Last pose of each frame dropped whole, so it can be scored and return.
+  Eigen::aligned_map<int64_t, Sophus::SE3d> dropped_poses_;
+  int reject_passes_ = 0;       //!< refits done by rejectAndRefit
+  bool reject_stable_ = false;  //!< rejected set stopped changing
   std::vector<double> train_errors_px_;    //!< per-corner, filled by report
   std::vector<double> holdout_errors_px_;  //!< per-corner, filled by report
 

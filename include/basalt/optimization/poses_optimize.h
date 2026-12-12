@@ -323,6 +323,19 @@ class PosesOptimization {
     timestam_to_pose[t_ns] = pose;
   }
 
+  /// @brief Remove every AprilGrid measurement. Poses and the calibration
+  /// keep their current values, so a new measurement set refits from them.
+  /// Call init() before the next optimize().
+  void clearAprilgridMeasurements() { aprilgrid_corners_measurements.clear(); }
+
+  /// @brief Remove one frame's pose from the problem.
+  ///
+  /// The caller must not leave a measurement for that frame, and must call
+  /// init() before the next optimize().
+  /// @param t_ns frame timestamp.
+  /// @return false, with nothing changed, when the frame had no pose.
+  bool erasePose(int64_t t_ns) { return timestam_to_pose.erase(t_ns) > 0; }
+
   void setVignette(const std::vector<basalt::RdSpline<1, 4>> &vign) {
     calib->vignette = vign;
   }

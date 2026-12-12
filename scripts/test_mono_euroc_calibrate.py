@@ -53,11 +53,14 @@ def _tag_image(dictionary, tag_id: int) -> np.ndarray:
     return np.rot90(tag, 2)
 
 
-def _board_texture(perm: list[int] | None = None) -> np.ndarray:
+def _board_texture(perm: list[int] | None = None,
+                   shift: dict[int, tuple[int, int]] | None = None) -> np.ndarray:
     """Kalibr AprilGrid: tag id = cols * y + x, y up, black squares at tag corners.
 
     perm, when given, prints tag perm[i] in grid slot i: the ids still decode
     but the geometry is wrong, so the frame fails pose initialisation.
+    shift, when given, prints the tag of a slot (dx, dy) texels off its place,
+    so its four corners are detected a few pixels wrong.
     """
     board_px = (TAG_COLS - 1) * PITCH_PX + TAG_PX
     size = board_px + 2 * MARGIN_PX
@@ -69,7 +72,8 @@ def _board_texture(perm: list[int] | None = None) -> np.ndarray:
             tag = _tag_image(dictionary, perm[slot] if perm else slot)
             c0 = MARGIN_PX + x * PITCH_PX
             r0 = MARGIN_PX + board_px - y * PITCH_PX - TAG_PX
-            tex[r0:r0 + TAG_PX, c0:c0 + TAG_PX] = tag
+            dx, dy = shift.get(slot, (0, 0)) if shift else (0, 0)
+            tex[r0 + dy:r0 + dy + TAG_PX, c0 + dx:c0 + dx + TAG_PX] = tag
             for dr in (-GAP_PX, TAG_PX):
                 for dc in (-GAP_PX, TAG_PX):
                     tex[r0 + dr:r0 + dr + GAP_PX, c0 + dc:c0 + dc + GAP_PX] = 0
@@ -521,6 +525,10 @@ def test_calibration_guards_selftest() -> None:
     assert 'PASS cost_drop_decision' in proc.stdout
     assert 'PASS fixed_intrinsics_stay_fixed' in proc.stdout
     assert 'PASS mask_zeroes_only_fixed_blocks' in proc.stdout
+    assert 'PASS measurements_can_be_replaced' in proc.stdout
+    assert 'PASS reject_rule_selects_corners' in proc.stdout
+    assert 'PASS reject_rule_drops_frames' in proc.stdout
+    assert 'PASS reject_passes_stop_rule' in proc.stdout
 
 
 def test_holdout_and_cache_reuse_repeat_byte_identical(tmp_path: Path, many_frames) -> None:
@@ -621,3 +629,152 @@ def test_radtan8_four_terms_with_holdout(tmp_path: Path, frames) -> None:
     (intr,) = _intrinsics(tmp_path / 'out')
     assert all(intr[k] == 0.0 for k in ('k3', 'k4', 'k5', 'k6')), intr
 
+
+
+def _shifted_frame(slots: dict[int, tuple[int, int]], pose_index: int) -> np.ndarray:
+    """One frame of a board whose listed tags are printed off their place."""
+    tex = _board_texture(shift=slots)
+    usable = [img for img in (_render(tex, R, t) for R, t in _poses(80)) if img is not None]
+    return usable[pose_index]
+
+
+REJECT_FILES = ('calibration.json', 'per_image_reprojection.csv', 'run_status.json')
+
+
+def test_reject_px_needs_no_gui(tmp_path: Path, frames) -> None:
+    """H-G3: rejection is headless only and must be refused before any window opens."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    cmd = [str(BINARY), '--dataset-path', str(dataset), '--dataset-type', 'euroc', '--aprilgrid', str(grid),
+           '--result-path', str(tmp_path / 'out'), '--cam-types', 'pinhole', '--reject-px', '1.0']
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert '--reject-px needs --no-gui' in proc.stderr
+    assert not (tmp_path / 'out').exists()
+
+
+def test_reject_px_without_outliers_changes_nothing(tmp_path: Path, frames) -> None:
+    """H-G3: when no corner is over the threshold there is no refit and the output is the same."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    off = _run(dataset, tmp_path / 'off', grid, ['pinhole'])
+    on = _run(dataset, tmp_path / 'on', grid, ['pinhole'], ('--reject-px', '20'))
+    assert off.returncode == 0 and on.returncode == 0, on.stdout[-3000:] + on.stderr[-3000:]
+    assert 'Rejection stable after 0 refit(s)' in on.stdout
+    assert 'Rejection' not in off.stdout
+    assert (tmp_path / 'on' / 'calibration.json').read_bytes() == (tmp_path / 'off' / 'calibration.json').read_bytes()
+    # The report differs only by the rejection columns and the reject block.
+    off_csv, on_csv = ((tmp_path / d / 'per_image_reprojection.csv').read_text().splitlines() for d in ('off', 'on'))
+    assert off_csv[0].endswith(',holdout')
+    assert on_csv[0] == off_csv[0] + ',num_rejected,frame_dropped'
+    assert on_csv[1:] == [line + ',0,0' for line in off_csv[1:]]
+    off_status, on_status = (json.loads((tmp_path / d / 'run_status.json').read_text()) for d in ('off', 'on'))
+    assert 'reject' not in off_status
+    assert on_status.pop('reject') == {'px_at_800': 20, 'refits': 0, 'stable': True,
+                                       'corners_rejected': 0, 'frames_dropped': 0}
+    assert on_status == off_status
+
+
+def test_reject_px_removes_outliers_and_repeats(tmp_path: Path, frames) -> None:
+    """H-G3: shifted tags are rejected, a frame that loses most corners is dropped, and runs repeat."""
+    # Shifts along one axis only: a diagonal shift runs the tag into a black corner square.
+    moves = ((6, 0), (-6, 0), (0, 6), (0, -6))
+    few = {7: moves[0], 20: moves[3], 28: moves[1]}
+    rng = np.random.default_rng(11)
+    many = {slot: moves[int(rng.integers(4))] for slot in range(TAG_COLS * TAG_ROWS)}
+    images = [f[0] for f in frames] + [_shifted_frame(few, 20), _shifted_frame(many, 21)]
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, images)
+
+    # The reference is the solve on the clean frames alone, not K_TRUE: rendering and
+    # detection give the clean solve its own small offset from the true values.
+    clean = _run(_mono_dataset(tmp_path, [f[0] for f in frames], name='clean_ds'), tmp_path / 'clean', grid, ['pinhole'])
+    assert clean.returncode == 0, clean.stdout[-3000:] + clean.stderr[-3000:]
+    off = _run(dataset, tmp_path / 'off', grid, ['pinhole'])
+    runs = {name: _run(dataset, tmp_path / name, grid, ['pinhole'], ('--reject-px', '2.0'),
+                       prefix=('taskset', '-c', cores))
+            for name, cores in (('on_1c', '0'), ('on_4c', '0-3'))}
+    assert off.returncode == 0, off.stdout[-3000:] + off.stderr[-3000:]
+    for name, proc in runs.items():
+        assert proc.returncode == 0, name + proc.stdout[-3000:] + proc.stderr[-3000:]
+        assert 'Rejection stable' in proc.stdout
+        passes = [line for line in proc.stdout.splitlines() if line.startswith('Reject pass')]
+        assert passes and passes[-1].endswith(' 1 frames dropped'), passes
+    for name in REJECT_FILES:
+        assert (tmp_path / 'on_1c' / name).read_bytes() == (tmp_path / 'on_4c' / name).read_bytes(), name
+
+    with open(tmp_path / 'on_4c' / 'per_image_reprojection.csv') as f:
+        rows = list(csv.DictReader(f))
+    assert [r['used'] for r in rows] == ['1'] * (len(frames) + 1) + ['0']
+    assert [r['frame_dropped'] for r in rows] == ['0'] * (len(frames) + 1) + ['1']
+    few_row, dropped_row = rows[-2], rows[-1]
+    assert int(few_row['num_rejected']) >= 1, few_row
+    assert int(few_row['num_projected']) == int(few_row['num_corners']) - int(few_row['num_rejected'])
+    assert dropped_row['num_projected'] == '0' and dropped_row['mean_px'] == 'nan'
+    status = json.loads((tmp_path / 'on_4c' / 'run_status.json').read_text())
+    assert status['frames_used'] == [len(frames) + 1]
+    assert status['reject']['frames_dropped'] == 1 and status['reject']['stable'] is True
+    kept = [r for r in rows if r['used'] == '1']
+    assert status['reject']['corners_rejected'] == sum(int(r['num_rejected']) for r in kept)
+    assert status['train']['corners'] == sum(int(r['num_projected']) for r in kept)
+    assert float(few_row['max_px']) <= 2.0 * H / 800.0
+    fx_clean, fx_off, fx_on = (_intrinsics(tmp_path / d)[0]['fx'] for d in ('clean', 'off', 'on_4c'))
+    assert abs(fx_on - fx_clean) < 0.5 * abs(fx_off - fx_clean), (fx_clean, fx_off, fx_on)
+
+
+def _outlier_frames() -> tuple[np.ndarray, np.ndarray]:
+    """A frame with three shifted tags and a frame with every tag shifted."""
+    moves = ((6, 0), (-6, 0), (0, 6), (0, -6))
+    rng = np.random.default_rng(11)
+    many = {slot: moves[int(rng.integers(4))] for slot in range(TAG_COLS * TAG_ROWS)}
+    return _shifted_frame({7: moves[0], 20: moves[3], 28: moves[1]}, 20), _shifted_frame(many, 21)
+
+
+@pytest.mark.parametrize('value', ['nan', '-nan', '-1', '1000.5', 'abc'])
+def test_reject_px_bad_values_refused(tmp_path: Path, frames, value: str) -> None:
+    """H-G3h1: NaN passed the range check and aborted; every bad value must be refused cleanly."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    proc = _run(dataset, tmp_path / 'out', grid, ['pinhole'], ('--reject-px', value))
+    assert proc.returncode > 0, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert '--reject-px' in proc.stderr
+    if 'nan' in value:   # the other values are refused by the CLI parser itself
+        assert proc.returncode == 1 and 'must be a number from 0 to 1000' in proc.stderr
+    assert not (tmp_path / 'out').exists()
+
+
+def test_reject_px_leaving_too_few_frames_exits_1(tmp_path: Path, frames) -> None:
+    """H-G3: when rejection drops a frame and under 3 remain, nothing is saved."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [frames[0][0], frames[1][0], _outlier_frames()[1]])
+    proc = _run(dataset, tmp_path / 'out', grid, ['pinhole'], ('--reject-px', '2.0'))
+    assert proc.returncode == 1, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert 'rejection leaves camera 0 with 2 frame(s)' in proc.stderr
+    for name in REJECT_FILES:
+        assert not (tmp_path / 'out' / name).exists(), name
+
+
+def test_reject_px_with_holdout_and_four_terms(tmp_path: Path, frames) -> None:
+    """H-G3: rejection works with held-out scoring and the four-term preset; held-out frames are never rejected."""
+    few, many = _outlier_frames()
+    images = [f[0] for f in frames]
+    images[3] = few                      # index 3 is held out by --holdout-every 4
+    images.append(many)                  # index 12 is a training frame
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, images)
+    proc = _run(dataset, tmp_path / 'out', grid, ['pinhole-radtan8'],
+                ('--reject-px', '2.0', '--holdout-every', '4', '--radtan8-terms', '4'))
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    with open(tmp_path / 'out' / 'per_image_reprojection.csv') as f:
+        rows = list(csv.DictReader(f))
+    held = [r for r in rows if r['holdout'] == '1']
+    assert len(held) == 3 and rows[3]['holdout'] == '1'
+    assert all(r['num_rejected'] == '0' and r['frame_dropped'] == '0' for r in held)
+    assert rows[3]['num_projected'] == rows[3]['num_corners']
+    assert float(rows[3]['max_px']) > 2.0 * H / 800.0   # it had corners a training frame would lose
+    assert rows[-1]['frame_dropped'] == '1'
+    status = json.loads((tmp_path / 'out' / 'run_status.json').read_text())
+    assert status['radtan8_terms'] == 4 and status['reject']['frames_dropped'] == 1
+    assert status['holdout']['corners'] == sum(int(r['num_projected']) for r in held) > 0
+    (intr,) = _intrinsics(tmp_path / 'out')
+    assert all(intr[k] == 0.0 for k in ('k3', 'k4', 'k5', 'k6')), intr

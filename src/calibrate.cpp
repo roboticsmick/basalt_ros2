@@ -37,15 +37,18 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <CLI/CLI.hpp>
 
+#include <cmath>
+
 /// @brief Check the options that only work with --no-gui.
 /// @param no_gui true for a headless run.
 /// @param holdout_every value of --holdout-every.
 /// @param radtan8_terms value of --radtan8-terms.
+/// @param reject_px value of --reject-px.
 /// @return false, after printing the reason, when a combination is refused.
 // WHY: called before the dataset is loaded, so a refused run fails at once
 // and never opens a window or creates the result folder.
 static bool headlessOptionsAreValid(bool no_gui, int holdout_every,
-                                    int radtan8_terms) {
+                                    int radtan8_terms, double reject_px) {
   if (holdout_every == 1 || (holdout_every > 0 && !no_gui)) {
     std::cerr << "ERROR: --holdout-every needs --no-gui and a value of 0 or "
                  "at least 2"
@@ -56,7 +59,43 @@ static bool headlessOptionsAreValid(bool no_gui, int holdout_every,
     std::cerr << "ERROR: --radtan8-terms 4 needs --no-gui" << std::endl;
     return false;
   }
+  // WHY: CLI11 parses "nan", and NaN passes its range check and every
+  // comparison below, so it reached setRejectPx and aborted on its assert.
+  if (!std::isfinite(reject_px) || reject_px < 0) {
+    std::cerr << "ERROR: --reject-px must be a number from 0 to 1000"
+              << std::endl;
+    return false;
+  }
+  if (reject_px > 0 && !no_gui) {
+    std::cerr << "ERROR: --reject-px needs --no-gui" << std::endl;
+    return false;
+  }
   return true;
+}
+
+/// @brief Register the options that only work with --no-gui.
+/// @param[out] holdout_every target of --holdout-every.
+/// @param[out] radtan8_terms target of --radtan8-terms.
+/// @param[out] reject_px target of --reject-px.
+static void addHeadlessOptions(CLI::App &app, int &holdout_every,
+                               int &radtan8_terms, double &reject_px) {
+  app.add_option("--holdout-every", holdout_every,
+                 "With --no-gui: keep every n-th frame out of the solve and "
+                 "report its reprojection error separately (0 = off, else >= 2).")
+      ->check(CLI::Range(0, 1000000));
+
+  app.add_option("--radtan8-terms", radtan8_terms,
+                 "With --no-gui and pinhole-radtan8: distortion terms to "
+                 "estimate. 8 = k1 k2 p1 p2 k3 k4 k5 k6 (default), "
+                 "4 = k1 k2 p1 p2 with k3 to k6 fixed at 0.")
+      ->check(CLI::IsMember({4, 8}));
+
+  app.add_option("--reject-px", reject_px,
+                 "With --no-gui: after the solve, leave out corners whose "
+                 "reprojection error is above this many pixels at 800 px "
+                 "image height (scaled by height / 800) and refit, up to 6 "
+                 "passes (0 = off).")
+      ->check(CLI::Range(0.0, 1000.0));
 }
 
 int main(int argc, char **argv) {
@@ -71,6 +110,7 @@ int main(int argc, char **argv) {
   bool no_gui = false;
   int holdout_every = 0;
   int radtan8_terms = 8;
+  double reject_px = 0.0;
   CLI::App app{"Calibrate IMU"};
 
   app.add_option("--dataset-path", dataset_path, "Path to dataset")->required();
@@ -98,18 +138,10 @@ int main(int argc, char **argv) {
   app.add_flag("--no-gui", no_gui,
                "Run every stage without the GUI: detect, init, optimise to "
                "convergence, save, and write per_image_reprojection.csv. "
-               "Exit 0 converged, 1 a stage failed, 2 not converged.");
+               "Exit 0 converged, 1 a stage failed, 2 not converged or "
+               "--reject-px did not settle.");
 
-  app.add_option("--holdout-every", holdout_every,
-                 "With --no-gui: keep every n-th frame out of the solve and "
-                 "report its reprojection error separately (0 = off, else >= 2).")
-      ->check(CLI::Range(0, 1000000));
-
-  app.add_option("--radtan8-terms", radtan8_terms,
-                 "With --no-gui and pinhole-radtan8: distortion terms to "
-                 "estimate. 8 = k1 k2 p1 p2 k3 k4 k5 k6 (default), "
-                 "4 = k1 k2 p1 p2 with k3 to k6 fixed at 0.")
-      ->check(CLI::IsMember({4, 8}));
+  addHeadlessOptions(app, holdout_every, radtan8_terms, reject_px);
 
   try {
     app.parse(argc, argv);
@@ -117,7 +149,10 @@ int main(int argc, char **argv) {
     return app.exit(e);
   }
 
-  if (!headlessOptionsAreValid(no_gui, holdout_every, radtan8_terms)) return 1;
+  if (!headlessOptionsAreValid(no_gui, holdout_every, radtan8_terms,
+                               reject_px)) {
+    return 1;
+  }
 
   const bool save_yaml = (output_format == "yaml");
   basalt::CamCalib cv(dataset_path, dataset_type, aprilgrid_path, result_path,
@@ -126,6 +161,7 @@ int main(int argc, char **argv) {
 
   cv.setHoldoutEvery(holdout_every);
   cv.setRadtan8Terms(radtan8_terms);
+  cv.setRejectPx(reject_px);
 
   if (no_gui) {
     // Upper bound on optimiser iterations; the GUI's opt_until_converge

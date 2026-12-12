@@ -4,6 +4,13 @@ All notable changes to `basalt_ros2`. Format follows Added / Changed / Fixed, ne
 
 This file tracks shipped changes. Planning and review detail lives in `dev/notes/`.
 
+## 2026-12-13
+
+### Added
+
+- `basalt_calibrate --no-gui --reject-px P` rejects outlier corners after the solve and refits. Each pass scores every training corner against the current model, leaves out corners whose error is above `P * image height / 800` pixels, drops a frame that loses more than half its corners or keeps fewer than 15, and stops when the rejected set stops changing or after 6 passes. A rejected corner comes back if a later model fits it. A frame dropped for every camera at its timestamp is scored with the pose it had when it was dropped, so it returns only if the new intrinsics and extrinsics alone bring its corners under the threshold. Held-out frames are never rejected. A run whose rejected set is still changing after the last pass exits with code 2, like a solve that did not converge. With the option on, `per_image_reprojection.csv` gains `num_rejected` and `frame_dropped` columns and `run_status.json` gains a `reject` block; the default, 0, is off and gives byte-identical output to before. On the GoPro radtan8 set with `--holdout-every 5` (110 training frames, 2752 held-out corners) the effect is small and mixed: held-out median 0.654317 px without the option, 0.646809 at 1.0 and 0.640849 at 0.5, while held-out RMS rose from 1.284863 to 1.287637 and 1.289049. It is not recommended for that set; it is meant for data with real outliers.
+- `PosesOptimization::clearAprilgridMeasurements` and `PosesOptimization::erasePose` let a caller replace the measurement set and refit from the current state.
+
 ## 2026-12-12
 
 ### Added

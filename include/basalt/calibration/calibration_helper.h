@@ -40,7 +40,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/calibration/calibration.hpp>
 
 #include <tbb/concurrent_unordered_map.h>
+#include <map>
+#include <set>
 #include <unordered_map>
+#include <vector>
 
 namespace basalt {
 
@@ -121,6 +124,111 @@ class CalibHelper {
       const Eigen::aligned_vector<Eigen::Vector4d>& aprilgrid_corner_pos_3d,
       const Sophus::SE3d& T_target_camera, double& error);
 };
+
+/// @brief Rule for rejecting corners after a solve.
+struct CornerRejectRule {
+  double threshold_px = 0.0;  //!< reject a corner whose error is above this
+  double max_rejected_fraction = 0.5;  //!< drop a frame that loses more
+  size_t min_kept = 15;  //!< drop a frame left with fewer corners than this
+};
+
+/// @brief Corners and frames to leave out of the next solve.
+struct CornerRejection {
+  /// Per frame, indices into CalibCornerData::corners, ascending. A frame
+  /// with no rejected corner has no entry.
+  std::map<TimeCamId, std::vector<size_t>> corners;
+  std::set<TimeCamId> frames;  //!< frames dropped whole
+
+  bool operator==(const CornerRejection& o) const {
+    return corners == o.corners && frames == o.frames;
+  }
+  bool operator!=(const CornerRejection& o) const { return !(*this == o); }
+};
+
+/// @brief Scale a rejection threshold given for an 800 px high image.
+/// @param px_at_800 threshold in pixels at 800 px image height, above 0.
+/// @param image_height height of the calibrated image in pixels, above 0.
+/// @return threshold in pixels of the calibrated image.
+inline double scaledRejectThreshold(double px_at_800, int image_height) {
+  BASALT_ASSERT(px_at_800 > 0 && image_height > 0);
+  return px_at_800 * static_cast<double>(image_height) / 800.0;
+}
+
+/// @brief Decide which corners and frames the next solve leaves out.
+///
+/// The decision uses only the errors passed in, never an earlier decision,
+/// so a corner or frame comes back when the errors passed in are under the
+/// threshold again. How the caller scores a dropped frame decides whether
+/// that can happen. An error that is not finite counts as rejected.
+/// @param errors_px per frame, the reprojection error of every detected
+/// corner against the current model, in CalibCornerData::corners order.
+/// @param rule threshold and frame rule; threshold_px above 0.
+/// @return the rejected set, in TimeCamId order.
+inline CornerRejection selectRejectedCorners(
+    const std::map<TimeCamId, std::vector<double>>& errors_px,
+    const CornerRejectRule& rule) {
+  BASALT_ASSERT(rule.threshold_px > 0);
+  BASALT_ASSERT(rule.max_rejected_fraction >= 0 &&
+                rule.max_rejected_fraction <= 1);
+
+  CornerRejection out;
+  for (const auto& kv : errors_px) {
+    const std::vector<double>& errors = kv.second;
+    std::vector<size_t> rejected;
+    for (size_t k = 0; k < errors.size(); k++) {
+      // Written so that NaN, which fails every comparison, is rejected.
+      if (!(errors[k] <= rule.threshold_px)) rejected.emplace_back(k);
+    }
+    if (rejected.empty()) continue;
+
+    const size_t kept = errors.size() - rejected.size();
+    const bool most_lost =
+        static_cast<double>(rejected.size()) >
+        rule.max_rejected_fraction * static_cast<double>(errors.size());
+    if (most_lost || kept < rule.min_kept) out.frames.insert(kv.first);
+    out.corners.emplace(kv.first, std::move(rejected));
+  }
+  return out;
+}
+
+/// @brief Outcome of runRejectPasses.
+struct RejectPassResult {
+  int refits = 0;       //!< refits done
+  bool stable = false;  //!< the rejected set stopped changing
+  bool ok = true;       //!< false when a refit failed
+};
+
+/// @brief Score, reject and refit until the rejected set stops changing.
+/// @param max_passes most refits allowed, above 0.
+/// @param[in,out] current the rejected set the model was last fitted with.
+/// @param score callable returning the CornerRejection for the current model.
+/// @param refit callable taking the pass index; refits the model with
+/// current and returns false on failure, which ends the passes.
+/// @return refits done, whether the set settled, and whether a refit failed.
+template <class ScoreFn, class RefitFn>
+RejectPassResult runRejectPasses(int max_passes, CornerRejection& current,
+                                 ScoreFn&& score, RefitFn&& refit) {
+  BASALT_ASSERT(max_passes > 0);
+  RejectPassResult res;
+  for (int pass = 0; pass < max_passes && !res.stable; pass++) {
+    CornerRejection next = score();
+    if (next == current) {
+      res.stable = true;
+      continue;
+    }
+    current = std::move(next);
+    if (!refit(pass)) {
+      res.ok = false;
+      return res;
+    }
+    res.refits++;
+  }
+  // WHY: the loop scores before each refit, so the model from the last
+  // allowed refit was never scored and a run that settled on it was reported
+  // as not stable. Score it once more.
+  if (!res.stable) res.stable = score() == current;
+  return res;
+}
 
 }  // namespace basalt
 
