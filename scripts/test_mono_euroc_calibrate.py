@@ -1001,6 +1001,7 @@ def test_gui_save_calib_reports_a_failed_write(tmp_path: Path, frames) -> None:
     assert 'cannot write' in gui.stderr and 'Saved calibration' not in gui.stdout
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason='root can write into a read-only folder')
 def test_gui_run_all_survives_an_unwritable_folder(tmp_path: Path, frames) -> None:
     """H-G7: an exception inside run_all, here from the YAML writer, gives exit 1 instead of ending the program."""
     grid = _aprilgrid(tmp_path)
@@ -1012,8 +1013,109 @@ def test_gui_run_all_survives_an_unwritable_folder(tmp_path: Path, frames) -> No
         (out / name).unlink()
     out.chmod(0o555)   # the caches and the stamp can still be rewritten, new files cannot be made
     try:
-        gui = _run_gui(dataset, out, grid, ['pinhole'], ('run_all',), ('--output-format', 'yaml'))
+        # The later presses show the GUI is still usable: a second run_all aborts if the first left its state set.
+        gui = _run_gui(dataset, out, grid, ['pinhole'], ('run_all', 'run_all', 'save_calib', 'init_opt'),
+                       ('--output-format', 'yaml'))
     finally:
         out.chmod(0o755)
     assert gui.returncode == 1, gui.stdout[-2000:] + gui.stderr[-2000:]
-    assert 'run_all stopped' in gui.stderr and 'run_all finished with exit code 1' in gui.stdout
+    assert gui.stderr.count('run_all stopped') == 2 and f'Result path: {out}' in gui.stderr, gui.stderr[-2000:]
+    assert gui.stdout.count('run_all finished with exit code 1') == 2, gui.stdout[-2000:]
+    assert 'no finite calibration to save' in gui.stderr and 'nothing to initialise' in gui.stderr, gui.stderr[-2000:]
+
+
+def test_gui_run_all_drops_corners_of_a_truncated_cache(tmp_path: Path, frames) -> None:
+    """H-G7k13: a corner cache that stops part way leaves no corners behind for the overlay or the next button."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    out = tmp_path / 'out'
+    first = _run(dataset, out, grid, ['pinhole'])
+    assert first.returncode == 0, first.stdout[-3000:] + first.stderr[-3000:]
+    (cache,) = out.glob('*_detected_corners.cereal')
+    data = cache.read_bytes()
+    cache.write_bytes(data[:-16])   # the good corners still load; the rejected ones, stored last, do not
+
+    gui = _run_gui(dataset, out, grid, ['pinhole'], ('run_all', 'init_cam_intr', 'detect_corners'))
+    assert gui.returncode == 1, gui.stdout[-2000:] + gui.stderr[-2000:]
+    assert 'run_all stopped' in gui.stderr and f'Result path: {out}' in gui.stderr, gui.stderr[-2000:]
+    # The window draws no frame in a scripted run, so the state is checked through the next button instead.
+    assert 'No corners detected' in gui.stderr, gui.stderr[-2000:]
+    assert 'Started camera intrinsics initialization' not in gui.stdout
+    # detect_corners is the way back, and it replaces the damaged cache.
+    assert 'Done detecting corners' in gui.stdout and cache.read_bytes() == data
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason='root can write into a read-only folder')
+@pytest.mark.parametrize('press', [None, ('run_all',), ('load_dataset', 'detect_corners')])
+def test_corner_cache_that_cannot_be_written_is_an_error(tmp_path: Path, frames,
+                                                         press: tuple[str, ...] | None) -> None:
+    """H-G7k13: a result folder the corner cache cannot be written to gives exit 1, not an abort from the detection thread."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    out = tmp_path / 'out'
+    out.mkdir()
+    out.chmod(0o555)
+    try:
+        run = (_run(dataset, out, grid, ['pinhole']) if press is None
+               else _run_gui(dataset, out, grid, ['pinhole'], press))
+    finally:
+        out.chmod(0o755)
+    assert run.returncode == 1, run.stdout[-2000:] + run.stderr[-2000:]
+    assert 'corners not detected or not cached in' in run.stderr, run.stderr[-2000:]
+    assert not list(out.iterdir())
+
+
+@pytest.mark.parametrize('press', [None, ('run_all',)])
+def test_failed_corner_cache_write_stops_the_run(tmp_path: Path, frames, press: tuple[str, ...] | None) -> None:
+    """H-G7k13: when only the corner cache cannot be written the run still exits 1 and saves nothing."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    out = tmp_path / 'out'
+    out.mkdir()
+    # Opens, then refuses every write; the stamp and the result files stay writable.
+    (out / 'calib-cam_detected_corners.cereal.tmp').symlink_to('/dev/full')
+    run = (_run(dataset, out, grid, ['pinhole']) if press is None
+           else _run_gui(dataset, out, grid, ['pinhole'], press))
+    assert run.returncode == 1, run.stdout[-2000:] + run.stderr[-2000:]
+    assert 'corners not detected or not cached in' in run.stderr, run.stderr[-2000:]
+    assert 'no AprilGrid corners detected' in run.stderr, run.stderr[-2000:]
+    assert sorted(f.name for f in out.iterdir()) == ['calib-cam_dataset_stamp.txt'], list(out.iterdir())
+    assert Path('/dev/full').exists()
+
+
+def test_gui_failed_detection_keeps_the_older_cache(tmp_path: Path, frames) -> None:
+    """H-G7k13: a detection whose cache write fails leaves the cache of an earlier detection byte for byte."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    out = tmp_path / 'out'
+    first = _run(dataset, out, grid, ['pinhole'])
+    assert first.returncode == 0, first.stdout[-3000:] + first.stderr[-3000:]
+    cache = out / 'calib-cam_detected_corners.cereal'
+    data = cache.read_bytes()
+    before = cache.stat()
+    (out / 'calib-cam_detected_corners.cereal.tmp').symlink_to('/dev/full')
+    gui = _run_gui(dataset, out, grid, ['pinhole'], ('load_dataset', 'detect_corners'))
+    assert gui.returncode == 1, gui.stdout[-2000:] + gui.stderr[-2000:]
+    assert 'corners not detected or not cached in' in gui.stderr, gui.stderr[-2000:]
+    # Detection gives the same bytes every time, so the file itself is checked, not only its content.
+    after = cache.stat()
+    assert cache.read_bytes() == data and (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert not (out / 'calib-cam_detected_corners.cereal.tmp').is_symlink() and Path('/dev/full').exists()
+
+
+@pytest.mark.parametrize('press', [None, ('run_all',), ('load_dataset', 'detect_corners')])
+def test_stamp_that_cannot_be_written_leaves_no_cache(tmp_path: Path, frames, press: tuple[str, ...] | None) -> None:
+    """H-G7k13: detection that cannot write the dataset stamp exits 1 and leaves no cache beside a stamp that is not its own."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    out = tmp_path / 'out'
+    stamp = out / 'calib-cam_dataset_stamp.txt'
+    stamp.mkdir(parents=True)   # a folder of that name cannot be opened as a file
+    (stamp / 'keep').touch()
+    run = (_run(dataset, out, grid, ['pinhole']) if press is None
+           else _run_gui(dataset, out, grid, ['pinhole'], press))
+    assert run.returncode == 1, run.stdout[-2000:] + run.stderr[-2000:]
+    assert run.stderr.count(f'ERROR: cannot write {stamp}') == 1, run.stderr[-2000:]
+    # The cache was written and then taken away again; detection itself did not fail.
+    assert 'corners not detected' not in run.stderr and 'its dataset stamp could not be written' in run.stderr
+    assert [f.name for f in out.iterdir()] == [stamp.name], list(out.iterdir())

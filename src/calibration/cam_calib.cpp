@@ -208,7 +208,9 @@ int CamCalib::pressButton(const std::string &name) {
     processing_thread->join();
     processing_thread.reset();
   }
-  if (name == "detect_corners" && code == 0) return detectedAnyCorner() ? 0 : 1;
+  if (name == "detect_corners" && code == 0) {
+    return (detectedAnyCorner() && !detect_failed_) ? 0 : 1;
+  }
   return code;
 }
 
@@ -240,6 +242,7 @@ int CamCalib::guiSaveCalib() {
     std::cerr << "ERROR: no finite calibration to save" << std::endl;
     return 1;
   }
+  BASALT_ASSERT(!cache_path.empty());
   // WHY: saveCalib never checks its stream and the YAML writer throws, so
   // a result path that cannot be written gave "Saved calibration" with
   // nothing written, or ended the program from a button.
@@ -271,13 +274,13 @@ bool CamCalib::cacheHasNoStamp() const {
   return has_cache && !fs::exists(prefix + "_dataset_stamp.txt", ec);
 }
 
-bool CamCalib::writeDatasetStamp() const {
+bool CamCalib::writeDatasetStamp(bool report) const {
   const std::string path =
       cache_path + cache_dataset_name + "_dataset_stamp.txt";
   std::ofstream os(path);
   os << datasetStamp();
   os.close();
-  if (!os) std::cerr << "ERROR: cannot write " << path << std::endl;
+  if (!os && report) std::cerr << "ERROR: cannot write " << path << std::endl;
   return static_cast<bool>(os);
 }
 
@@ -326,11 +329,18 @@ int CamCalib::runAll() {
   try {
     run_all_exit_code_ = runHeadless(MAX_OPT_ITERATIONS);
   } catch (const std::exception &e) {
-    // WHY: the YAML writer and the cache readers throw, for example on a
-    // result path that cannot be written. From a button that ended the
-    // program and left blocking_detect_ set.
-    std::cerr << "ERROR: run_all stopped: " << e.what() << std::endl;
+    // WHY: saveCalibToYAML, the cache readers and the pose-cache writer
+    // throw, and a throw out of a button callback ends the program. The
+    // detection thread is not covered here; it catches its own.
+    std::cerr << "ERROR: run_all stopped: " << e.what()
+              << ". Result path: " << cache_path << std::endl;
     run_all_exit_code_ = 1;
+    // WHY: a cache reader that throws part way leaves calib_corners with
+    // frames calib_corners_rejected lacks, which drawImageOverlay reads with
+    // at(). detect_corners fills them again.
+    calib_corners.clear();
+    calib_corners_rejected.clear();
+    calib_init_poses.clear();
   }
   blocking_detect_ = false;
   BASALT_ASSERT(run_all_exit_code_ >= 0 && run_all_exit_code_ <= 2);
@@ -344,6 +354,22 @@ int CamCalib::runAll() {
 }
 
 void CamCalib::finishRunAll() {
+  // WHY: the held-out pose fit runs after the save and, with more than one
+  // camera, also moves the extrinsics. save_calib then replaced the saved
+  // result with extrinsics fitted on the held-out frames. Put the saved
+  // calibration back. If that fails the files cannot be trusted either, and
+  // run_status.json would still report the run as good, so they are removed.
+  if (run_all_exit_code_ != 1 && holdout_every_ > 0 && !reloadSavedCalib()) {
+    std::cerr << "ERROR: cannot read back " << cache_path
+              << "calibration.json; the results of this run are removed"
+              << std::endl;
+    for (const char *name : {"calibration.json", "calibration.yaml",
+                             "per_image_reprojection.csv", "run_status.json"}) {
+      std::error_code ec;
+      (void)fs::remove(cache_path + name, ec);  // best effort, already failing
+    }
+    run_all_exit_code_ = 1;
+  }
   if (run_all_exit_code_ == 1) {
     // WHY: a failed run saves nothing, but its half-built model stayed in
     // the solver, where save_calib wrote it out and init_opt, with no
@@ -353,16 +379,26 @@ void CamCalib::finishRunAll() {
     reprojected_vignette.clear();
     return;
   }
-  // WHY: the held-out pose fit runs after the save and, with more than one
-  // camera, also moves the extrinsics. save_calib then replaced the saved
-  // result with extrinsics fitted on the held-out frames. Put the saved
-  // calibration back; init() repoints the solver at the reloaded object.
-  if (holdout_every_ > 0) {
-    calib_opt->loadCalib(cache_path);
-    calib_opt->init();
-    computeProjections();
-  }
   BASALT_ASSERT(hasCalib());
+}
+
+bool CamCalib::reloadSavedCalib() {
+  BASALT_ASSERT(calib_opt);
+  // WHY: loadCalib keeps the model it has when the file cannot be opened and
+  // throws on one it cannot parse, and neither may pass as a reload. A new
+  // calibration object is the only sign that the file was read.
+  const auto before = calib_opt->calib;
+  try {
+    calib_opt->loadCalib(cache_path);
+    if (calib_opt->calib == before) return false;
+    calib_opt->init();
+  } catch (const std::exception &e) {
+    std::cerr << "ERROR: " << e.what() << std::endl;
+    return false;
+  }
+  if (!calibIsUsable()) return false;
+  computeProjections();
+  return true;
 }
 
 bool CamCalib::manualSolveIsLocked() {
@@ -695,32 +731,68 @@ void CamCalib::detectCorners() {
     processing_thread.reset();
   }
 
-  processing_thread.reset(new std::thread([this]() {
-    std::cout << "Started detecting corners" << std::endl;
-
-    CalibHelper::detectCorners(this->vio_dataset, this->april_grid,
-                               this->calib_corners,
-                               this->calib_corners_rejected);
-
-    std::string path =
-        cache_path + cache_dataset_name + "_detected_corners.cereal";
-    std::ofstream os(path, std::ios::binary);
-    cereal::BinaryOutputArchive archive(os);
-
-    archive(this->calib_corners);
-    archive(this->calib_corners_rejected);
-    // WHY: only runHeadless wrote the stamp, so a cache made by this button
-    // was refused by every later run_all or --no-gui run in the folder.
-    (void)writeDatasetStamp();
-
-    std::cout << "Done detecting corners. Saved them here: " << path
-              << std::endl;
-  }));
+  processing_thread.reset(
+      new std::thread([this]() { detectAndCacheCorners(); }));
 
   if (!show_gui || blocking_detect_) {
     processing_thread->join();
     processing_thread.reset();
   }
+}
+
+void CamCalib::detectAndCacheCorners() {
+  BASALT_ASSERT(vio_dataset);
+  const std::string path =
+      cache_path + cache_dataset_name + "_detected_corners.cereal";
+  const std::string tmp_path = path + ".tmp";
+  detect_failed_ = false;
+  std::cout << "Started detecting corners" << std::endl;
+
+  // WHY: this runs on the detection thread, where no caller can catch. The
+  // cereal writer throws when the result path cannot be written, and an
+  // exception that leaves a thread ends the program, GUI or not.
+  try {
+    CalibHelper::detectCorners(vio_dataset, april_grid, calib_corners,
+                               calib_corners_rejected);
+    // WHY: written beside the cache and renamed, so a write that fails
+    // cannot damage or remove a cache from an earlier detection.
+    std::ofstream os(tmp_path, std::ios::binary);
+    cereal::BinaryOutputArchive archive(os);
+    archive(calib_corners);
+    archive(calib_corners_rejected);
+    os.close();
+    if (!os) throw std::runtime_error("the file could not be closed");
+    fs::rename(tmp_path, path);
+  } catch (const std::exception &e) {
+    std::cerr << "ERROR: corners not detected or not cached in " << tmp_path
+              << ": " << e.what() << std::endl;
+    std::error_code ec;
+    (void)fs::remove(tmp_path, ec);  // may not exist
+    // WHY: detection may have stopped part way, and runHeadless goes on
+    // with whatever corners it finds. With none it stops with exit 1.
+    calib_corners.clear();
+    calib_corners_rejected.clear();
+    detect_failed_ = true;
+    return;
+  }
+  // WHY: only runHeadless wrote the stamp, so a cache made by this button
+  // was refused by every later run_all or --no-gui run in the folder.
+  // runHeadless writes the stamp again and reports a failure itself.
+  const bool headless_follows = !show_gui || blocking_detect_;
+  if (!writeDatasetStamp(!headless_follows)) {
+    // WHY: the stamp of another dataset may still be there, and a later run
+    // of that dataset would take this cache as its own.
+    std::error_code ec;
+    const bool removed = fs::remove(path, ec);
+    std::cerr << "ERROR: " << (removed ? "removed " : "could not remove ")
+              << path << (removed ? "" : " (" + ec.message() + ")")
+              << "; its dataset stamp could not be written" << std::endl;
+    detect_failed_ = true;
+    return;
+  }
+
+  std::cout << "Done detecting corners. Saved them here: " << path
+            << std::endl;
 }
 
 void CamCalib::initCamIntrinsics() {

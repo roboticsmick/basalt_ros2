@@ -43,6 +43,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <Eigen/Dense>
 
+#include <atomic>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -90,7 +91,11 @@ class CamCalib {
    * After exit code 1 no calibration is left to save. A result path whose
    * cache has no dataset stamp is refused before anything is removed.
    *
-   * @return the runHeadless exit code: 0, 1 or 2.
+   * @return the runHeadless exit code, 0, 1 or 2; also 1 when the cache has
+   * no stamp, when a stage throws, or when the saved calibration cannot be
+   * read back after a held-out fit. When a stage throws, the corners and
+   * initial poses are dropped; detect_corners and init_cam_poses make them
+   * again.
    */
   int runAll();
 
@@ -104,7 +109,9 @@ class CamCalib {
    *
    * @param name one of buttonNames().
    * @return 0 when the action did its work, 1 when it could not or the name
-   * is unknown, and for run_all the runAll exit code.
+   * is unknown, and for run_all the runAll exit code. detect_corners gives 1
+   * when no corner was found or the corner cache or the dataset stamp
+   * could not be written.
    */
   int pressButton(const std::string &name);
 
@@ -301,29 +308,49 @@ class CamCalib {
   int guiComputeVign();
 
   /// @brief Leave the GUI consistent with the files after runHeadless.
+  /// After exit code 1 the solver and the projections are dropped. When
+  /// reloadSavedCalib fails, run_all_exit_code_ becomes 1 and the output
+  /// files of the run are removed.
   void finishRunAll();
+
+  /// @brief Replace the solver's calibration with the saved calibration.json
+  /// and recompute the projections. @return false when the file cannot be
+  /// opened or parsed, or its calibration is not usable.
+  bool reloadSavedCalib();
+
+  /// @brief Body of the detection thread: detect, write the corner cache
+  /// and the dataset stamp. Sets detect_failed_ instead of throwing; when
+  /// detection or the cache write fails the corners are dropped and an
+  /// older cache is left as it was. When the stamp cannot be written the
+  /// new cache is removed, so no cache stays beside a stamp that is not its
+  /// own; a removal that fails is reported.
+  void detectAndCacheCorners();
 
   /// @brief True when the solver has a calibration object.
   bool hasCalib() const;
 
-  /// @brief True when every camera has finite intrinsics with fx, fy > 0.
+  /// @brief True when there is at least one camera and every camera has
+  /// finite intrinsics with fx, fy > 0 and a finite T_i_c.
   bool calibIsUsable() const;
 
   /// @brief True when at least one frame has a detected corner.
   bool detectedAnyCorner() const;
 
-  /// @brief The save_calib button. @return 1 when there is no finite
-  /// calibration or a file cannot be written; calibration.json may already
-  /// be written when only the YAML write fails.
+  /// @brief The save_calib button. @return 1 when the calibration is not
+  /// usable (calibIsUsable) or calibration.json or calibration.yaml cannot
+  /// be opened for writing. When only the YAML open fails, the new
+  /// calibration.json is already written and an older calibration.yaml
+  /// stays beside it. A write that fails after the open is not detected.
   int guiSaveCalib();
 
   /// @brief True when the result path has a corner or pose cache but no
   /// dataset stamp.
   bool cacheHasNoStamp() const;
 
-  /// @brief Write the dataset stamp next to the caches. @return true when
-  /// written.
-  bool writeDatasetStamp() const;
+  /// @brief Write the dataset stamp next to the caches.
+  /// @param report print an error when it cannot be written.
+  /// @return true when written.
+  bool writeDatasetStamp(bool report) const;
 
   /// @brief True, after printing why and unticking opt_until_converge, when
   /// init_opt has not been pressed since the calibration was last loaded,
@@ -388,6 +415,9 @@ class CamCalib {
   std::vector<double> train_errors_px_;    //!< per-corner, filled by report
   std::vector<double> holdout_errors_px_;  //!< per-corner, filled by report
   bool blocking_detect_ = false;  //!< detectCorners waits; set by runAll
+  /// The last detection threw or could not write its cache or stamp.
+  /// Written on the detection thread.
+  std::atomic<bool> detect_failed_{false};
   /// init_opt has run since the calibration was last replaced.
   bool solver_ready_ = false;
   int run_all_exit_code_ = 0;     //!< result of the last runAll

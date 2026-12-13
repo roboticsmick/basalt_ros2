@@ -25,6 +25,10 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 - GUI: `optimize` pressed without `init_opt`, or after `init_cam_intr` or `load_dataset` replaced the calibration, read unset or freed memory and could crash or exhaust memory. It is now refused with a message.
 - GUI: `detect_corners` wrote the corner cache without `calib-cam_dataset_stamp.txt`, so a later `--no-gui` run in that folder was refused. It now writes the stamp.
 - README: the GUI sequence for camera calibration left out `load_dataset` and `detect_corners`.
+- A corner cache that could not be written ended `basalt_calibrate` with an uncaught exception from the detection thread, with and without `--no-gui`. The run now names the file it could not write, drops the corners and exits 1, and `detect_corners` reports the failure. The cache is written to a `.tmp` file and renamed, so a failed write leaves an older cache as it was.
+- GUI: after a `run_all` that stopped on a corner cache cut short, the next drawn frame ended the program. A `run_all` that stops on an exception now drops its corners and initial poses; press `detect_corners` to detect again. The "run_all stopped" message names the result path.
+- GUI: `detect_corners` reported success when it could not write the dataset stamp, and left its corner cache beside the stamp of an earlier dataset, whose next run then used those corners. It now removes that cache and reports the failure, also with `--no-gui`.
+- GUI: `run_all` with `--holdout-every` now exits 1 and removes its result files when the saved `calibration.json` cannot be read back, instead of leaving the model fitted on the held-out frames on screen.
 
 ## 2026-12-12
 
