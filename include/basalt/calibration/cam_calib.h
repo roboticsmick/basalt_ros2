@@ -43,10 +43,13 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <Eigen/Dense>
 
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <set>
+#include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <thread>
 
@@ -71,6 +74,42 @@ class CamCalib {
   ~CamCalib();
 
   void initGui();
+
+  /// Upper bound on optimiser iterations of one solve in runHeadless and
+  /// runAll; the solve normally converges in tens.
+  static constexpr int MAX_OPT_ITERATIONS = 200;
+
+  /**
+   * @brief Run the whole calibration from the GUI, as the run_all button.
+   *
+   * Does what runHeadless does, with the same checks, options and output
+   * files, and leaves the result on screen. The solver sliders are set back
+   * to their defaults first, and outputs of an earlier run in the result
+   * path are removed. Blocks until the run ends. Afterwards optimize and
+   * opt_until_converge are refused until init_opt is pressed.
+   * After exit code 1 no calibration is left to save. A result path whose
+   * cache has no dataset stamp is refused before anything is removed.
+   *
+   * @return the runHeadless exit code: 0, 1 or 2.
+   */
+  int runAll();
+
+  /**
+   * @brief Do what a click on one GUI button does, without the click.
+   *
+   * For scripted runs and tests (--gui-press).
+   *
+   * Waits for corner detection to end before it returns, which a click
+   * does not.
+   *
+   * @param name one of buttonNames().
+   * @return 0 when the action did its work, 1 when it could not or the name
+   * is unknown, and for run_all the runAll exit code.
+   */
+  int pressButton(const std::string &name);
+
+  /// @brief Names of the panel buttons, in display order, without "ui.".
+  static const std::vector<std::string> &buttonNames();
 
   void computeVign();
 
@@ -112,7 +151,8 @@ class CamCalib {
    *
    * Held-out frames get no pose and no corners in the optimisation. After
    * the solve their poses are fitted with the calibration fixed and their
-   * reprojection error is reported separately. Headless runs only.
+   * reprojection error is reported separately. Used by runHeadless and
+   * runAll; the init_opt button ignores it.
    *
    * @param n Hold out frames with index % n == n - 1; 0 disables, else >= 2.
    */
@@ -125,8 +165,8 @@ class CamCalib {
    * @brief Choose how many pinhole-radtan8 distortion terms are estimated.
    *
    * 8 estimates k1, k2, p1, p2, k3, k4, k5, k6 (the default). 4 estimates
-   * k1, k2, p1, p2 and holds k3 to k6 at exactly zero. Headless runs only,
-   * and with 4 every camera must be pinhole-radtan8.
+   * k1, k2, p1, p2 and holds k3 to k6 at exactly zero. Used by runHeadless
+   * and runAll, and with 4 every camera must be pinhole-radtan8.
    *
    * @param terms 8 or 4.
    */
@@ -142,8 +182,8 @@ class CamCalib {
    * current model. Corners over the threshold are left out, a frame that
    * loses more than half its corners or keeps fewer than MIN_CORNERS is
    * dropped, and the solve is repeated until the rejected set stops
-   * changing or 6 passes. Held-out frames are never rejected. Headless
-   * runs only.
+   * changing or 6 passes. Held-out frames are never rejected. Used by
+   * runHeadless and runAll.
    *
    * A frame whose timestamp is dropped for every camera is scored with the
    * pose it had when it was dropped; the pose is not refitted, so the frame
@@ -160,7 +200,8 @@ class CamCalib {
   }
 
   /**
-   * @brief Run every calibration stage in order without the GUI.
+   * @brief Run every calibration stage in order, without the GUI or from
+   * runAll.
    *
    * Loads the dataset, detects corners (unless cached), initialises
    * intrinsics, poses and extrinsics, optimises until converged or
@@ -244,12 +285,60 @@ class CamCalib {
   /// @brief The "reject" member of run_status.json, with its leading comma.
   std::string rejectStatusJson() const;
 
+  /// @brief Action of each button in buttonNames(), same order. One list
+  /// for initGui and pressButton, so the two cannot differ. An action
+  /// returns 0, or 1 when it could not do its work.
+  std::vector<std::function<int()>> guiButtons();
+
+  /// @brief The init_opt button: drop the solver's measurements, then
+  /// initOptimization with every option that belongs to run_all switched
+  /// off. Poses keep their values. @return 0, or 1 with nothing changed
+  /// when there is no calibration or no initial pose.
+  int guiInitOptimization();
+
+  /// @brief The compute_vign button. @return 1 when there is no
+  /// calibration, dataset or vignette projection.
+  int guiComputeVign();
+
+  /// @brief Leave the GUI consistent with the files after runHeadless.
+  void finishRunAll();
+
+  /// @brief True when the solver has a calibration object.
+  bool hasCalib() const;
+
+  /// @brief True when every camera has finite intrinsics with fx, fy > 0.
+  bool calibIsUsable() const;
+
+  /// @brief True when at least one frame has a detected corner.
+  bool detectedAnyCorner() const;
+
+  /// @brief The save_calib button. @return 1 when there is no finite
+  /// calibration or a file cannot be written; calibration.json may already
+  /// be written when only the YAML write fails.
+  int guiSaveCalib();
+
+  /// @brief True when the result path has a corner or pose cache but no
+  /// dataset stamp.
+  bool cacheHasNoStamp() const;
+
+  /// @brief Write the dataset stamp next to the caches. @return true when
+  /// written.
+  bool writeDatasetStamp() const;
+
+  /// @brief True, after printing why and unticking opt_until_converge, when
+  /// init_opt has not been pressed since the calibration was last loaded,
+  /// reset, or saved by run_all.
+  bool manualSolveIsLocked();
+
  public:
 
  private:
   static constexpr int UI_WIDTH = 300;
 
   static constexpr size_t RANSAC_THRESHOLD = 10;
+
+  static constexpr double DEFAULT_HUBER_THRESH = 4.0;
+  static constexpr double DEFAULT_STOP_THRESH = 1e-8;
 
   // typedef Calibration::Ptr CalibrationPtr;
 
@@ -298,6 +387,10 @@ class CamCalib {
   bool reject_stable_ = false;  //!< rejected set stopped changing
   std::vector<double> train_errors_px_;    //!< per-corner, filled by report
   std::vector<double> holdout_errors_px_;  //!< per-corner, filled by report
+  bool blocking_detect_ = false;  //!< detectCorners waits; set by runAll
+  /// init_opt has run since the calibration was last replaced.
+  bool solver_ready_ = false;
+  int run_all_exit_code_ = 0;     //!< result of the last runAll
 
   const size_t MIN_CORNERS = 15;
 

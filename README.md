@@ -241,7 +241,7 @@ cd $DEV_HOME/ros2_ws/build/basalt_ros2
 
 **GUI sequence:**
 
-1. Wait for corner detection.
+1. `load_dataset` → `detect_corners`, then wait for "Done detecting corners" in the terminal.
 2. `init_cam_intr` → `init_cam_poses` → `init_cam_extr` → `init_opt`.
 3. Enable `opt_until_converge` → wait for convergence.
 4. `save_calib`.
@@ -281,6 +281,21 @@ cd $DEV_HOME/ros2_ws/build/basalt_ros2
 
 To try another model on the same images, copy `calib-cam_detected_corners.cereal` and `calib-cam_dataset_stamp.txt` from the first result folder into a new one to skip corner detection.
 
+**Or calibrate with the GUI.** Leave out `--no-gui` and press `run_all`. It runs the same stages with the same checks and options as `--no-gui`, writes the same `calibration.json`, `per_image_reprojection.csv` and `run_status.json`, and leaves the result on screen. Its exit code is printed in the terminal.
+
+```bash
+cd $DEV_HOME/ros2_ws/build/basalt_ros2
+./basalt_calibrate --dataset-path <dataset folder> --dataset-type euroc --aprilgrid $DEV_HOME/ros2_ws/src/basalt_ros2/config/calibration/aprilgrid.json --result-path <result folder> --cam-types pinhole-radtan8
+```
+
+- The window does not respond while `run_all` runs. Progress is in the terminal.
+- `run_all` first removes `calibration.json`, `calibration.yaml`, `per_image_reprojection.csv` and `run_status.json` of an earlier run from `--result-path`, and sets `huber_thresh`, `stop_thresh` and `opt_intr` back to their defaults.
+- A `--result-path` whose corner or pose cache has no `calib-cam_dataset_stamp.txt` is refused before anything is removed. `detect_corners` writes the stamp, so pressing `load_dataset` and `detect_corners` again clears the refusal.
+- `optimize` and `opt_until_converge` are refused until `init_opt` has been pressed since the calibration was last loaded, reset or saved by `run_all`. After `run_all` this keeps the model on screen the one in the files. `save_calib` writes the calibration `run_all` saved.
+- After a `run_all` that failed (exit code 1) there is no calibration to save or optimise.
+- The other buttons run the plain solve: `init_opt` ignores `--holdout-every`, `--radtan8-terms 4` and `--reject-px`, and writes no report.
+- The image overlay does not mark held-out frames or rejected corners, and draws a frame that has no pose with the board in the wrong place.
+
 **3. Export the intrinsics.** Exports only a converged run (exit 0) made from `--dataset`, into a folder other than the result or dataset folder. Writes `calibration.json` (Basalt format), `intrinsics.json` (fx, fy, cx, cy, model, coefficients, image size, mean and max reprojection error over the frames used) and `per_image_reprojection.csv` (source filename, worst first; frames not used in the solve have `used` 0 and no error).
 
 ```bash
@@ -292,9 +307,11 @@ python3 scripts/export_mono_intrinsics.py --result <result folder> --dataset <da
 | --- | --- | --- | --- |
 | `stills_to_euroc.py --downscale` | Integer that divides both image dimensions | 1 | Shrinks the images before detection. The export scales the intrinsics back to the source resolution. |
 | `basalt_calibrate --no-gui` | Flag | Off | Runs detect, init, optimise (up to 200 iterations) and save, then writes `per_image_reprojection.csv` and `run_status.json`. Exit 0 converged, 1 a stage failed or a camera has fewer than 3 usable frames, 2 not converged or `--reject-px` did not settle. |
-| `basalt_calibrate --holdout-every` | 0, or an integer of 2 or more | 0 | With `--no-gui`, keeps every N-th frame out of the solve and reports its error separately, as the `holdout` block in `run_status.json` and the `holdout` column in the CSV. Compare camera models on this figure. |
-| `basalt_calibrate --radtan8-terms` | 8 or 4 | 8 | With `--no-gui` and `pinhole-radtan8` on every camera. 8 estimates k1, k2, p1, p2, k3, k4, k5, k6. 4 estimates k1, k2, p1, p2 and holds k3 to k6 at exactly 0, and `run_status.json` records `"radtan8_terms": 4`. Compare the two with `--holdout-every` before choosing 4. |
-| `basalt_calibrate --reject-px` | 0, or a number up to 1000 | 0 | With `--no-gui`. After the solve, leaves out corners whose reprojection error is above this many pixels at 800 px image height (scaled by image height / 800), drops a frame that loses more than half its corners or keeps fewer than 15, and refits, for up to 6 passes or until the rejected set stops changing. Held-out frames are never rejected. Each refit can take up to 200 iterations. Exit 2 if the rejected set is still changing after the last pass. Adds `num_rejected` and `frame_dropped` columns to the CSV and a `reject` block to `run_status.json`; with the option on, the `train` block covers kept corners only. 0 is off. |
+| `basalt_calibrate --holdout-every` | 0, or an integer of 2 or more | 0 | With `--no-gui` or `run_all`, keeps every N-th frame out of the solve and reports its error separately, as the `holdout` block in `run_status.json` and the `holdout` column in the CSV. Compare camera models on this figure. |
+| `basalt_calibrate --radtan8-terms` | 8 or 4 | 8 | With `--no-gui` or `run_all`, and `pinhole-radtan8` on every camera. 8 estimates k1, k2, p1, p2, k3, k4, k5, k6. 4 estimates k1, k2, p1, p2 and holds k3 to k6 at exactly 0, and `run_status.json` records `"radtan8_terms": 4`. Compare the two with `--holdout-every` before choosing 4. |
+| `basalt_calibrate --reject-px` | 0, or a number up to 1000 | 0 | With `--no-gui` or `run_all`. After the solve, leaves out corners whose reprojection error is above this many pixels at 800 px image height (scaled by image height / 800), drops a frame that loses more than half its corners or keeps fewer than 15, and refits, for up to 6 passes or until the rejected set stops changing. Held-out frames are never rejected. Each refit can take up to 200 iterations. Exit 2 if the rejected set is still changing after the last pass. Adds `num_rejected` and `frame_dropped` columns to the CSV and a `reject` block to `run_status.json`; with the option on, the `train` block covers kept corners only. 0 is off. |
+| `basalt_calibrate --gui-press` | Button names: `run_all`, `load_dataset`, `detect_corners`, `init_cam_intr`, `init_cam_poses`, `init_cam_extr`, `init_opt`, `optimize`, `save_calib`, `compute_vign` | None | With the GUI, presses these buttons in order at start, for example `--gui-press run_all`. An unknown name exits 1 before anything runs. Each press waits for corner detection to end. Refused with `--no-gui`. |
+| `basalt_calibrate --gui-quit` | Flag | Off | With the GUI, exits after `--gui-press` instead of showing the window. The presses carry on after one fails. Exit 1 if a pressed button could not do its work, else 2 if `run_all` saved but did not converge, else 0. With `PANGOLIN_WINDOW_URI=headless://` in the environment no window appears, which is how the tests run the GUI. |
 | `--cam-types` | `pinhole`, `pinhole-radtan8`, `kb4`, `ds`, `eucm`, `ucm` | Required | One model per camera. For in-camera dewarped images (GoPro Linear) use `pinhole-radtan8` or `pinhole`; `kb4` starts as a fisheye and drops most frames. |
 
 - Peak memory is about 15 GB when detecting corners on 27 MP images with 8 threads; downscale on smaller machines.

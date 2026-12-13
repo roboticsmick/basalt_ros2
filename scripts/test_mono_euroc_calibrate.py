@@ -408,7 +408,7 @@ def test_holdout_every_one_refused(tmp_path, frames):
     dataset = _mono_dataset(tmp_path, [f[0] for f in frames[:4]])
     proc = _run(dataset, tmp_path / 'result', _aprilgrid(tmp_path), ['pinhole'], ('--holdout-every', '1'))
     assert proc.returncode == 1
-    assert '--holdout-every needs --no-gui' in proc.stderr
+    assert '--holdout-every must be 0 or at least 2' in proc.stderr
 
 
 # More frames than two reduce leaves (REDUCE_GRAIN is 16 in poses_optimize.h),
@@ -529,6 +529,7 @@ def test_calibration_guards_selftest() -> None:
     assert 'PASS reject_rule_selects_corners' in proc.stdout
     assert 'PASS reject_rule_drops_frames' in proc.stdout
     assert 'PASS reject_passes_stop_rule' in proc.stdout
+    assert 'PASS exit_codes_rank_failure_first' in proc.stdout
 
 
 def test_holdout_and_cache_reuse_repeat_byte_identical(tmp_path: Path, many_frames) -> None:
@@ -604,19 +605,6 @@ def test_radtan8_terms_other_values_refused(tmp_path: Path, frames, terms: str) 
     assert not (tmp_path / 'out' / 'calibration.json').exists()
 
 
-def test_radtan8_terms_four_needs_no_gui(tmp_path: Path, frames) -> None:
-    """H-G2: the preset is headless only and must be refused before any window opens."""
-    grid = _aprilgrid(tmp_path)
-    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
-    cmd = [str(BINARY), '--dataset-path', str(dataset), '--dataset-type', 'euroc', '--aprilgrid', str(grid),
-           '--result-path', str(tmp_path / 'out'), '--cam-types', 'pinhole-radtan8', '--radtan8-terms', '4']
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
-    assert '--radtan8-terms 4 needs --no-gui' in proc.stderr
-    # The result folder is created when the dataset loads, so it must not exist.
-    assert not (tmp_path / 'out').exists()
-
-
 def test_radtan8_four_terms_with_holdout(tmp_path: Path, frames) -> None:
     """H-G2: the four-term preset and held-out scoring work together."""
     grid = _aprilgrid(tmp_path)
@@ -639,18 +627,6 @@ def _shifted_frame(slots: dict[int, tuple[int, int]], pose_index: int) -> np.nda
 
 
 REJECT_FILES = ('calibration.json', 'per_image_reprojection.csv', 'run_status.json')
-
-
-def test_reject_px_needs_no_gui(tmp_path: Path, frames) -> None:
-    """H-G3: rejection is headless only and must be refused before any window opens."""
-    grid = _aprilgrid(tmp_path)
-    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
-    cmd = [str(BINARY), '--dataset-path', str(dataset), '--dataset-type', 'euroc', '--aprilgrid', str(grid),
-           '--result-path', str(tmp_path / 'out'), '--cam-types', 'pinhole', '--reject-px', '1.0']
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
-    assert '--reject-px needs --no-gui' in proc.stderr
-    assert not (tmp_path / 'out').exists()
 
 
 def test_reject_px_without_outliers_changes_nothing(tmp_path: Path, frames) -> None:
@@ -778,3 +754,266 @@ def test_reject_px_with_holdout_and_four_terms(tmp_path: Path, frames) -> None:
     assert status['holdout']['corners'] == sum(int(r['num_projected']) for r in held) > 0
     (intr,) = _intrinsics(tmp_path / 'out')
     assert all(intr[k] == 0.0 for k in ('k3', 'k4', 'k5', 'k6')), intr
+
+
+def _run_gui(dataset: Path, result: Path, grid: Path, cam_types: list[str], press: tuple[str, ...],
+             extra: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+    """Run basalt_calibrate with its GUI in an offscreen window and scripted button presses."""
+    assert BINARY.is_file(), f'build basalt_calibrate first, or set BASALT_CALIBRATE: {BINARY}'
+    cmd = [str(BINARY), '--dataset-path', str(dataset), '--dataset-type', 'euroc', '--aprilgrid', str(grid),
+           '--result-path', str(result), '--cam-types', *cam_types, '--gui-press', *press, '--gui-quit', *extra]
+    # Pangolin's EGL window: nothing appears on the desktop.
+    env = dict(os.environ, PANGOLIN_WINDOW_URI='headless://')
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=env)
+
+
+def _num_points(stdout: str) -> list[int]:
+    """Corner count of every optimiser step, from its 'Current error' line."""
+    return [int(line.split(' num_points ')[1].split()[0]) for line in stdout.splitlines()
+            if line.startswith('Current error:')]
+
+
+ALL_OPTIONS = ('--reject-px', '2.0', '--holdout-every', '4', '--radtan8-terms', '4')
+
+
+@pytest.mark.parametrize('press', [('run_all',), ('run_all', 'run_all')])
+@pytest.mark.parametrize('extra', [(), ALL_OPTIONS])
+def test_gui_run_all_writes_the_headless_files(tmp_path: Path, frames, press: tuple[str, ...],
+                                               extra: tuple[str, ...]) -> None:
+    """H-G7: run_all gives the three files of a --no-gui run byte for byte, also when pressed twice."""
+    few, many = _outlier_frames()
+    images = [f[0] for f in frames]
+    images[3] = few
+    images.append(many)
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, images)
+    headless = _run(dataset, tmp_path / 'headless', grid, ['pinhole-radtan8'], extra)
+    assert headless.returncode == 0, headless.stdout[-3000:] + headless.stderr[-3000:]
+
+    gui = _run_gui(dataset, tmp_path / 'gui', grid, ['pinhole-radtan8'], press, extra)
+    assert gui.returncode == 0, gui.stdout[-3000:] + gui.stderr[-3000:]
+    assert gui.stdout.count('run_all finished with exit code 0') == len(press)
+    for name in REJECT_FILES:
+        assert (tmp_path / 'gui' / name).read_bytes() == (tmp_path / 'headless' / name).read_bytes(), name
+    if extra:
+        status = json.loads((tmp_path / 'gui' / 'run_status.json').read_text())
+        assert status['radtan8_terms'] == 4 and status['holdout']['corners'] > 0
+        assert status['reject']['frames_dropped'] == 1
+
+
+def test_gui_optimize_refused_after_run_all(tmp_path: Path, frames) -> None:
+    """H-G7: after run_all the held-out frames are in the solver, so a manual step must not run."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    extra = ('--holdout-every', '4')
+    headless = _run(dataset, tmp_path / 'headless', grid, ['pinhole'], extra)
+    assert headless.returncode == 0, headless.stdout[-3000:] + headless.stderr[-3000:]
+
+    gui = _run_gui(dataset, tmp_path / 'gui', grid, ['pinhole'],
+                   ('run_all', 'init_opt', 'run_all', 'optimize', 'save_calib'), extra)
+    # The refused optimize is the failed press.
+    assert gui.returncode == 1, gui.stdout[-3000:] + gui.stderr[-3000:]
+    assert 'press init_opt before optimising' in gui.stderr
+    assert _num_points(gui.stdout) == 2 * _num_points(headless.stdout)
+    assert (tmp_path / 'gui' / 'calibration.json').read_bytes() == \
+        (tmp_path / 'headless' / 'calibration.json').read_bytes()
+
+
+@pytest.mark.parametrize('extra', [(), ('--holdout-every', '4')])
+def test_gui_init_opt_starts_a_fresh_problem(tmp_path: Path, frames, extra: tuple[str, ...]) -> None:
+    """H-G7: init_opt replaces the solver's frames instead of adding to them, and ignores run_all options."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    gui = _run_gui(dataset, tmp_path / 'gui', grid, ['pinhole'],
+                   ('run_all', 'init_opt', 'init_opt', 'optimize'), extra)
+    assert gui.returncode == 0, gui.stdout[-3000:] + gui.stderr[-3000:]
+    assert 'press init_opt before optimising' not in gui.stderr
+    before, after = gui.stdout.split('run_all finished with exit code 0')
+    assert _num_points(before)[0] == (9 if extra else 12) * ALL_CORNERS
+    assert _num_points(after) == [12 * ALL_CORNERS]
+
+
+def test_gui_init_opt_frees_the_four_term_preset(tmp_path: Path, frames) -> None:
+    """H-G7: the preset belongs to run_all; a manual solve after init_opt estimates all eight terms."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    gui = _run_gui(dataset, tmp_path / 'gui', grid, ['pinhole-radtan8'],
+                   ('run_all', 'init_opt', 'optimize', 'save_calib'), ('--radtan8-terms', '4'))
+    assert gui.returncode == 0, gui.stdout[-3000:] + gui.stderr[-3000:]
+    (intr,) = _intrinsics(tmp_path / 'gui')
+    assert all(intr[k] != 0.0 for k in ('k3', 'k4', 'k5', 'k6')), intr
+
+
+def test_gui_quit_returns_the_run_all_exit_code(tmp_path: Path, frames) -> None:
+    """H-G7: a failed run_all is visible to a script, and leaves no result behind."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [frames[0][0]])
+    gui = _run_gui(dataset, tmp_path / 'gui', grid, ['pinhole'], ('run_all',))
+    assert gui.returncode == 1, gui.stdout[-3000:] + gui.stderr[-3000:]
+    assert 'run_all finished with exit code 1' in gui.stdout
+    assert not (tmp_path / 'gui' / 'calibration.json').exists()
+
+
+def test_gui_press_bad_use_refused(tmp_path: Path, frames) -> None:
+    """H-G7: an unknown button name is refused before anything runs, and --gui-press needs the GUI."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames[:4]])
+    gui = _run_gui(dataset, tmp_path / 'gui', grid, ['pinhole'], ('run_all', 'run_everything'))
+    assert gui.returncode == 1 and "unknown button 'run_everything'" in gui.stderr
+    assert not (tmp_path / 'gui').exists()
+    proc = _run(dataset, tmp_path / 'out', grid, ['pinhole'], ('--gui-press', 'run_all'))
+    assert proc.returncode == 1 and 'cannot be used with --no-gui' in proc.stderr
+    assert not (tmp_path / 'out').exists()
+
+
+def test_gui_stepwise_buttons_then_run_all(tmp_path: Path, frames) -> None:
+    """H-G7: a scripted press waits for detection, the buttons give a calibration, and run_all accepts their cache."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    headless = _run(dataset, tmp_path / 'headless', grid, ['pinhole'])
+    assert headless.returncode == 0, headless.stdout[-3000:] + headless.stderr[-3000:]
+
+    chain = ('load_dataset', 'detect_corners', 'init_cam_intr', 'init_cam_poses', 'init_cam_extr', 'init_opt',
+             *['optimize'] * 30, 'save_calib')
+    gui = _run_gui(dataset, tmp_path / 'gui', grid, ['pinhole'], chain)
+    assert gui.returncode == 0, gui.stdout[-3000:] + gui.stderr[-3000:]
+    assert 'No corners detected' not in gui.stderr
+    (step,), (ref,) = _intrinsics(tmp_path / 'gui'), _intrinsics(tmp_path / 'headless')
+    assert step['fx'] == pytest.approx(ref['fx'], rel=1e-6)
+
+    again = _run_gui(dataset, tmp_path / 'gui', grid, ['pinhole'], ('run_all',))
+    assert again.returncode == 0, again.stdout[-3000:] + again.stderr[-3000:]
+    for name in REJECT_FILES:
+        assert (tmp_path / 'gui' / name).read_bytes() == (tmp_path / 'headless' / name).read_bytes(), name
+
+
+def test_gui_run_all_keeps_files_when_cache_has_no_stamp(tmp_path: Path, frames) -> None:
+    """H-G7: a refused run_all removes nothing, and init_opt after it reports instead of crashing."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    first = _run(dataset, tmp_path / 'out', grid, ['pinhole'])
+    assert first.returncode == 0, first.stdout[-3000:] + first.stderr[-3000:]
+    saved = (tmp_path / 'out' / 'calibration.json').read_bytes()
+    (tmp_path / 'out' / 'calib-cam_dataset_stamp.txt').unlink()
+
+    gui = _run_gui(dataset, tmp_path / 'out', grid, ['pinhole'], ('run_all', 'init_opt'))
+    assert gui.returncode == 1, gui.stdout[-3000:] + gui.stderr[-3000:]
+    assert 'without a dataset stamp' in gui.stderr and 'nothing to initialise' in gui.stderr
+    assert (tmp_path / 'out' / 'calibration.json').read_bytes() == saved
+
+
+def test_gui_failed_run_all_leaves_nothing_to_save(tmp_path: Path, frames) -> None:
+    """H-G7: after a failed run_all, save_calib, init_opt and compute_vign have no model to work on."""
+    grid = _aprilgrid(tmp_path)
+    blank = np.full_like(frames[0][0], 255)
+    dataset = _mono_dataset(tmp_path, [frames[0][0], frames[1][0], blank, blank])
+    gui = _run_gui(dataset, tmp_path / 'gui', grid, ['pinhole'],
+                   ('run_all', 'save_calib', 'init_opt', 'compute_vign', 'optimize'))
+    assert gui.returncode == 1, gui.stdout[-3000:] + gui.stderr[-3000:]
+    assert 'usable frame(s)' in gui.stderr and 'run_all finished with exit code 1' in gui.stdout
+    assert not (tmp_path / 'gui' / 'calibration.json').exists()
+
+
+def test_gui_save_calib_after_run_all_keeps_stereo_result(tmp_path: Path, many_frames) -> None:
+    """H-G7: the held-out fit moves the extrinsics; save_calib must still write what run_all saved."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _stereo_dataset(tmp_path, many_frames[:12])
+    extra = ('--holdout-every', '4')
+    headless = _run(dataset, tmp_path / 'headless', grid, ['pinhole', 'pinhole'], extra)
+    assert headless.returncode == 0, headless.stdout[-3000:] + headless.stderr[-3000:]
+    gui = _run_gui(dataset, tmp_path / 'gui', grid, ['pinhole', 'pinhole'], ('run_all', 'save_calib'), extra)
+    assert gui.returncode == 0, gui.stdout[-3000:] + gui.stderr[-3000:]
+    assert (tmp_path / 'gui' / 'calibration.json').read_bytes() == \
+        (tmp_path / 'headless' / 'calibration.json').read_bytes()
+
+
+def test_gui_quit_exit_code_reports_a_failed_button(tmp_path: Path, frames) -> None:
+    """H-G7: a stepwise button that cannot do its work gives exit 1, one that can gives 0."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames[:4]])
+    gui = _run_gui(dataset, tmp_path / 'b', grid, ['pinhole'], ('load_dataset', 'init_opt'))
+    assert gui.returncode == 1 and 'nothing to initialise' in gui.stderr
+    ok = _run_gui(dataset, tmp_path / 'c', grid, ['pinhole'], ('load_dataset',))
+    assert ok.returncode == 0, ok.stdout[-3000:] + ok.stderr[-3000:]
+
+
+def test_gui_buttons_report_their_own_failure(tmp_path: Path, frames) -> None:
+    """H-G7: a cache loaded by load_dataset must not make a button that did nothing report success."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    first = _run(dataset, tmp_path / 'out', grid, ['pinhole'])
+    assert first.returncode == 0, first.stdout[-3000:] + first.stderr[-3000:]
+    (tmp_path / 'out' / 'calib-cam_detected_corners.cereal').unlink()
+    for button in ('init_cam_intr', 'init_cam_poses'):
+        gui = _run_gui(dataset, tmp_path / 'out', grid, ['pinhole'], ('load_dataset', button))
+        assert gui.returncode == 1, button + gui.stdout[-2000:] + gui.stderr[-2000:]
+        assert 'No corners detected' in gui.stderr
+
+    vign = _run_gui(dataset, tmp_path / 'out', grid, ['pinhole'], ('load_dataset', 'compute_vign'))
+    assert vign.returncode == 1 and 'compute_vign needs a solved calibration' in vign.stderr
+
+    blank = np.full_like(frames[0][0], 255)
+    empty = _mono_dataset(tmp_path, [blank] * 3, name='blank')
+    none = _run_gui(empty, tmp_path / 'blank_detect', grid, ['pinhole'], ('load_dataset', 'detect_corners'))
+    assert none.returncode == 1, none.stdout[-2000:] + none.stderr[-2000:]
+    gui = _run_gui(empty, tmp_path / 'blank_out', grid, ['pinhole'],
+                   ('load_dataset', 'detect_corners', 'init_cam_intr', 'save_calib'))
+    assert gui.returncode == 1, gui.stdout[-2000:] + gui.stderr[-2000:]
+    assert 'no finite calibration to save' in gui.stderr
+    assert not (tmp_path / 'blank_out' / 'calibration.json').exists()
+
+    fresh = _run_gui(dataset, tmp_path / 'fresh', grid, ['pinhole'], ('load_dataset', 'save_calib', 'compute_vign'),
+                     ('--output-format', 'yaml'))
+    assert fresh.returncode == 1, fresh.stdout[-2000:] + fresh.stderr[-2000:]
+    assert not (tmp_path / 'fresh' / 'calibration.yaml').exists()
+
+
+def test_gui_optimize_needs_init_opt(tmp_path: Path, frames) -> None:
+    """H-G7: optimize without init_opt, or after init_cam_intr replaced the calibration, is refused, not run."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    start = ('load_dataset', 'detect_corners', 'init_cam_intr', 'init_cam_poses')
+    for name, press in (('skipped', (*start, 'optimize')),
+                        ('replaced', (*start, 'init_cam_extr', 'init_opt', 'optimize', 'init_cam_intr', 'optimize'))):
+        gui = _run_gui(dataset, tmp_path / name, grid, ['pinhole'], press)
+        assert gui.returncode == 1, name + gui.stdout[-2000:] + gui.stderr[-2000:]
+        assert gui.stderr.count('press init_opt before optimising') == 1, name
+        assert len(_num_points(gui.stdout)) == (0 if name == 'skipped' else 1), name
+
+
+def test_gui_save_calib_reports_a_failed_write(tmp_path: Path, frames) -> None:
+    """H-G7: save_calib that cannot write exits 1 instead of printing Saved or ending the program."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    first = _run(dataset, tmp_path / 'out', grid, ['pinhole'])
+    assert first.returncode == 0, first.stdout[-3000:] + first.stderr[-3000:]
+
+    # The YAML writer throws when its target cannot be opened; a folder of that name does it.
+    (tmp_path / 'out' / 'calibration.yaml').mkdir()
+    gui = _run_gui(dataset, tmp_path / 'out', grid, ['pinhole'], ('load_dataset', 'save_calib'),
+                   ('--output-format', 'yaml'))
+    assert gui.returncode == 1, gui.stdout[-2000:] + gui.stderr[-2000:]
+    assert 'Cannot write calibration YAML' in gui.stderr
+
+    (tmp_path / 'out' / 'calibration.json').chmod(0o444)
+    gui = _run_gui(dataset, tmp_path / 'out', grid, ['pinhole'], ('load_dataset', 'save_calib'))
+    assert gui.returncode == 1, gui.stdout[-2000:] + gui.stderr[-2000:]
+    assert 'cannot write' in gui.stderr and 'Saved calibration' not in gui.stdout
+
+
+def test_gui_run_all_survives_an_unwritable_folder(tmp_path: Path, frames) -> None:
+    """H-G7: an exception inside run_all, here from the YAML writer, gives exit 1 instead of ending the program."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    out = tmp_path / 'out'
+    first = _run(dataset, out, grid, ['pinhole'])
+    assert first.returncode == 0, first.stdout[-3000:] + first.stderr[-3000:]
+    for name in REJECT_FILES:
+        (out / name).unlink()
+    out.chmod(0o555)   # the caches and the stamp can still be rewritten, new files cannot be made
+    try:
+        gui = _run_gui(dataset, out, grid, ['pinhole'], ('run_all',), ('--output-format', 'yaml'))
+    finally:
+        out.chmod(0o755)
+    assert gui.returncode == 1, gui.stdout[-2000:] + gui.stderr[-2000:]
+    assert 'run_all stopped' in gui.stderr and 'run_all finished with exit code 1' in gui.stdout

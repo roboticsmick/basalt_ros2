@@ -37,26 +37,24 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <CLI/CLI.hpp>
 
+#include <algorithm>
 #include <cmath>
 
-/// @brief Check the options that only work with --no-gui.
+/// @brief Check option values and combinations that CLI11 cannot.
 /// @param no_gui true for a headless run.
 /// @param holdout_every value of --holdout-every.
-/// @param radtan8_terms value of --radtan8-terms.
 /// @param reject_px value of --reject-px.
+/// @param gui_press values of --gui-press.
+/// @param gui_quit value of --gui-quit.
 /// @return false, after printing the reason, when a combination is refused.
 // WHY: called before the dataset is loaded, so a refused run fails at once
 // and never opens a window or creates the result folder.
-static bool headlessOptionsAreValid(bool no_gui, int holdout_every,
-                                    int radtan8_terms, double reject_px) {
-  if (holdout_every == 1 || (holdout_every > 0 && !no_gui)) {
-    std::cerr << "ERROR: --holdout-every needs --no-gui and a value of 0 or "
-                 "at least 2"
-              << std::endl;
-    return false;
-  }
-  if (radtan8_terms == 4 && !no_gui) {
-    std::cerr << "ERROR: --radtan8-terms 4 needs --no-gui" << std::endl;
+static bool runOptionsAreValid(bool no_gui, int holdout_every,
+                               double reject_px,
+                               const std::vector<std::string> &gui_press,
+                               bool gui_quit) {
+  if (holdout_every == 1) {
+    std::cerr << "ERROR: --holdout-every must be 0 or at least 2" << std::endl;
     return false;
   }
   // WHY: CLI11 parses "nan", and NaN passes its range check and every
@@ -66,36 +64,78 @@ static bool headlessOptionsAreValid(bool no_gui, int holdout_every,
               << std::endl;
     return false;
   }
-  if (reject_px > 0 && !no_gui) {
-    std::cerr << "ERROR: --reject-px needs --no-gui" << std::endl;
+  if (no_gui && (!gui_press.empty() || gui_quit)) {
+    std::cerr << "ERROR: --gui-press and --gui-quit cannot be used with "
+                 "--no-gui"
+              << std::endl;
     return false;
+  }
+  const std::vector<std::string> &names = basalt::CamCalib::buttonNames();
+  for (const std::string &name : gui_press) {
+    if (std::find(names.begin(), names.end(), name) == names.end()) {
+      std::cerr << "ERROR: --gui-press: unknown button '" << name << "'"
+                << std::endl;
+      return false;
+    }
   }
   return true;
 }
 
-/// @brief Register the options that only work with --no-gui.
+/// @brief Register the options used by --no-gui and by the run_all button.
 /// @param[out] holdout_every target of --holdout-every.
 /// @param[out] radtan8_terms target of --radtan8-terms.
 /// @param[out] reject_px target of --reject-px.
-static void addHeadlessOptions(CLI::App &app, int &holdout_every,
-                               int &radtan8_terms, double &reject_px) {
+static void addRunOptions(CLI::App &app, int &holdout_every,
+                          int &radtan8_terms, double &reject_px) {
   app.add_option("--holdout-every", holdout_every,
-                 "With --no-gui: keep every n-th frame out of the solve and "
-                 "report its reprojection error separately (0 = off, else >= 2).")
+                 "With --no-gui or run_all: keep every n-th frame out of the "
+                 "solve and report its reprojection error separately "
+                 "(0 = off, else >= 2).")
       ->check(CLI::Range(0, 1000000));
 
   app.add_option("--radtan8-terms", radtan8_terms,
-                 "With --no-gui and pinhole-radtan8: distortion terms to "
-                 "estimate. 8 = k1 k2 p1 p2 k3 k4 k5 k6 (default), "
+                 "With --no-gui or run_all, and pinhole-radtan8: distortion "
+                 "terms to estimate. 8 = k1 k2 p1 p2 k3 k4 k5 k6 (default), "
                  "4 = k1 k2 p1 p2 with k3 to k6 fixed at 0.")
       ->check(CLI::IsMember({4, 8}));
 
   app.add_option("--reject-px", reject_px,
-                 "With --no-gui: after the solve, leave out corners whose "
-                 "reprojection error is above this many pixels at 800 px "
-                 "image height (scaled by height / 800) and refit, up to 6 "
-                 "passes (0 = off).")
+                 "With --no-gui or run_all: after the solve, leave out "
+                 "corners whose reprojection error is above this many pixels "
+                 "at 800 px image height (scaled by height / 800) and refit, "
+                 "up to 6 passes (0 = off).")
       ->check(CLI::Range(0.0, 1000.0));
+}
+
+/// @brief Register the options that script the GUI.
+/// @param[out] gui_press target of --gui-press.
+/// @param[out] gui_quit target of --gui-quit.
+static void addGuiScriptOptions(CLI::App &app,
+                                std::vector<std::string> &gui_press,
+                                bool &gui_quit) {
+  app.add_option("--gui-press", gui_press,
+                 "With the GUI: press these buttons in order at start, for "
+                 "example --gui-press run_all.");
+  app.add_flag("--gui-quit", gui_quit,
+               "With the GUI: exit after --gui-press instead of showing the "
+               "window. Exit 1 if a pressed button failed, else 2 if run_all "
+               "saved but did not converge, else 0.");
+}
+
+/// @brief Run the GUI: scripted button presses first, then the window.
+/// @return with gui_quit the worst exit code of the presses, else 0.
+static int runGui(basalt::CamCalib &cv,
+                  const std::vector<std::string> &gui_press, bool gui_quit) {
+  int worst = 0;
+  for (const std::string &name : gui_press) {
+    worst = basalt::worseExitCode(worst, cv.pressButton(name));
+  }
+  // WHY: only the run_all code was returned, so a script whose stepwise
+  // button failed still exited 0.
+  if (gui_quit) return worst;
+
+  cv.renderingLoop();
+  return 0;
 }
 
 int main(int argc, char **argv) {
@@ -111,6 +151,8 @@ int main(int argc, char **argv) {
   int holdout_every = 0;
   int radtan8_terms = 8;
   double reject_px = 0.0;
+  std::vector<std::string> gui_press;
+  bool gui_quit = false;
   CLI::App app{"Calibrate IMU"};
 
   app.add_option("--dataset-path", dataset_path, "Path to dataset")->required();
@@ -141,7 +183,8 @@ int main(int argc, char **argv) {
                "Exit 0 converged, 1 a stage failed, 2 not converged or "
                "--reject-px did not settle.");
 
-  addHeadlessOptions(app, holdout_every, radtan8_terms, reject_px);
+  addRunOptions(app, holdout_every, radtan8_terms, reject_px);
+  addGuiScriptOptions(app, gui_press, gui_quit);
 
   try {
     app.parse(argc, argv);
@@ -149,8 +192,8 @@ int main(int argc, char **argv) {
     return app.exit(e);
   }
 
-  if (!headlessOptionsAreValid(no_gui, holdout_every, radtan8_terms,
-                               reject_px)) {
+  if (!runOptionsAreValid(no_gui, holdout_every, reject_px, gui_press,
+                          gui_quit)) {
     return 1;
   }
 
@@ -163,13 +206,6 @@ int main(int argc, char **argv) {
   cv.setRadtan8Terms(radtan8_terms);
   cv.setRejectPx(reject_px);
 
-  if (no_gui) {
-    // Upper bound on optimiser iterations; the GUI's opt_until_converge
-    // normally converges in tens.
-    constexpr int MAX_OPT_ITERATIONS = 200;
-    return cv.runHeadless(MAX_OPT_ITERATIONS);
-  }
-
-  cv.renderingLoop();
-  return 0;
+  if (no_gui) return cv.runHeadless(basalt::CamCalib::MAX_OPT_ITERATIONS);
+  return runGui(cv, gui_press, gui_quit);
 }

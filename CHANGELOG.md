@@ -8,8 +8,23 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Added
 
+- `basalt_calibrate` GUI: a `run_all` button runs the whole calibration with the checks, options and output files of `--no-gui`, and leaves the result on screen. `--holdout-every`, `--radtan8-terms 4` and `--reject-px` are accepted without `--no-gui` and take effect in `run_all`. On the GoPro set the three files from `run_all` are byte-identical to the headless ones, with and without options.
+- `basalt_calibrate --gui-press <buttons>` presses GUI buttons in order at start, and `--gui-quit` exits afterwards: 1 if a pressed button failed, else 2 if `run_all` saved but did not converge, else 0. With `PANGOLIN_WINDOW_URI=headless://` this runs the GUI code without a window.
 - `basalt_calibrate --no-gui --reject-px P` rejects outlier corners after the solve and refits. Each pass scores every training corner against the current model, leaves out corners whose error is above `P * image height / 800` pixels, drops a frame that loses more than half its corners or keeps fewer than 15, and stops when the rejected set stops changing or after 6 passes. A rejected corner comes back if a later model fits it. A frame dropped for every camera at its timestamp is scored with the pose it had when it was dropped, so it returns only if the new intrinsics and extrinsics alone bring its corners under the threshold. Held-out frames are never rejected. A run whose rejected set is still changing after the last pass exits with code 2, like a solve that did not converge. With the option on, `per_image_reprojection.csv` gains `num_rejected` and `frame_dropped` columns and `run_status.json` gains a `reject` block; the default, 0, is off and gives byte-identical output to before. On the GoPro radtan8 set with `--holdout-every 5` (110 training frames, 2752 held-out corners) the effect is small and mixed: held-out median 0.654317 px without the option, 0.646809 at 1.0 and 0.640849 at 0.5, while held-out RMS rose from 1.284863 to 1.287637 and 1.289049. It is not recommended for that set; it is meant for data with real outliers.
 - `PosesOptimization::clearAprilgridMeasurements` and `PosesOptimization::erasePose` let a caller replace the measurement set and refit from the current state.
+
+### Changed
+
+- `--holdout-every 1` is refused with "must be 0 or at least 2". The "needs --no-gui" refusals of `--holdout-every`, `--radtan8-terms 4` and `--reject-px` are removed.
+- GUI: `optimize` and `opt_until_converge` are refused until `init_opt` has been pressed since the calibration was last loaded, reset or saved by `run_all`.
+
+### Fixed
+
+- GUI: pressing `init_opt` a second time added every corner to the solver again, so each was counted twice. `init_opt` now starts from an empty measurement set.
+- GUI: `init_opt`, `compute_vign` or `save_calib` with yaml output, pressed before a calibration exists, crashed. They now print an error, and `save_calib` refuses a calibration that is not finite or a result folder it cannot write.
+- GUI: `optimize` pressed without `init_opt`, or after `init_cam_intr` or `load_dataset` replaced the calibration, read unset or freed memory and could crash or exhaust memory. It is now refused with a message.
+- GUI: `detect_corners` wrote the corner cache without `calib-cam_dataset_stamp.txt`, so a later `--no-gui` run in that folder was refused. It now writes the stamp.
+- README: the GUI sequence for camera calibration left out `load_dataset` and `detect_corners`.
 
 ## 2026-12-12
 

@@ -145,6 +145,18 @@ struct CornerRejection {
   bool operator!=(const CornerRejection& o) const { return !(*this == o); }
 };
 
+/// @brief The worse of two exit codes of basalt_calibrate, where 0 is
+/// done, 1 is failed and 2 is saved but not converged.
+/// @param a first exit code, 0, 1 or 2.
+/// @param b second exit code, 0, 1 or 2.
+/// @return 1 when either is 1, else the larger.
+// WHY: a plain maximum ranks 2 above 1, so a script that got "not converged"
+// from one step and a failure from another reported only the first.
+inline int worseExitCode(int a, int b) {
+  if (a == 1 || b == 1) return 1;
+  return a > b ? a : b;
+}
+
 /// @brief Scale a rejection threshold given for an 800 px high image.
 /// @param px_at_800 threshold in pixels at 800 px image height, above 0.
 /// @param image_height height of the calibrated image in pixels, above 0.

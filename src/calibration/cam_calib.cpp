@@ -75,10 +75,10 @@ CamCalib::CamCalib(const std::string &dataset_path,
       show_opt("ui.show_opt", true, false, true),
       show_vign("ui.show_vign", false, false, true),
       show_ids("ui.show_ids", false, false, true),
-      huber_thresh("ui.huber_thresh", 4.0, 0.1, 10.0),
+      huber_thresh("ui.huber_thresh", DEFAULT_HUBER_THRESH, 0.1, 10.0),
       opt_intr("ui.opt_intr", true, false, true),
       opt_until_convg("ui.opt_until_converge", false, false, true),
-      stop_thresh("ui.stop_thresh", 1e-8, 1e-10, 0.01, true) {
+      stop_thresh("ui.stop_thresh", DEFAULT_STOP_THRESH, 1e-10, 0.01, true) {
   if (show_gui) initGui();
 
   if (!fs::exists(cache_path)) {
@@ -129,34 +129,300 @@ void CamCalib::initGui() {
       new pangolin::Plotter(nullptr, -180.0, 180.0, 0.0, 1.0, 0.01f, 0.01f));
   azimuthal_plot_display.AddDisplay(*azimuth_plotter);
 
-  pangolin::Var<std::function<void(void)>> load_dataset(
-      "ui.load_dataset", std::bind(&CamCalib::loadDataset, this));
-
-  pangolin::Var<std::function<void(void)>> detect_corners(
-      "ui.detect_corners", std::bind(&CamCalib::detectCorners, this));
-
-  pangolin::Var<std::function<void(void)>> init_cam_intrinsics(
-      "ui.init_cam_intr", std::bind(&CamCalib::initCamIntrinsics, this));
-
-  pangolin::Var<std::function<void(void)>> init_cam_poses(
-      "ui.init_cam_poses", std::bind(&CamCalib::initCamPoses, this));
-
-  pangolin::Var<std::function<void(void)>> init_cam_extrinsics(
-      "ui.init_cam_extr", std::bind(&CamCalib::initCamExtrinsics, this));
-
-  pangolin::Var<std::function<void(void)>> init_opt(
-      "ui.init_opt", std::bind(&CamCalib::initOptimization, this));
-
-  pangolin::Var<std::function<void(void)>> optimize(
-      "ui.optimize", std::bind(&CamCalib::optimize, this));
-
-  pangolin::Var<std::function<void(void)>> save_calib(
-      "ui.save_calib", std::bind(&CamCalib::saveCalib, this));
-
-  pangolin::Var<std::function<void(void)>> compute_vign(
-      "ui.compute_vign", std::bind(&CamCalib::computeVign, this));
+  const std::vector<std::function<int()>> actions = guiButtons();
+  for (size_t i = 0; i < actions.size(); i++) {
+    const std::function<int()> action = actions[i];
+    pangolin::Var<std::function<void(void)>> var(
+        "ui." + buttonNames()[i], [action]() { (void)action(); });
+  }
 
   setNumCameras(1);
+}
+
+const std::vector<std::string> &CamCalib::buttonNames() {
+  static const std::vector<std::string> names = {
+      "run_all",        "load_dataset",  "detect_corners", "init_cam_intr",
+      "init_cam_poses", "init_cam_extr", "init_opt",       "optimize",
+      "save_calib",     "compute_vign"};
+  return names;
+}
+
+std::vector<std::function<int()>> CamCalib::guiButtons() {
+  const auto status = [](bool ok) { return ok ? 0 : 1; };
+  const auto ready = [this]() {
+    return calibIsUsable() && !calib_init_poses.empty();
+  };
+  std::vector<std::function<int()>> actions = {
+      [this]() { return runAll(); },
+      [this, status]() {
+        solver_ready_ = false;
+        loadDataset();
+        return status(vio_dataset != nullptr);
+      },
+      // NOTE: detection runs on its own thread, so a click reports only
+      // the start; pressButton checks the result after the thread ends.
+      [this, status]() {
+        detectCorners();
+        return status(vio_dataset != nullptr);
+      },
+      // WHY: a calibration or pose cache loaded by load_dataset made these
+      // two report success when the press itself had returned early, so
+      // what each needs is checked before it and what it makes after it.
+      [this, status]() {
+        const bool can_run = hasCorners();
+        solver_ready_ = false;
+        initCamIntrinsics();
+        return status(can_run && calibIsUsable());
+      },
+      [this, status, ready]() {
+        const bool can_run = hasCorners() && calibIsUsable();
+        initCamPoses();
+        return status(can_run && ready());
+      },
+      [this, status]() { return status(initCamExtrinsics()); },
+      [this]() { return guiInitOptimization(); },
+      [this, status, ready]() {
+        const bool can_run = solver_ready_ && ready();
+        optimize();
+        return status(can_run);
+      },
+      [this]() { return guiSaveCalib(); },
+      [this]() { return guiComputeVign(); },
+  };
+  BASALT_ASSERT(actions.size() == buttonNames().size());
+  return actions;
+}
+
+int CamCalib::pressButton(const std::string &name) {
+  const std::vector<std::string> &names = buttonNames();
+  const auto it = std::find(names.begin(), names.end(), name);
+  if (it == names.end()) {
+    std::cerr << "ERROR: unknown button '" << name << "'" << std::endl;
+    return 1;
+  }
+  const int code = guiButtons()[static_cast<size_t>(it - names.begin())]();
+  // WHY: a click returns while corner detection is still running. A scripted
+  // press of the next button then read the corner map half filled, found
+  // "No corners detected" and the script went on.
+  if (processing_thread) {
+    processing_thread->join();
+    processing_thread.reset();
+  }
+  if (name == "detect_corners" && code == 0) return detectedAnyCorner() ? 0 : 1;
+  return code;
+}
+
+bool CamCalib::detectedAnyCorner() const {
+  for (const auto &kv : calib_corners) {
+    if (!kv.second.corner_ids.empty()) return true;
+  }
+  return false;
+}
+
+bool CamCalib::calibIsUsable() const {
+  if (!hasCalib()) return false;
+  for (const auto &cam : calib_opt->calib->intrinsics) {
+    const auto p = cam.getParam();
+    // WHY: inf passes "> 0", so finite is checked on its own.
+    if (!p.allFinite() || !(p[0] > 0 && p[1] > 0)) return false;
+  }
+  for (const auto &T_i_c : calib_opt->calib->T_i_c) {
+    if (!T_i_c.matrix().allFinite()) return false;
+  }
+  return !calib_opt->calib->intrinsics.empty();
+}
+
+int CamCalib::guiSaveCalib() {
+  // WHY: saveCalib checks the solver object only. With no calibration in it
+  // the YAML writer read through a null pointer, and a model with a
+  // non-finite focal length was written as if it were a result.
+  if (!calibIsUsable()) {
+    std::cerr << "ERROR: no finite calibration to save" << std::endl;
+    return 1;
+  }
+  // WHY: saveCalib never checks its stream and the YAML writer throws, so
+  // a result path that cannot be written gave "Saved calibration" with
+  // nothing written, or ended the program from a button.
+  const std::string path = cache_path + "calibration.json";
+  std::ofstream probe(path, std::ios::app);
+  if (!probe) {
+    std::cerr << "ERROR: cannot write " << path << std::endl;
+    return 1;
+  }
+  probe.close();
+  try {
+    saveCalib();
+  } catch (const std::runtime_error &e) {
+    std::cerr << "ERROR: " << e.what() << std::endl;
+    return 1;
+  }
+  return 0;
+}
+
+bool CamCalib::hasCalib() const {
+  return calib_opt && calib_opt->calibInitialized();
+}
+
+bool CamCalib::cacheHasNoStamp() const {
+  const std::string prefix = cache_path + cache_dataset_name;
+  std::error_code ec;
+  const bool has_cache = fs::exists(prefix + "_detected_corners.cereal", ec) ||
+                         fs::exists(prefix + "_init_poses.cereal", ec);
+  return has_cache && !fs::exists(prefix + "_dataset_stamp.txt", ec);
+}
+
+bool CamCalib::writeDatasetStamp() const {
+  const std::string path =
+      cache_path + cache_dataset_name + "_dataset_stamp.txt";
+  std::ofstream os(path);
+  os << datasetStamp();
+  os.close();
+  if (!os) std::cerr << "ERROR: cannot write " << path << std::endl;
+  return static_cast<bool>(os);
+}
+
+int CamCalib::runAll() {
+  BASALT_ASSERT(!blocking_detect_);
+  if (processing_thread) {
+    processing_thread->join();
+    processing_thread.reset();
+  }
+
+  // WHY: runHeadless removes the old result files first and checks the cache
+  // stamp afterwards. In a folder whose cache has no stamp, written by the
+  // buttons of an older version, run_all deleted the saved calibration and
+  // was then refused. Refuse here, before anything is removed.
+  if (cacheHasNoStamp()) {
+    std::cerr << "ERROR: " << cache_path
+              << " holds cached corners or poses without a dataset stamp. "
+                 "Press load_dataset and detect_corners to detect again, or "
+                 "use a fresh --result-path."
+              << std::endl;
+    run_all_exit_code_ = 1;
+    return run_all_exit_code_;
+  }
+
+  // WHY: run_all is the --no-gui run with a window, and its files are compared
+  // with headless ones. A slider left at another value would change the
+  // result without any record of it in run_status.json.
+  if (huber_thresh != DEFAULT_HUBER_THRESH ||
+      stop_thresh != DEFAULT_STOP_THRESH || !opt_intr) {
+    std::cout << "run_all: huber_thresh, stop_thresh and opt_intr set back to "
+                 "their defaults"
+              << std::endl;
+  }
+  huber_thresh = DEFAULT_HUBER_THRESH;
+  stop_thresh = DEFAULT_STOP_THRESH;
+  opt_intr = true;
+  opt_until_convg = false;
+
+  // WHY: the solver keeps its poses and measurements between calls and
+  // initOptimization only adds to them, so without a new solver a second
+  // run_all solves the first run's frames again, held-out ones included.
+  calib_opt.reset();
+  solver_ready_ = false;
+
+  blocking_detect_ = true;
+  try {
+    run_all_exit_code_ = runHeadless(MAX_OPT_ITERATIONS);
+  } catch (const std::exception &e) {
+    // WHY: the YAML writer and the cache readers throw, for example on a
+    // result path that cannot be written. From a button that ended the
+    // program and left blocking_detect_ set.
+    std::cerr << "ERROR: run_all stopped: " << e.what() << std::endl;
+    run_all_exit_code_ = 1;
+  }
+  blocking_detect_ = false;
+  BASALT_ASSERT(run_all_exit_code_ >= 0 && run_all_exit_code_ <= 2);
+
+  finishRunAll();
+  std::cout << "run_all finished with exit code " << run_all_exit_code_
+            << " (0 converged, 1 a stage failed, 2 not converged or "
+               "rejection did not settle)"
+            << std::endl;
+  return run_all_exit_code_;
+}
+
+void CamCalib::finishRunAll() {
+  if (run_all_exit_code_ == 1) {
+    // WHY: a failed run saves nothing, but its half-built model stayed in
+    // the solver, where save_calib wrote it out and init_opt, with no
+    // calibration object yet, crashed. Leave nothing to save or draw.
+    calib_opt.reset();
+    reprojected_corners.clear();
+    reprojected_vignette.clear();
+    return;
+  }
+  // WHY: the held-out pose fit runs after the save and, with more than one
+  // camera, also moves the extrinsics. save_calib then replaced the saved
+  // result with extrinsics fitted on the held-out frames. Put the saved
+  // calibration back; init() repoints the solver at the reloaded object.
+  if (holdout_every_ > 0) {
+    calib_opt->loadCalib(cache_path);
+    calib_opt->init();
+    computeProjections();
+  }
+  BASALT_ASSERT(hasCalib());
+}
+
+bool CamCalib::manualSolveIsLocked() {
+  if (solver_ready_) return false;
+  // WHY: the solver keeps sizes and a pointer to the calibration that only
+  // init_opt sets. A step before init_opt, or after load_dataset or
+  // init_cam_intr replaced the calibration, read unset sizes or freed
+  // memory. After run_all the solver also holds the held-out frames, and a
+  // step with opt_intr on would fit the intrinsics to them.
+  opt_until_convg = false;
+  std::cerr << "ERROR: press init_opt before optimising; the calibration "
+               "was loaded, reset or saved by run_all since the solver was "
+               "last set up"
+            << std::endl;
+  return true;
+}
+
+int CamCalib::guiInitOptimization() {
+  // WHY: initOptimization checks the solver object but not its calibration,
+  // and read through a null calibration when init_opt was pressed after
+  // load_dataset alone, with poses loaded from the cache.
+  if (!hasCalib() || calib_init_poses.empty()) {
+    std::cerr << "ERROR: nothing to initialise. Press init_cam_intr and "
+                 "init_cam_poses first, or run_all."
+              << std::endl;
+    return 1;
+  }
+  // WHY: initOptimization only adds measurements. Pressing init_opt a
+  // second time solved every corner twice, and after run_all the held-out
+  // frames stayed in the problem.
+  calib_opt->clearAprilgridMeasurements();
+  // NOTE: the buttons run the plain solve. --holdout-every,
+  // --radtan8-terms 4 and --reject-px belong to run_all, which scores and
+  // reports what they leave out.
+  for (size_t i = 0; i < calib_opt->calib->intrinsics.size(); i++) {
+    const bool freed = calib_opt->setFixedIntrinsics(i, {});
+    BASALT_ASSERT(freed);
+  }
+  rejection_ = CornerRejection();
+  dropped_poses_.clear();
+
+  const int holdout_every = holdout_every_;
+  holdout_every_ = 0;
+  initOptimization();
+  holdout_every_ = holdout_every;
+  solver_ready_ = true;
+  return 0;
+}
+
+int CamCalib::guiComputeVign() {
+  // WHY: computeVign reads the calibration and the vignette projections
+  // without checking either, and crashed or fitted zero samples.
+  if (!hasCalib() || !vio_dataset || reprojected_vignette.empty()) {
+    std::cerr << "ERROR: no calibration yet; compute_vign needs a solved "
+                 "calibration"
+              << std::endl;
+    return 1;
+  }
+  computeVign();
+  return 0;
 }
 
 void CamCalib::computeVign() {
@@ -281,7 +547,7 @@ void CamCalib::renderingLoop() {
       }
     }
 
-    if (opt_until_convg) {
+    if (opt_until_convg && !manualSolveIsLocked()) {
       bool converged = optimizeWithParam(true);
       if (converged) opt_until_convg = false;
     }
@@ -443,12 +709,15 @@ void CamCalib::detectCorners() {
 
     archive(this->calib_corners);
     archive(this->calib_corners_rejected);
+    // WHY: only runHeadless wrote the stamp, so a cache made by this button
+    // was refused by every later run_all or --no-gui run in the folder.
+    (void)writeDatasetStamp();
 
     std::cout << "Done detecting corners. Saved them here: " << path
               << std::endl;
   }));
 
-  if (!show_gui) {
+  if (!show_gui || blocking_detect_) {
     processing_thread->join();
     processing_thread.reset();
   }
@@ -1127,7 +1396,10 @@ void CamCalib::loadDataset() {
   }
 }
 
-void CamCalib::optimize() { optimizeWithParam(true); }
+void CamCalib::optimize() {
+  if (manualSolveIsLocked()) return;
+  optimizeWithParam(true);
+}
 
 bool CamCalib::optimizeWithParam(bool print_info,
                                  std::map<std::string, double> *stats) {
@@ -1755,7 +2027,7 @@ bool CamCalib::rejectAndRefit(int max_iterations, bool &converged) {
 
 int CamCalib::runHeadless(int max_iterations) {
   BASALT_ASSERT(max_iterations > 0);
-  BASALT_ASSERT(!show_gui);
+  BASALT_ASSERT(!show_gui || blocking_detect_);
 
   constexpr size_t MIN_FRAMES = 2;
 

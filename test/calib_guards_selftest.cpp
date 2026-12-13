@@ -392,6 +392,16 @@ bool rejectPassesStopRule() {
   return check(ok, "reject_passes_stop_rule");
 }
 
+bool exitCodesRankFailureFirst() {
+  using basalt::worseExitCode;
+  const bool ok = worseExitCode(0, 0) == 0 && worseExitCode(0, 2) == 2 &&
+                  worseExitCode(2, 0) == 2 && worseExitCode(2, 1) == 1 &&
+                  worseExitCode(1, 2) == 1 && worseExitCode(0, 1) == 1 &&
+                  worseExitCode(2, 2) == 2 && worseExitCode(1, 0) == 1 &&
+                  worseExitCode(1, 1) == 1;
+  return check(ok, "exit_codes_rank_failure_first");
+}
+
 }  // namespace
 
 int main() {
@@ -405,5 +415,6 @@ int main() {
   if (!rejectRuleSelectsCorners()) return 1;
   if (!rejectRuleDropsFrames()) return 1;
   if (!rejectPassesStopRule()) return 1;
+  if (!exitCodesRankFailureFirst()) return 1;
   return 0;
 }
