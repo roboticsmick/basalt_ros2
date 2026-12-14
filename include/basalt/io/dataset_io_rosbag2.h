@@ -38,6 +38,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <mutex>
 #include <optional>
+#include <set>
+#include <string>
+#include <vector>
 
 #include <basalt/io/dataset_io.h>
 #include <basalt/io/rosbag2_storage_detector.h>
@@ -60,7 +63,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 namespace basalt {
 
 class Rosbag2VioDataset : public VioDataset {
-  size_t num_cams;
+  size_t num_cams = 0;
 
   std::vector<int64_t> image_timestamps;
 
@@ -83,7 +86,7 @@ class Rosbag2VioDataset : public VioDataset {
   std::vector<int64_t> gt_timestamps;  // ordered gt timestamps
   Eigen::aligned_vector<Sophus::SE3d> gt_pose_data;
 
-  int64_t mocap_to_imu_offset_ns;
+  int64_t mocap_to_imu_offset_ns = 0;
 
   std::mutex m;  // Mutex for thread-safe lazy loading
 
@@ -121,7 +124,24 @@ class Rosbag2VioDataset : public VioDataset {
 
 class Rosbag2IO : public DatasetIoInterface {
  public:
-  Rosbag2IO() {}
+  /// @brief Reader for a ROS 2 bag.
+  /// @param cam_topics image topics to read, camera ids in this order;
+  /// empty reads every image topic in alphabetical order.
+  explicit Rosbag2IO(const std::vector<std::string>& cam_topics = {})
+      : wanted_cam_topics_(cam_topics) {}
+
+  /// @brief Choose the image topics to read from those found in a bag.
+  /// @param found image topics in the bag.
+  /// @param wanted topics asked for, in camera order; empty takes all of
+  /// found in alphabetical order.
+  /// @param[out] selected the topics to read, index = camera id.
+  /// @return false, after an error message, when a wanted topic is not an
+  /// image topic of the bag or is given twice.
+  static bool selectCamTopics(const std::set<std::string>& found,
+                              const std::vector<std::string>& wanted,
+                              std::vector<std::string>& selected);
+
+  /// @brief Read the bag; get_data() is null afterwards when it failed.
 
   void read(const std::string& path);
 
@@ -131,6 +151,7 @@ class Rosbag2IO : public DatasetIoInterface {
 
  private:
   std::shared_ptr<Rosbag2VioDataset> data;
+  std::vector<std::string> wanted_cam_topics_;  //!< empty = every image topic
 
   // Helper methods
   rosbag2_storage::StorageOptions createStorageOptions(
@@ -144,7 +165,7 @@ class Rosbag2IO : public DatasetIoInterface {
                       std::string& point_topic);
 
   void indexMessages(rosbag2_cpp::readers::SequentialReader& reader,
-                     const std::set<std::string>& cam_topics,
+                     const std::vector<std::string>& cam_topics,
                      const std::string& imu_topic,
                      const std::string& mocap_topic,
                      const std::string& point_topic);

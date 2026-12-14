@@ -8,8 +8,8 @@
       i_publish_topic: true
       i_board_socket_id: 1  # CAM_B - OV9282 (monochrome)
       i_fps: 20.0
-      i_width: 640
-      i_height: 400
+      i_width: 1280
+      i_height: 800
       i_synced: true
       i_image_transport_type: raw
       r_set_man_exposure: true
@@ -20,8 +20,8 @@
       i_publish_topic: true
       i_board_socket_id: 2  # CAM_C - OV9282 (monochrome)
       i_fps: 20.0
-      i_width: 640
-      i_height: 400
+      i_width: 1280
+      i_height: 800
       i_synced: true
       i_image_transport_type: raw
       r_set_man_exposure: true

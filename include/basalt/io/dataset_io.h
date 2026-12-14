@@ -144,8 +144,17 @@ typedef std::shared_ptr<DatasetIoInterface> DatasetIoInterfacePtr;
 
 class DatasetIoFactory {
  public:
-  static DatasetIoInterfacePtr getDatasetIo(const std::string &dataset_type,
-                                            bool load_mocap_as_gt = false);
+  /// @brief Create the reader for a dataset type.
+  /// @param dataset_type euroc, bag, bag2 (also rosbag2, mcap, db3), uzh or
+  /// kitti; an unknown type aborts when cam_topics is empty.
+  /// @param load_mocap_as_gt EuRoC only: use the mocap poses as ground truth.
+  /// @param cam_topics rosbag2 only: image topics to read, camera ids in
+  /// this order; empty reads every image topic in alphabetical order.
+  /// @return the reader, or nullptr when cam_topics is given for a dataset
+  /// type that has no topics.
+  static DatasetIoInterfacePtr getDatasetIo(
+      const std::string &dataset_type, bool load_mocap_as_gt = false,
+      const std::vector<std::string> &cam_topics = {});
 };
 
 }  // namespace basalt

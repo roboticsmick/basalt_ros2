@@ -50,19 +50,28 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 namespace basalt {
 
 DatasetIoInterfacePtr DatasetIoFactory::getDatasetIo(
-    const std::string &dataset_type, bool load_mocap_as_gt) {
+    const std::string &dataset_type, bool load_mocap_as_gt,
+    const std::vector<std::string> &cam_topics) {
+#ifdef BASALT_USE_ROS2
+  if (dataset_type == "bag2" || dataset_type == "rosbag2" ||
+      dataset_type == "mcap" || dataset_type == "db3") {
+    return DatasetIoInterfacePtr(new Rosbag2IO(cam_topics));
+  }
+#endif
+  // WHY: the other readers have no topics, and ignoring the list would
+  // calibrate every camera while the caller believes it chose one.
+  if (!cam_topics.empty()) {
+    std::cerr << "ERROR: --cam-topics needs a ROS 2 bag (--dataset-type bag2, "
+                 "rosbag2, mcap or db3), not "
+              << dataset_type << std::endl;
+    return nullptr;
+  }
   if (dataset_type == "euroc") {
     return DatasetIoInterfacePtr(new EurocIO(load_mocap_as_gt));
   }
 #ifdef BASALT_USE_ROS1
   else if (dataset_type == "bag" || dataset_type == "rosbag") {
     return DatasetIoInterfacePtr(new RosbagIO);
-  }
-#endif
-#ifdef BASALT_USE_ROS2
-  else if (dataset_type == "bag2" || dataset_type == "rosbag2" ||
-           dataset_type == "mcap" || dataset_type == "db3") {
-    return DatasetIoInterfacePtr(new Rosbag2IO);
   }
 #endif
   else if (dataset_type == "uzh") {

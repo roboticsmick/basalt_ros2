@@ -305,6 +305,40 @@ class SplineOptimization {
   int64_t getSplineMinTimeNs() const { return spline.minTimeNs(); }
   int64_t getSplineMaxTimeNs() const { return spline.maxTimeNs(); }
 
+  /// @brief Start every spline knot at the pose measurement interpolated
+  /// at the knot's time, holding the first and last pose outside them.
+  // WHY: all knots started at the first pose, so the first steps had to
+  // move the whole trajectory. With one camera, or IMU noise set a little
+  // low, those steps were rejected and the solve stalled near 100 px.
+  void setKnotsFromPoses() {
+    BASALT_ASSERT(!pose_measurements.empty());
+    const int num_knots = static_cast<int>(spline.numKnots());
+    size_t j = 0;
+    for (int i = 0; i < num_knots; i++) {
+      // Knot i has its largest weight at this time.
+      const int64_t t_ns = min_time_us + (2 * i - (N - 2)) * dt_ns / 2;
+      while (j + 1 < pose_measurements.size() &&
+             pose_measurements[j + 1].timestamp_ns <= t_ns) {
+        j++;
+      }
+      const PoseData& a = pose_measurements[j];
+      Sophus::SE3d pose = a.data;
+      if (j + 1 < pose_measurements.size() && t_ns > a.timestamp_ns &&
+          pose_measurements[j + 1].timestamp_ns > a.timestamp_ns) {
+        const PoseData& b = pose_measurements[j + 1];
+        const double u = static_cast<double>(t_ns - a.timestamp_ns) /
+                         static_cast<double>(b.timestamp_ns - a.timestamp_ns);
+        const Sophus::SO3d rot =
+            a.data.so3() *
+            Sophus::SO3d::exp(u * (a.data.so3().inverse() * b.data.so3()).log());
+        pose = Sophus::SE3d(rot, a.data.translation() +
+                                     u * (b.data.translation() -
+                                          a.data.translation()));
+      }
+      spline.setKnot(pose, i);
+    }
+  }
+
   void init() {
     int64_t time_interval_us = max_time_us - min_time_us;
 
@@ -312,7 +346,9 @@ class SplineOptimization {
       spline.setStartTimeNs(min_time_us);
       spline.setKnots(pose_measurements.front().data,
                       time_interval_us / dt_ns + N + 1);
+      setKnotsFromPoses();
     }
+    small_cost_steps_ = 0;
 
     recompute_size();
 
@@ -529,6 +565,15 @@ class SplineOptimization {
         num_points = eopt.num_points;
         reprojection_error = eopt.reprojection_error;
 
+        // WHY: max_inc never fell under stop_thresh on real data although
+        // the cost had stopped changing, so every run ended "not
+        // converged". Same rule as the camera stage: two accepted steps in
+        // a row that each lower the cost by under 1e-9 of it.
+        const bool small_drop =
+            f_diff >= 0 && f_diff <= REL_COST_THRESH * lopt.error;
+        small_cost_steps_ = small_drop ? small_cost_steps_ + 1 : 0;
+        if (small_cost_steps_ >= 2) converged = true;
+
         step = true;
       }
       max_iter--;
@@ -537,6 +582,7 @@ class SplineOptimization {
     if (converged && print_info) {
       std::cout << "[CONVERGED]" << std::endl;
     }
+    if (converged) small_cost_steps_ = 0;
 
     return converged;
   }
@@ -545,8 +591,13 @@ class SplineOptimization {
   typename MocapCalibration<Scalar>::Ptr mocap_calib;
   bool mocap_initialized;
 
+  /// Fraction of the cost under which an accepted step counts as small.
+  static constexpr double REL_COST_THRESH = 1e-9;
+
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
  private:
+  int small_cost_steps_ = 0;  //!< accepted small-drop steps in a row
+
   typedef typename Eigen::aligned_deque<PoseData>::const_iterator PoseDataIter;
   typedef typename Eigen::aligned_deque<GyroData>::const_iterator GyroDataIter;
   typedef

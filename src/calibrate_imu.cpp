@@ -33,11 +33,68 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <string>
+#include <vector>
+
 #include <basalt/optimization/spline_optimize.h>
 
 #include <basalt/calibration/cam_imu_calib.h>
 
 #include <CLI/CLI.hpp>
+
+/// @brief Check the IMU noise values and the scripted button names.
+/// @param noise accel noise, gyro noise, accel bias and gyro bias std.
+/// @param gui_press button names given to --gui-press.
+/// @return false, after an error message, when a value cannot be used.
+static bool optionsAreValid(const std::vector<double> &noise,
+                            const std::vector<std::string> &gui_press) {
+  for (const double v : noise) {
+    // WHY: CLI11 parses "nan" and "inf". Zero and inf switch the IMU terms
+    // off or make them infinite without a word, and a NaN weight gets a
+    // step accepted, so each gave a calibration that looked finished.
+    if (!std::isfinite(v) || v <= 0) {
+      std::cerr << "ERROR: the IMU noise and bias std values must be finite "
+                   "and above 0"
+                << std::endl;
+      return false;
+    }
+  }
+  const std::vector<std::string> &names = basalt::CamImuCalib::buttonNames();
+  for (const std::string &name : gui_press) {
+    if (std::find(names.begin(), names.end(), name) == names.end()) {
+      std::cerr << "ERROR: --gui-press: unknown button '" << name << "'"
+                << std::endl;
+      return false;
+    }
+  }
+  return true;
+}
+
+/// @brief Register --cam-topics and the options that script the GUI.
+/// @param app the command line parser to add the options to.
+/// @param[out] cam_topics target of --cam-topics.
+/// @param[out] gui_press target of --gui-press.
+/// @param[out] gui_quit target of --gui-quit.
+static void addScriptOptions(CLI::App &app,
+                             std::vector<std::string> &cam_topics,
+                             std::vector<std::string> &gui_press,
+                             bool &gui_quit) {
+  app.add_option("--cam-topics", cam_topics,
+                 "ROS 2 bag only: image topics to use, camera ids in this "
+                 "order; give the list the camera calibration was made with "
+                 "(default: every image topic, alphabetical).");
+  app.add_option("--gui-press", gui_press,
+                 "Press these buttons in order at start, for example "
+                 "--gui-press load_dataset detect_corners. optimize runs "
+                 "until converged.");
+  app.add_flag("--gui-quit", gui_quit,
+               "Exit after --gui-press instead of showing the window. The "
+               "presses stop at the first that fails: exit 1 if a button "
+               "failed, 2 if optimize did not converge, else 0.");
+}
 
 int main(int argc, char **argv) {
   std::string dataset_path;
@@ -47,9 +104,12 @@ int main(int argc, char **argv) {
   std::string cache_dataset_name = "calib-cam-imu";
   int skip_images = 1;
   std::string output_format = "json";
+  std::vector<std::string> cam_topics;
+  std::vector<std::string> gui_press;
+  bool gui_quit = false;
 
-  double accel_noise_std = 0.016;
-  double gyro_noise_std = 0.000282;
+  double accel_noise_std = 0.02;
+  double gyro_noise_std = 0.0005;
   double accel_bias_std = 0.001;
   double gyro_bias_std = 0.0001;
 
@@ -84,18 +144,33 @@ int main(int argc, char **argv) {
                  "When yaml is chosen both calibration.json and calibration.yaml "
                  "are written — JSON is kept so the result is readable by other tools.");
 
+  addScriptOptions(app, cam_topics, gui_press, gui_quit);
+
   try {
     app.parse(argc, argv);
   } catch (const CLI::ParseError &e) {
     return app.exit(e);
   }
 
+  const std::vector<double> noise = {accel_noise_std, gyro_noise_std,
+                                     accel_bias_std, gyro_bias_std};
+  if (!optionsAreValid(noise, gui_press)) return 1;
+
   const bool save_yaml = (output_format == "yaml");
   basalt::CamImuCalib cv(
       dataset_path, dataset_type, aprilgrid_path, result_path,
-      cache_dataset_name, skip_images,
-      {accel_noise_std, gyro_noise_std, accel_bias_std, gyro_bias_std},
+      cache_dataset_name, skip_images, noise,
       /*show_gui=*/true, save_yaml);
+
+  cv.setCamTopics(cam_topics);
+
+  // WHY: the presses carried on after a failure, so save_calib after a
+  // failed or unconverged optimize overwrote the camera calibration.
+  int code = 0;
+  for (size_t i = 0; i < gui_press.size() && code == 0; i++) {
+    code = cv.pressButton(gui_press[i]);
+  }
+  if (gui_quit) return code;
 
   cv.renderingLoop();
 

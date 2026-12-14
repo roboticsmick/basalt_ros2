@@ -58,6 +58,9 @@ static rclcpp::SerializedMessage createSerializedMessage(
 }
 
 void Rosbag2IO::read(const std::string& path) {
+  // WHY: a read that failed part way left the dataset of this or an earlier
+  // call in place, which callers took for a bag that had been read.
+  data.reset();
   if (!fs::exists(path)) {
     std::cerr << "No dataset found in " << path << std::endl;
     return;
@@ -93,13 +96,23 @@ void Rosbag2IO::read(const std::string& path) {
     reader.open(storage_options, converter_options);
   } catch (const std::exception& e) {
     std::cerr << "Failed to open ROS2 bag: " << e.what() << std::endl;
+    data.reset();
     return;
   }
 
   // Discover topics
-  std::set<std::string> cam_topics;
+  std::set<std::string> found_cam_topics;
   std::string imu_topic, mocap_topic, point_topic;
-  discoverTopics(reader, cam_topics, imu_topic, mocap_topic, point_topic);
+  discoverTopics(reader, found_cam_topics, imu_topic, mocap_topic,
+                 point_topic);
+
+  std::vector<std::string> cam_topics;
+  if (!selectCamTopics(found_cam_topics, wanted_cam_topics_, cam_topics)) {
+    // WHY: callers detect a failed read by a null dataset; an empty one
+    // would pass as a bag with no cameras.
+    data.reset();
+    return;
+  }
 
   std::cout << "imu_topic: " << imu_topic << std::endl;
   std::cout << "mocap_topic: " << mocap_topic << std::endl;
@@ -117,6 +130,32 @@ void Rosbag2IO::read(const std::string& path) {
   std::cout << "Total IMU samples: " << data->accel_data.size() << std::endl;
   std::cout << "Total mocap poses: " << data->gt_timestamps.size()
             << std::endl;
+}
+
+bool Rosbag2IO::selectCamTopics(const std::set<std::string>& found,
+                                const std::vector<std::string>& wanted,
+                                std::vector<std::string>& selected) {
+  selected.clear();
+  if (wanted.empty()) {
+    selected.assign(found.begin(), found.end());
+    return true;
+  }
+  for (const std::string& topic : wanted) {
+    if (found.count(topic) == 0) {
+      std::cerr << "ERROR: --cam-topics: '" << topic
+                << "' is not an image topic of this bag. Image topics:";
+      for (const std::string& f : found) std::cerr << ' ' << f;
+      std::cerr << std::endl;
+      return false;
+    }
+    if (std::find(selected.begin(), selected.end(), topic) != selected.end()) {
+      std::cerr << "ERROR: --cam-topics: '" << topic << "' is given twice"
+                << std::endl;
+      return false;
+    }
+    selected.push_back(topic);
+  }
+  return true;
 }
 
 rosbag2_storage::StorageOptions Rosbag2IO::createStorageOptions(
@@ -186,7 +225,7 @@ void Rosbag2IO::discoverTopics(rosbag2_cpp::readers::SequentialReader& reader,
 }
 
 void Rosbag2IO::indexMessages(rosbag2_cpp::readers::SequentialReader& reader,
-                              const std::set<std::string>& cam_topics,
+                              const std::vector<std::string>& cam_topics,
                               const std::string& imu_topic,
                               const std::string& mocap_topic,
                               const std::string& point_topic) {
@@ -236,7 +275,7 @@ void Rosbag2IO::indexMessages(rosbag2_cpp::readers::SequentialReader& reader,
     const std::string& topic = bag_message->topic_name;
 
     // Process camera images (lazy load - store serialized message)
-    if (cam_topics.find(topic) != cam_topics.end()) {
+    if (topic_to_id.count(topic) != 0) {
       // Deserialize header to get timestamp
       auto serialized_msg = createSerializedMessage(bag_message->serialized_data);
       auto img_msg =

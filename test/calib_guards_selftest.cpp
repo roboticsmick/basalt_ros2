@@ -19,6 +19,7 @@
 
 #include <basalt/calibration/calibration_helper.h>
 #include <basalt/optimization/poses_optimize.h>
+#include <basalt/optimization/spline_optimize.h>
 #include <basalt/serialization/headers_serialization.h>
 
 namespace {
@@ -402,6 +403,28 @@ bool exitCodesRankFailureFirst() {
   return check(ok, "exit_codes_rank_failure_first");
 }
 
+// Regression for H-G4f: every spline knot started at the first pose, and
+// the camera-IMU solve of one camera stalled near 100 px.
+bool splineKnotsFollowPoses() {
+  basalt::SplineOptimization<5, double> opt;
+  opt.calib.reset(new basalt::Calibration<double>);
+  const int64_t end_ns = 1000000000;
+  const Sophus::SE3d first;
+  const Sophus::SE3d last(Sophus::SO3d::rotZ(0.5), Eigen::Vector3d(1, 0, 0));
+  opt.addPoseMeasurement(0, first);
+  opt.addPoseMeasurement(end_ns, last);
+  opt.init();
+
+  const Sophus::SE3d mid = opt.getT_w_i(end_ns / 2);
+  const Sophus::SE3d start = opt.getT_w_i(end_ns / 100);
+  const bool ok =
+      std::abs(mid.translation().x() - 0.5) < 1e-3 &&
+      std::abs(mid.so3().log().z() - 0.25) < 1e-3 &&
+      std::abs(start.translation().x() - 0.01) < 1e-3 &&
+      std::abs(opt.getT_w_i(end_ns * 9 / 10).translation().x() - 0.9) < 1e-3;
+  return check(ok, "spline_knots_follow_poses");
+}
+
 }  // namespace
 
 int main() {
@@ -416,5 +439,6 @@ int main() {
   if (!rejectRuleDropsFrames()) return 1;
   if (!rejectPassesStopRule()) return 1;
   if (!exitCodesRankFailureFirst()) return 1;
+  if (!splineKnotsFollowPoses()) return 1;
   return 0;
 }

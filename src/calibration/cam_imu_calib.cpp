@@ -36,7 +36,11 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/calibration/cam_imu_calib.h>
 #include <basalt/calibration/calib_yaml_io.h>
 
+#include <basalt/utils/filesystem.h>
 #include <basalt/utils/system_utils.h>
+
+#include <sstream>
+#include <system_error>
 
 #include <basalt/serialization/headers_serialization.h>
 
@@ -141,6 +145,69 @@ void CamImuCalib::initGui() {
   setNumCameras(1);
 }
 
+const std::vector<std::string> &CamImuCalib::buttonNames() {
+  static const std::vector<std::string> names = {
+      "load_dataset", "detect_corners", "init_cam_poses",
+      "init_cam_imu", "init_opt",       "optimize",
+      "init_mocap",   "save_calib",     "save_mocap_calib"};
+  return names;
+}
+
+int CamImuCalib::pressButton(const std::string &name) {
+  const std::vector<std::function<void()>> actions = {
+      [this]() { loadDataset(); },     [this]() { detectCorners(); },
+      [this]() { initCamPoses(); },    [this]() { initCamImuTransform(); },
+      [this]() { initOptimization(); }, []() {},
+      [this]() { initMocap(); },       [this]() { saveCalib(); },
+      [this]() { saveMocapCalib(); }};
+  const std::vector<std::string> &names = buttonNames();
+  BASALT_ASSERT(actions.size() == names.size());
+  const auto it = std::find(names.begin(), names.end(), name);
+  if (it == names.end()) {
+    std::cerr << "ERROR: unknown button '" << name << "'" << std::endl;
+    return 1;
+  }
+  if (name != "load_dataset" && !datasetReady()) return 1;
+  if (name == "optimize") return optimizeToConvergence();
+
+  action_ok_ = false;
+  actions[static_cast<size_t>(it - names.begin())]();
+  // WHY: detect_corners returns while its thread is still filling the
+  // corner map, so the next scripted press would read it half filled.
+  if (processing_thread) {
+    processing_thread->join();
+    processing_thread.reset();
+  }
+  if (!action_ok_) {
+    std::cerr << "ERROR: " << name << " did not finish" << std::endl;
+  }
+  return action_ok_ ? 0 : 1;
+}
+
+bool CamImuCalib::datasetReady() const {
+  if (vio_dataset) return true;
+  std::cerr << "ERROR: no dataset loaded. Press load_dataset first."
+            << std::endl;
+  return false;
+}
+
+int CamImuCalib::optimizeToConvergence() {
+  // WHY: optimizeWithParam reports "converged" when there is nothing to
+  // optimise, which a script would take for a finished calibration.
+  if (!calib_opt || !calib_opt->calibInitialized() ||
+      !calib_opt->initialized()) {
+    std::cerr << "ERROR: optimisation not set up. Press init_opt first."
+              << std::endl;
+    return 1;
+  }
+  for (int i = 0; i < MAX_OPT_ITERATIONS; i++) {
+    if (optimizeWithParam(true)) return 0;
+  }
+  std::cerr << "WARNING: optimize did not converge in " << MAX_OPT_ITERATIONS
+            << " iterations" << std::endl;
+  return 2;
+}
+
 void CamImuCalib::setNumCameras(size_t n) {
   while (img_view.size() < n && show_gui) {
     std::shared_ptr<pangolin::ImageView> iv(new pangolin::ImageView);
@@ -237,28 +304,67 @@ void CamImuCalib::computeProjections() {
 }
 
 void CamImuCalib::detectCorners() {
+  if (!datasetReady()) return;
   if (processing_thread) {
     processing_thread->join();
     processing_thread.reset();
   }
 
-  processing_thread.reset(new std::thread([this]() {
+  // WHY: the poses in memory and on disk belong to the corners being
+  // replaced, and the stamp must never describe a cache that is half
+  // written. Done here, not in the thread, because the GUI thread reads
+  // the pose map while detection runs.
+  const std::string prefix = cache_path + cache_dataset_name;
+  std::error_code ec;
+  fs::remove(prefix + "_dataset_stamp.txt", ec);
+  if (!ec) fs::remove(prefix + "_init_poses.cereal", ec);
+  if (ec) {
+    std::cerr << "ERROR: cannot remove the old cache files in " << cache_path
+              << ": " << ec.message() << std::endl;
+    return;
+  }
+  calib_init_poses.clear();
+
+  processing_thread.reset(new std::thread([this, prefix]() {
     std::cout << "Started detecting corners" << std::endl;
 
     CalibHelper::detectCorners(this->vio_dataset, this->april_grid,
                                this->calib_corners,
                                this->calib_corners_rejected);
 
-    std::string path =
-        cache_path + cache_dataset_name + "_detected_corners.cereal";
-    std::ofstream os(path, std::ios::binary);
-    cereal::BinaryOutputArchive archive(os);
-
-    archive(this->calib_corners);
-    archive(this->calib_corners_rejected);
+    const std::string path = prefix + "_detected_corners.cereal";
+    bool written = false;
+    // WHY: cereal throws when a write comes up short, and an exception
+    // that leaves a thread ends the program.
+    try {
+      std::ofstream os(path, std::ios::binary);
+      if (os.good()) {
+        cereal::BinaryOutputArchive archive(os);
+        archive(this->calib_corners);
+        archive(this->calib_corners_rejected);
+      }
+      os.close();
+      written = !os.fail();
+    } catch (const std::exception &) {
+      written = false;
+    }
+    if (written) {
+      std::ofstream stamp(prefix + "_dataset_stamp.txt");
+      stamp << datasetStamp();
+      stamp.close();
+      written = !stamp.fail();
+    }
+    if (!written) {
+      std::cerr << "ERROR: cannot write the corner cache or its stamp in "
+                << cache_path << std::endl;
+      return;
+    }
 
     std::cout << "Done detecting corners. Saved them here: " << path
               << std::endl;
+    for (const auto &kv : this->calib_corners) {
+      if (!kv.second.corner_ids.empty()) action_ok_ = true;
+    }
   }));
 
   if (!show_gui) {
@@ -301,6 +407,7 @@ void CamImuCalib::initCamPoses() {
 
     std::cout << "Done initial camera pose computation. Saved them here: "
               << path << std::endl;
+    action_ok_ = !calib_init_poses.empty();
   };
 }
 
@@ -316,6 +423,7 @@ void CamImuCalib::initCamImuTransform() {
     std::cerr << "Initialize camera poses first!" << std::endl;
     return;
   }
+  if (!datasetReady()) return;
 
   std::vector<int64_t> timestamps_cam;
   Eigen::aligned_vector<Eigen::Vector3d> rot_vel_cam;
@@ -423,6 +531,7 @@ void CamImuCalib::initCamImuTransform() {
     std::cout << "T_i_c" << j << ":\n"
               << calib_opt->getCamT_i_c(j).matrix() << std::endl;
   }
+  action_ok_ = true;
 }
 
 void CamImuCalib::initOptimization() {
@@ -432,6 +541,7 @@ void CamImuCalib::initOptimization() {
               << std::endl;
     return;
   }
+  if (!datasetReady()) return;
 
   calib_opt->setAprilgridCorners3d(april_grid.aprilgrid_corner_pos_3d);
 
@@ -526,6 +636,7 @@ void CamImuCalib::initOptimization() {
   recomputeDataLog();
 
   std::cout << "Initialized optimization." << std::endl;
+  action_ok_ = true;
 }
 
 void CamImuCalib::initMocap() {
@@ -533,6 +644,7 @@ void CamImuCalib::initMocap() {
     std::cerr << "Initalize optimization first!" << std::endl;
     return;
   }
+  if (!datasetReady()) return;
 
   if (vio_dataset->get_gt_timestamps().empty()) {
     std::cerr << "The dataset contains no Mocap data!" << std::endl;
@@ -634,80 +746,161 @@ void CamImuCalib::initMocap() {
   calib_opt->mocap_initialized = true;
 
   recomputeDataLog();
+  action_ok_ = true;
+}
+
+VioDatasetPtr CamImuCalib::readDataset() const {
+  basalt::DatasetIoInterfacePtr dataset_io =
+      basalt::DatasetIoFactory::getDatasetIo(dataset_type, false, cam_topics_);
+  VioDatasetPtr dataset;
+  if (dataset_io) {
+    dataset_io->read(dataset_path);
+    dataset = dataset_io->get_data();
+  }
+  // WHY: a failed read was dereferenced and ended the program, and a dataset
+  // without images made the frame slider and the plots read element 0 of an
+  // empty list.
+  if (!dataset || dataset->get_image_timestamps().empty()) {
+    std::cerr << "ERROR: dataset could not be read or has no images"
+              << std::endl;
+    return nullptr;
+  }
+  if (skip_images > 1) {
+    std::vector<int64_t> kept;
+    for (size_t i = 0; i < dataset->get_image_timestamps().size(); i++) {
+      if (i % skip_images == 0) {
+        kept.push_back(dataset->get_image_timestamps()[i]);
+      }
+    }
+    dataset->get_image_timestamps() = kept;
+  }
+  return dataset;
+}
+
+std::shared_ptr<SplineOptimization<5, double>> CamImuCalib::loadCalibFor(
+    size_t num_cams) const {
+  std::shared_ptr<SplineOptimization<5, double>> opt(
+      new SplineOptimization<5, double>);
+  opt->loadCalib(cache_path);
+  // WHY: without calibration.json the noise values were written through a
+  // null calibration.
+  if (!opt->calibInitialized()) return nullptr;
+
+  // WHY: a bag with more cameras than calibration.json (a stereo bag and a
+  // one-camera result, --cam-topics left out) read past T_i_c in the solver.
+  if (opt->calib->intrinsics.size() != num_cams ||
+      opt->calib->T_i_c.size() != num_cams) {
+    std::cerr << "ERROR: dataset has " << num_cams << " camera(s) but "
+              << cache_path << "calibration.json has "
+              << opt->calib->intrinsics.size() << " intrinsics and "
+              << opt->calib->T_i_c.size()
+              << " extrinsics. Use --cam-topics to choose the cameras of a "
+                 "bag."
+              << std::endl;
+    return nullptr;
+  }
+  opt->calib->accel_noise_std.setConstant(imu_noise[0]);
+  opt->calib->gyro_noise_std.setConstant(imu_noise[1]);
+  opt->calib->accel_bias_std.setConstant(imu_noise[2]);
+  opt->calib->gyro_bias_std.setConstant(imu_noise[3]);
+  return opt;
+}
+
+std::string CamImuCalib::datasetStamp() const {
+  BASALT_ASSERT(vio_dataset);
+  BASALT_ASSERT(!vio_dataset->get_image_timestamps().empty());
+  std::error_code ec;
+  std::ostringstream os;
+  os << "dataset_path=" << fs::weakly_canonical(dataset_path, ec).string()
+     << '\n'
+     << "dataset_type=" << dataset_type << '\n'
+     << "num_cams=" << vio_dataset->get_num_cams() << '\n'
+     << "num_frames=" << vio_dataset->get_image_timestamps().size() << '\n'
+     << "first_frame_ns=" << vio_dataset->get_image_timestamps().front()
+     << '\n'
+     << "last_frame_ns=" << vio_dataset->get_image_timestamps().back() << '\n'
+     << "skip_images=" << skip_images << '\n'
+     << "aprilgrid=" << april_grid.getTagCols() << 'x'
+     << april_grid.getTagRows() << ','
+     << april_grid.aprilgrid_corner_pos_3d.back()[0] << ','
+     << april_grid.aprilgrid_corner_pos_3d.back()[1] << '\n'
+     << "cam_topics=";
+  for (const std::string &topic : cam_topics_) os << topic << ' ';
+  os << '\n';
+  return os.str();
+}
+
+void CamImuCalib::loadCaches() {
+  const std::string prefix = cache_path + cache_dataset_name;
+  std::ifstream stamp_file(prefix + "_dataset_stamp.txt");
+  std::stringstream stamp;
+  stamp << stamp_file.rdbuf();
+  // WHY: two topics of one bag have the same camera and frame counts, so
+  // the corners of one camera were solved against the intrinsics of
+  // another, with no error. A cache is used only with this dataset's stamp.
+  if (!stamp_file.good() || stamp.str() != datasetStamp()) {
+    std::cout << "No corner or pose cache for this dataset and these camera "
+                 "topics in "
+              << cache_path << ". Press detect_corners." << std::endl;
+    return;
+  }
+  // WHY: a truncated cache made cereal throw and ended the program.
+  try {
+    std::ifstream corners(prefix + "_detected_corners.cereal",
+                          std::ios::binary);
+    if (corners.good()) {
+      cereal::BinaryInputArchive archive(corners);
+      archive(calib_corners);
+      archive(calib_corners_rejected);
+      std::cout << "Loaded detected corners from: " << prefix
+                << "_detected_corners.cereal" << std::endl;
+    }
+    std::ifstream poses(prefix + "_init_poses.cereal", std::ios::binary);
+    if (poses.good()) {
+      cereal::BinaryInputArchive archive(poses);
+      archive(calib_init_poses);
+      std::cout << "Loaded initial poses from: " << prefix
+                << "_init_poses.cereal" << std::endl;
+    }
+  } catch (const std::exception &e) {
+    std::cerr << "ERROR: cache in " << cache_path << " cannot be read ("
+              << e.what() << "). Press detect_corners." << std::endl;
+    calib_corners.clear();
+    calib_corners_rejected.clear();
+    calib_init_poses.clear();
+  }
 }
 
 void CamImuCalib::loadDataset() {
-  basalt::DatasetIoInterfacePtr dataset_io =
-      basalt::DatasetIoFactory::getDatasetIo(dataset_type);
-
-  dataset_io->read(dataset_path);
-
-  vio_dataset = dataset_io->get_data();
-  setNumCameras(vio_dataset->get_num_cams());
-
-  if (skip_images > 1) {
-    std::vector<int64_t> new_image_timestamps;
-    for (size_t i = 0; i < vio_dataset->get_image_timestamps().size(); i++) {
-      if (i % skip_images == 0)
-        new_image_timestamps.push_back(vio_dataset->get_image_timestamps()[i]);
-    }
-
-    vio_dataset->get_image_timestamps() = new_image_timestamps;
+  // WHY: a refused load kept the caches and the solver of the load before
+  // it, so a later click solved or drew them without a dataset. A second
+  // load also replaced the calibration under a solver whose spline still
+  // pointed at the old one. The dataset, caches and solver of an earlier
+  // load go first; plots and images of it stay on screen until the next
+  // successful load.
+  // Detection reads the dataset and fills the corner maps on its own thread.
+  if (processing_thread) {
+    processing_thread->join();
+    processing_thread.reset();
   }
-
-  // load detected corners if they exist
-  {
-    std::string path =
-        cache_path + cache_dataset_name + "_detected_corners.cereal";
-
-    std::ifstream is(path, std::ios::binary);
-
-    if (is.good()) {
-      cereal::BinaryInputArchive archive(is);
-
-      calib_corners.clear();
-      calib_corners_rejected.clear();
-      archive(calib_corners);
-      archive(calib_corners_rejected);
-
-      std::cout << "Loaded detected corners from: " << path << std::endl;
-    } else {
-      std::cout << "No pre-processed detected corners found" << std::endl;
-    }
-  }
-
-  // load initial poses if they exist
-  {
-    std::string path = cache_path + cache_dataset_name + "_init_poses.cereal";
-
-    std::ifstream is(path, std::ios::binary);
-
-    if (is.good()) {
-      cereal::BinaryInputArchive archive(is);
-
-      calib_init_poses.clear();
-      archive(calib_init_poses);
-
-      std::cout << "Loaded initial poses from: " << path << std::endl;
-    } else {
-      std::cout << "No pre-processed initial poses found" << std::endl;
-    }
-  }
-
-  // load calibration if exist
-  {
-    if (!calib_opt) calib_opt.reset(new SplineOptimization<5, double>);
-
-    calib_opt->loadCalib(cache_path);
-
-    calib_opt->calib->accel_noise_std.setConstant(imu_noise[0]);
-    calib_opt->calib->gyro_noise_std.setConstant(imu_noise[1]);
-    calib_opt->calib->accel_bias_std.setConstant(imu_noise[2]);
-    calib_opt->calib->gyro_bias_std.setConstant(imu_noise[3]);
-  }
-  calib_opt->resetMocapCalib();
-
+  vio_dataset.reset();
+  calib_opt.reset();
+  calib_corners.clear();
+  calib_corners_rejected.clear();
+  calib_init_poses.clear();
   reprojected_corners.clear();
+
+  const VioDatasetPtr dataset = readDataset();
+  if (!dataset) return;
+  const std::shared_ptr<SplineOptimization<5, double>> opt =
+      loadCalibFor(dataset->get_num_cams());
+  if (!opt) return;
+
+  vio_dataset = dataset;
+  calib_opt = opt;
+  calib_opt->resetMocapCalib();
+  setNumCameras(vio_dataset->get_num_cams());
+  loadCaches();
 
   if (show_gui) {
     show_frame = 0;
@@ -719,6 +912,7 @@ void CamImuCalib::loadDataset() {
     recomputeDataLog();
     drawPlots();
   }
+  action_ok_ = true;
 }
 
 void CamImuCalib::optimize() { optimizeWithParam(true); }
@@ -729,6 +923,7 @@ bool CamImuCalib::optimizeWithParam(bool print_info,
     std::cerr << "Initalize optimization first!" << std::endl;
     return true;
   }
+  if (!datasetReady()) return true;
 
   bool converged = true;
 
@@ -846,16 +1041,18 @@ void CamImuCalib::saveCalib() {
       saveCalibToYAML(yaml_path, *calib_opt->calib);
       std::cout << "Saved calibration in " << yaml_path << std::endl;
     }
+    action_ok_ = true;
   }
 }
 
 void CamImuCalib::saveMocapCalib() {
-  if (calib_opt) {
+  if (datasetReady() && calib_opt) {
     calib_opt->saveMocapCalib(cache_path,
                               vio_dataset->get_mocap_to_imu_offset_ns());
 
     std::cout << "Saved Mocap calibration in " << cache_path
               << "mocap_calibration.json" << std::endl;
+    action_ok_ = true;
   }
 }
 

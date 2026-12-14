@@ -4,6 +4,33 @@ All notable changes to `basalt_ros2`. Format follows Added / Changed / Fixed, ne
 
 This file tracks shipped changes. Planning and review detail lives in `dev/notes/`.
 
+## 2026-12-14
+
+### Added
+
+- `scripts/generate_aprilgrid_image.py` renders a Kalibr-layout AprilGrid as a pixel-exact PNG for display on a monitor, reading the tag codes from the detector's own header. Checked by calibrating 40 synthetic views with `basalt_calibrate --no-gui`: 5652 of 5760 corners found, fx 450.31 against a true 450, mean reprojection 0.26 px.
+- `--cam-topics <topics>` in `basalt_calibrate` and `basalt_calibrate_imu` chooses the image topics of a ROS 2 bag, and the order given sets the camera ids. One topic of a stereo bag gives a single-camera calibration. A topic that is not an image topic of the bag, a topic given twice, or the option with a dataset type other than a ROS 2 bag is refused: `basalt_calibrate` exits 1, and `basalt_calibrate_imu` fails at `load_dataset`.
+- `basalt_calibrate_imu --gui-press <buttons>` presses GUI buttons in order at start and waits for each, and `--gui-quit` exits afterwards. An unknown button name exits 1 before anything runs, and the presses stop at the first that fails: exit 1 if a button failed, 2 if `optimize` did not converge in 200 iterations, else 0.
+- `DatasetIoFactory::getDatasetIo` takes the topic list, `Rosbag2IO::selectCamTopics` applies it, and `CamCalib::setCamTopics` and `CamImuCalib::setCamTopics` pass it on.
+
+### Changed
+
+- `basalt_calibrate_imu` default IMU noise is now the BNO086 values, `--accel-noise-std 0.02` and `--gyro-noise-std 0.0005`, in place of the BMI160 values 0.016 and 0.000282.
+- `README.md` gains the steps for a single camera, then a single camera plus IMU, from a ROS 2 bag.
+- The dataset stamp gains a `cam_topics=` line when `--cam-topics` is given, so the corner cache of one topic is refused for another. Without the option the stamp is unchanged and older caches stay valid.
+
+### Fixed
+
+- `basalt_calibrate_imu`: `load_dataset` on a dataset that cannot be read or has no images, or without `calibration.json` in the result folder, crashed. It now prints an error and loads nothing; the dataset, caches and solver of an earlier load are dropped first.
+- `basalt_calibrate_imu`: a second `load_dataset` replaced the calibration under a solver that still pointed at the old one, so `optimize` read freed memory. Each load now starts a new solver, and `optimize` needs `init_opt` again.
+- `basalt_calibrate_imu`: the corner and pose caches carried no record of their dataset, so the caches of one camera topic or bag were solved with the calibration of another. `detect_corners` now writes `calib-cam-imu_dataset_stamp.txt`, and `load_dataset` uses a cache only with a matching stamp. A cache without a stamp, from an older version, is ignored; press `detect_corners` again. A truncated cache is reported and ignored.
+- `basalt_calibrate_imu`: IMU noise and bias values of 0, below 0, NaN or inf were accepted and gave a calibration with the IMU terms switched off or infinite. They are refused with exit 1.
+- ROS 2 bag reader: a bag that could not be opened still returned a dataset with an unset camera count. It now returns none.
+- `basalt_calibrate_imu`: a bag with a camera count other than `calibration.json` was loaded and the solver read past the extrinsics. `load_dataset` now refuses it, and checks the number of extrinsics as well as intrinsics.
+- `basalt_calibrate_imu`: the camera-IMU solve started every spline knot at the first camera pose. With one camera, or with the default IMU noise on a stereo bag, the first steps were rejected and the solve stalled near 100 px mean reprojection. The knots now start from the camera poses interpolated at each knot's time.
+- `basalt_calibrate_imu`: `optimize` never reported convergence on real data, because the largest increment stayed above `stop_thresh` after the cost had stopped changing. It now also stops after two accepted steps in a row that each lower the cost by less than 1e-9 of it, the rule the camera stage uses.
+- `basalt_calibrate_imu`: `detect_corners` pressed before a dataset was loaded crashed. It now prints an error, as the other buttons do.
+
 ## 2026-12-13
 
 ### Added

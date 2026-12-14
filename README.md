@@ -312,10 +312,48 @@ python3 scripts/export_mono_intrinsics.py --result <result folder> --dataset <da
 | `basalt_calibrate --reject-px` | 0, or a number up to 1000 | 0 | With `--no-gui` or `run_all`. After the solve, leaves out corners whose reprojection error is above this many pixels at 800 px image height (scaled by image height / 800), drops a frame that loses more than half its corners or keeps fewer than 15, and refits, for up to 6 passes or until the rejected set stops changing. Held-out frames are never rejected. Each refit can take up to 200 iterations. Exit 2 if the rejected set is still changing after the last pass. Adds `num_rejected` and `frame_dropped` columns to the CSV and a `reject` block to `run_status.json`; with the option on, the `train` block covers kept corners only. 0 is off. |
 | `basalt_calibrate --gui-press` | Button names: `run_all`, `load_dataset`, `detect_corners`, `init_cam_intr`, `init_cam_poses`, `init_cam_extr`, `init_opt`, `optimize`, `save_calib`, `compute_vign` | None | With the GUI, presses these buttons in order at start, for example `--gui-press run_all`. An unknown name exits 1 before anything runs. Each press waits for corner detection to end. Refused with `--no-gui`. |
 | `basalt_calibrate --gui-quit` | Flag | Off | With the GUI, exits after `--gui-press` instead of showing the window. The presses carry on after one fails. Exit 1 if a pressed button could not do its work, else 2 if `run_all` saved but did not converge, else 0. With `PANGOLIN_WINDOW_URI=headless://` in the environment no window appears, which is how the tests run the GUI. |
+| `basalt_calibrate --cam-topics` | Image topics of a ROS 2 bag | Every image topic, alphabetical | ROS 2 bags only, with or without the GUI. Calibrates only these topics; the order given sets the camera ids, so `--cam-types` follows the same order. One topic of a stereo bag gives a single-camera calibration. A topic that is not an image topic of the bag, a topic given twice, or the option with another dataset type exits 1. The dataset stamp records the list, so a corner cache made for other topics is refused. |
+| `basalt_calibrate_imu --cam-topics` | Image topics of a ROS 2 bag | Every image topic, alphabetical | Give the list the camera calibration in the result folder was made with. A bag whose camera count differs from `calibration.json` is refused at `load_dataset`. |
+| `basalt_calibrate_imu --gui-press` | Button names: `load_dataset`, `detect_corners`, `init_cam_poses`, `init_cam_imu`, `init_opt`, `optimize`, `init_mocap`, `save_calib`, `save_mocap_calib` | None | Presses these buttons in order at start and waits for each. An unknown name exits 1 before anything runs. Every button except `load_dataset` is refused until a dataset is loaded. `optimize` repeats until the solver converges, at most 200 iterations, with the panel's default options. |
+| `basalt_calibrate_imu --gui-quit` | Flag | Off | Exits after `--gui-press` instead of showing the window. The presses stop at the first that fails, so `save_calib` never follows a failed step. Exit 1 if a button could not do its work, 2 if `optimize` did not converge, else 0. With `PANGOLIN_WINDOW_URI=headless://` nothing appears on the desktop. |
 | `--cam-types` | `pinhole`, `pinhole-radtan8`, `kb4`, `ds`, `eucm`, `ucm` | Required | One model per camera. For in-camera dewarped images (GoPro Linear) use `pinhole-radtan8` or `pinhole`; `kb4` starts as a fisheye and drops most frames. |
 
 - Peak memory is about 15 GB when detecting corners on 27 MP images with 8 threads; downscale on smaller machines.
 - `--no-gui` also works for the stereo and multi-camera runs above.
+
+#### Single camera, then single camera plus IMU, from a ROS 2 bag
+
+Calibrates one camera and its IMU from a bag recorded as in section 2.3. The bag may hold more cameras; `--cam-topics` picks the one to use. Run both steps with the same bag, the same `--cam-topics` and the same `--result-path`.
+
+**1. Calibrate the camera.** Writes `calibration.json`, `per_image_reprojection.csv` and `run_status.json`. Exit 0 means converged.
+
+```bash
+cd $DEV_HOME/ros2_ws/build/basalt_ros2
+./basalt_calibrate --no-gui --dataset-path <bag folder> --dataset-type bag2 --aprilgrid <aprilgrid.json> --result-path <result folder> --cam-types pinhole-radtan8 --cam-topics <image topic>
+```
+
+To use the GUI, leave out `--no-gui` and press `run_all`.
+
+**2. Calibrate the camera to the IMU.** Reads `calibration.json` from the result folder and writes the camera-to-IMU transform back into it.
+
+```bash
+cd $DEV_HOME/ros2_ws/build/basalt_ros2
+./basalt_calibrate_imu --dataset-path <bag folder> --dataset-type bag2 --aprilgrid <aprilgrid.json> --result-path <result folder> --cam-topics <image topic>
+```
+
+Press `load_dataset`, `detect_corners`, `init_cam_poses`, `init_cam_imu` and `init_opt` in that order, enable `opt_until_converge` and wait for "Optimization Converged !!" in the terminal, then press `save_calib`. To run the same steps without touching the window:
+
+```bash
+cd $DEV_HOME/ros2_ws/build/basalt_ros2
+PANGOLIN_WINDOW_URI=headless:// ./basalt_calibrate_imu --dataset-path <bag folder> --dataset-type bag2 --aprilgrid <aprilgrid.json> --result-path <result folder> --cam-topics <image topic> --gui-press load_dataset detect_corners init_cam_poses init_cam_imu init_opt optimize save_calib --gui-quit
+```
+
+- Set the IMU noise flags for your IMU, from the table in section 2.5. Without them the BNO086 values are used.
+- Datasheet accuracy figures, such as 0.3 m/s^2 or 3.1 deg/s, are not noise densities. Used as noise they leave the camera-to-IMU translation at zero while the reprojection error still looks good.
+- Check the result as in section 2.5: mean reprojection under 1 px, gravity norm about 9.81, and a camera-to-IMU translation that matches the hardware.
+- If `load_dataset` reports a camera count that differs from `calibration.json`, `--cam-topics` is missing or differs from step 1.
+- `load_dataset` reuses detected corners and poses only when `calib-cam-imu_dataset_stamp.txt` in the result folder matches the bag, the grid and `--cam-topics`. Otherwise it says so and `detect_corners` must be pressed again.
+- The four IMU noise and bias values must be finite and above 0.
 
 ### 2.5 Step 2: IMU Stereo Calibration
 
@@ -335,7 +373,7 @@ cd $DEV_HOME/ros2_ws/build/basalt_ros2
   --output-format yaml
 ```
 
-**IMU noise parameters** (Basalt continuous-time model, do not copy Kalibr values directly). Use the OAK-FFC-3P row if you are following the worked example; otherwise use your own IMU's datasheet noise densities, or the BMI160 row as a generic reference point:
+**IMU noise parameters** (Basalt continuous-time model, do not copy Kalibr values directly). The BNO086 row is the default when the flags are left out. Use the OAK-FFC-3P row if you are following the worked example; otherwise use your own IMU's datasheet noise densities, or the BMI160 row as a generic reference point:
 
 | IMU | `--gyro-noise-std` | `--accel-noise-std` | `--gyro-bias-std` | `--accel-bias-std` |
 | --- | --- | --- | --- | --- |

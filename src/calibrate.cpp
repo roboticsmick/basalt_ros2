@@ -153,6 +153,7 @@ int main(int argc, char **argv) {
   double reject_px = 0.0;
   std::vector<std::string> gui_press;
   bool gui_quit = false;
+  std::vector<std::string> cam_topics;
   CLI::App app{"Calibrate IMU"};
 
   app.add_option("--dataset-path", dataset_path, "Path to dataset")->required();
@@ -172,6 +173,9 @@ int main(int argc, char **argv) {
   app.add_option("--cam-types", cam_types,
                  "Type of cameras (pinhole, pinhole-radtan8, ds, kb4, eucm, ucm)")
       ->required();
+  app.add_option("--cam-topics", cam_topics,
+                 "ROS 2 bag only: image topics to calibrate, camera ids in "
+                 "this order (default: every image topic, alphabetical).");
   app.add_option("--output-format", output_format,
                  "Output format: json (default) or yaml. "
                  "When yaml is chosen both calibration.json and calibration.yaml "
@@ -205,6 +209,7 @@ int main(int argc, char **argv) {
   cv.setHoldoutEvery(holdout_every);
   cv.setRadtan8Terms(radtan8_terms);
   cv.setRejectPx(reject_px);
+  cv.setCamTopics(cam_topics);
 
   if (no_gui) return cv.runHeadless(basalt::CamCalib::MAX_OPT_ITERATIONS);
   return runGui(cv, gui_press, gui_quit);

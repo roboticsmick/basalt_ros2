@@ -207,6 +207,20 @@ class CamCalib {
   }
 
   /**
+   * @brief Choose the image topics of a ROS 2 bag to calibrate.
+   *
+   * Call before the dataset is loaded. The dataset stamp records the list,
+   * so a corner cache made for other topics is refused.
+   *
+   * @param topics image topics, camera ids in this order; empty reads every
+   * image topic in alphabetical order. A list given for another dataset
+   * type, or naming a topic the bag does not have, makes the load fail.
+   */
+  void setCamTopics(const std::vector<std::string> &topics) {
+    cam_topics_ = topics;
+  }
+
+  /**
    * @brief Run every calibration stage in order, without the GUI or from
    * runAll.
    *
@@ -399,6 +413,7 @@ class CamCalib {
   bool show_gui;
   bool save_yaml_;
 
+  std::vector<std::string> cam_topics_;  //!< empty = every image topic
   int holdout_every_ = 0;                        //!< 0 = no held-out frames
   int radtan8_terms_ = 8;  //!< distortion terms estimated, 8 or 4
   /// Timestamps held out. Ordered, so the held-out poses and measurements

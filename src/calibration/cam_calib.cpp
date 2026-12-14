@@ -1417,7 +1417,11 @@ void CamCalib::loadCachedInitPoses() {
 
 void CamCalib::loadDataset() {
   basalt::DatasetIoInterfacePtr dataset_io =
-      basalt::DatasetIoFactory::getDatasetIo(dataset_type);
+      basalt::DatasetIoFactory::getDatasetIo(dataset_type, false, cam_topics_);
+  if (!dataset_io) {
+    vio_dataset.reset();
+    return;
+  }
 
   dataset_io->read(dataset_path);
 
@@ -1750,6 +1754,14 @@ std::string CamCalib::datasetStamp() const {
      << april_grid.aprilgrid_corner_pos_3d[2][0] << ','
      << april_grid.aprilgrid_corner_pos_3d.back()[0] << ','
      << april_grid.aprilgrid_corner_pos_3d.back()[1] << '\n';
+  // WHY: two topics of one bag can have the same camera and frame counts,
+  // so without this line the corner cache of one camera was accepted for
+  // another. Written only with --cam-topics, so older caches stay valid.
+  if (!cam_topics_.empty()) {
+    os << "cam_topics=";
+    for (const std::string &topic : cam_topics_) os << topic << ' ';
+    os << '\n';
+  }
   return os.str();
 }
 

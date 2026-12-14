@@ -43,6 +43,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <Eigen/Dense>
 
+#include <atomic>
 #include <iostream>
 #include <limits>
 #include <thread>
@@ -68,6 +69,26 @@ class CamImuCalib {
   ~CamImuCalib();
 
   void initGui();
+
+  /// Upper bound on optimiser iterations of one scripted optimize press.
+  static constexpr int MAX_OPT_ITERATIONS = 200;
+
+  /// @brief Names of the panel buttons, in display order, without "ui.".
+  static const std::vector<std::string> &buttonNames();
+
+  /**
+   * @brief Run the action of a panel button and wait for it to finish.
+   *
+   * Used by --gui-press. Every button except load_dataset is refused until
+   * a dataset is loaded. optimize is repeated until the solver reports
+   * convergence, at most MAX_OPT_ITERATIONS times, with the panel's
+   * default options.
+   *
+   * @param name one of buttonNames().
+   * @return 0 when the action did its work, 1 when it could not or the name
+   * is unknown, 2 when optimize did not converge.
+   */
+  int pressButton(const std::string &name);
 
   void setNumCameras(size_t n);
 
@@ -106,8 +127,52 @@ class CamImuCalib {
 
   void setOptIntrinsics(bool opt) { opt_intr = opt; }
 
+  /**
+   * @brief Choose the image topics of a ROS 2 bag to calibrate.
+   *
+   * Call before the dataset is loaded, with the list the camera
+   * calibration in the result folder was made with.
+   *
+   * @param topics image topics, camera ids in this order; empty reads every
+   * image topic in alphabetical order.
+   */
+  void setCamTopics(const std::vector<std::string> &topics) {
+    cam_topics_ = topics;
+  }
+
  private:
   static constexpr int UI_WIDTH = 300;
+
+  /// @brief Whether a dataset is loaded; prints an error when it is not.
+  bool datasetReady() const;
+
+  /// @brief Read the dataset for loadDataset, with skip_images applied.
+  /// @return the dataset, or null after an error message when it cannot be
+  /// read or has no image.
+  VioDatasetPtr readDataset() const;
+
+  /// @brief Load calibration.json into a new solver for loadDataset.
+  /// @param num_cams cameras in the dataset.
+  /// @return the solver, or null after an error message when there is no
+  /// calibration or its camera count differs from num_cams.
+  std::shared_ptr<SplineOptimization<5, double>> loadCalibFor(
+      size_t num_cams) const;
+
+  /// @brief Text that identifies the loaded dataset, the camera topics and
+  /// the grid, stored beside the corner and pose caches.
+  std::string datasetStamp() const;
+
+  /// @brief Load the corner and pose caches when their stamp is this
+  /// dataset's; otherwise leave the maps empty and say so.
+  void loadCaches();
+
+  /// @brief optimize for pressButton: iterate until converged.
+  /// @return 0 converged, 1 optimisation not set up, 2 not converged.
+  int optimizeToConvergence();
+
+  /// Set by an action when it reaches its end; pressButton reads it. Atomic
+  /// because corner detection sets it from its own thread.
+  std::atomic<bool> action_ok_{false};
 
   VioDatasetPtr vio_dataset;
 
@@ -130,6 +195,7 @@ class CamImuCalib {
   std::string cache_dataset_name;
 
   int skip_images;
+  std::vector<std::string> cam_topics_;  //!< empty = every image topic
 
   bool show_gui;
   bool save_yaml_;

@@ -530,6 +530,7 @@ def test_calibration_guards_selftest() -> None:
     assert 'PASS reject_rule_drops_frames' in proc.stdout
     assert 'PASS reject_passes_stop_rule' in proc.stdout
     assert 'PASS exit_codes_rank_failure_first' in proc.stdout
+    assert 'PASS spline_knots_follow_poses' in proc.stdout
 
 
 def test_holdout_and_cache_reuse_repeat_byte_identical(tmp_path: Path, many_frames) -> None:
@@ -1119,3 +1120,355 @@ def test_stamp_that_cannot_be_written_leaves_no_cache(tmp_path: Path, frames, pr
     # The cache was written and then taken away again; detection itself did not fail.
     assert 'corners not detected' not in run.stderr and 'its dataset stamp could not be written' in run.stderr
     assert [f.name for f in out.iterdir()] == [stamp.name], list(out.iterdir())
+
+
+# --- ROS 2 bags and --cam-topics (H-G4) ---
+
+IMU_BINARY = BINARY.parent / 'basalt_calibrate_imu'
+BAG_TOPICS = ('/cam_a/image_raw', '/cam_b/image_raw')
+BAG_IMU_TOPIC = '/imu/data'
+
+
+def _write_bag(path: Path, pairs: list[tuple[np.ndarray, np.ndarray]]) -> Path:
+    """Write the frame pairs as a two-camera bag with a few IMU messages; skips without ROS 2."""
+    rosbag2_py = pytest.importorskip('rosbag2_py')
+    from rclpy.serialization import serialize_message
+    from sensor_msgs.msg import Image, Imu
+
+    writer = rosbag2_py.SequentialWriter()
+    writer.open(rosbag2_py.StorageOptions(uri=str(path), storage_id='mcap'),
+                rosbag2_py.ConverterOptions('', ''))
+    types = {BAG_TOPICS[0]: 'sensor_msgs/msg/Image', BAG_TOPICS[1]: 'sensor_msgs/msg/Image',
+             BAG_IMU_TOPIC: 'sensor_msgs/msg/Imu'}
+    for i, (name, msg_type) in enumerate(types.items()):
+        writer.create_topic(rosbag2_py.TopicMetadata(id=i, name=name, type=msg_type, serialization_format='cdr'))
+    for i, pair in enumerate(pairs):
+        t_ns = s2e.FIRST_TIMESTAMP_NS + i * s2e.TIMESTAMP_STEP_NS
+        imu = Imu()
+        imu.header.stamp.sec, imu.header.stamp.nanosec = divmod(t_ns, 10**9)
+        imu.linear_acceleration.z = 9.81
+        writer.write(BAG_IMU_TOPIC, serialize_message(imu), t_ns)
+        for topic, img in zip(BAG_TOPICS, pair):
+            msg = Image()
+            msg.header.stamp = imu.header.stamp
+            msg.height, msg.width = img.shape
+            msg.encoding, msg.step = 'mono8', img.shape[1]
+            msg.data = img.tobytes()
+            writer.write(topic, serialize_message(msg), t_ns)
+    del writer   # closes the bag
+    return path
+
+
+@pytest.fixture(scope='module')
+def bag(tmp_path_factory, frames) -> Path:
+    return _write_bag(tmp_path_factory.mktemp('bag') / 'two_cams', frames)
+
+
+def _run_bag(bag_path: Path, result: Path, grid: Path, cam_types: list[str],
+             topics: tuple[str, ...] = (), dataset_type: str = 'bag2') -> subprocess.CompletedProcess:
+    assert BINARY.is_file(), f'build basalt_calibrate first, or set BASALT_CALIBRATE: {BINARY}'
+    cmd = [str(BINARY), '--no-gui', '--dataset-path', str(bag_path), '--dataset-type', dataset_type,
+           '--aprilgrid', str(grid), '--result-path', str(result), '--cam-types', *cam_types]
+    if topics:
+        cmd += ['--cam-topics', *topics]
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+
+
+def _baseline_x(result: Path) -> float:
+    calib = json.loads((result / 'calibration.json').read_text())['value0']
+    return calib['T_imu_cam'][1]['px']
+
+
+def test_bag_without_cam_topics_reads_every_camera(tmp_path: Path, bag: Path) -> None:
+    result = tmp_path / 'result'
+    proc = _run_bag(bag, result, _aprilgrid(tmp_path), ['pinhole', 'pinhole'])
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert 'Number of cameras: 2' in proc.stdout and f'Camera 0: {BAG_TOPICS[0]}' in proc.stdout
+    assert _baseline_x(result) == pytest.approx(BASELINE[0], abs=0.002)
+    # The stamp gains no line without the option, so caches made before it stay valid.
+    assert 'cam_topics' not in (result / 'calib-cam_dataset_stamp.txt').read_text()
+
+
+@pytest.mark.parametrize('topic', BAG_TOPICS)
+def test_bag_cam_topics_selects_one_camera(tmp_path: Path, bag: Path, topic: str) -> None:
+    result = tmp_path / 'result'
+    proc = _run_bag(bag, result, _aprilgrid(tmp_path), ['pinhole'], (topic,))
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert 'Number of cameras: 1' in proc.stdout and f'Camera 0: {topic}' in proc.stdout
+    intr = _intrinsics(result)
+    assert len(intr) == 1 and intr[0]['fx'] == pytest.approx(K_TRUE[0, 0], rel=0.005)
+    assert f'cam_topics={topic} \n' in (result / 'calib-cam_dataset_stamp.txt').read_text()
+
+
+def test_bag_cam_topics_order_sets_camera_ids(tmp_path: Path, bag: Path) -> None:
+    result = tmp_path / 'result'
+    proc = _run_bag(bag, result, _aprilgrid(tmp_path), ['pinhole', 'pinhole'], BAG_TOPICS[::-1])
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert f'Camera 0: {BAG_TOPICS[1]}' in proc.stdout and f'Camera 1: {BAG_TOPICS[0]}' in proc.stdout
+    # Camera 1 is now the first topic, which sits on the other side of camera 0.
+    assert _baseline_x(result) == pytest.approx(-BASELINE[0], abs=0.002)
+
+
+@pytest.mark.parametrize('topics, message', [
+    (('/nope',), "'/nope' is not an image topic of this bag"),
+    ((BAG_IMU_TOPIC,), f"'{BAG_IMU_TOPIC}' is not an image topic of this bag"),
+    ((BAG_TOPICS[0], BAG_TOPICS[0]), 'is given twice'),
+])
+def test_bag_cam_topics_bad_list_refused(tmp_path: Path, bag: Path, topics: tuple[str, ...], message: str) -> None:
+    result = tmp_path / 'result'
+    proc = _run_bag(bag, result, _aprilgrid(tmp_path), ['pinhole'] * len(topics), topics)
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert message in proc.stderr, proc.stderr[-2000:]
+    assert not (result / 'calibration.json').exists()
+
+
+def test_bag_corner_cache_of_another_topic_refused(tmp_path: Path, bag: Path) -> None:
+    """Both topics have the same camera and frame counts; only the stamp's topic line tells them apart."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1]).returncode == 0
+    proc = _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[1:])
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert 'another dataset' in proc.stderr
+
+
+def test_cam_topics_refused_for_a_dataset_without_topics(tmp_path: Path, frames) -> None:
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    proc = _run(dataset, tmp_path / 'result', _aprilgrid(tmp_path), ['pinhole'], ('--cam-topics', '/cam'))
+    assert proc.returncode == 1
+    assert '--cam-topics needs a ROS 2 bag' in proc.stderr
+    assert not (tmp_path / 'result' / 'calibration.json').exists()
+
+
+def _run_imu_gui(bag_path: Path, result: Path, grid: Path, press: tuple[str, ...],
+                 topics: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+    """Run basalt_calibrate_imu in an offscreen window with scripted button presses."""
+    assert IMU_BINARY.is_file(), f'build basalt_calibrate_imu first: {IMU_BINARY}'
+    cmd = [str(IMU_BINARY), '--dataset-path', str(bag_path), '--dataset-type', 'bag2', '--aprilgrid', str(grid),
+           '--result-path', str(result), '--gui-press', *press, '--gui-quit']
+    if topics:
+        cmd += ['--cam-topics', *topics]
+    env = dict(os.environ, PANGOLIN_WINDOW_URI='headless://')
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=env)
+
+
+def test_imu_stage_refuses_a_camera_count_other_than_the_calibration(tmp_path: Path, bag: Path) -> None:
+    """A one-camera result with a two-camera bag read past the extrinsics; now the load is refused."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1]).returncode == 0
+    proc = _run_imu_gui(bag, result, grid, ('load_dataset', 'detect_corners'))
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert 'dataset has 2 camera(s) but' in proc.stderr and 'calibration.json has 1' in proc.stderr
+    # The presses stop at the first failure, so detect_corners is never reached.
+    assert 'no dataset loaded' not in proc.stderr and 'Started detecting corners' not in proc.stdout
+    ok = _run_imu_gui(bag, result, grid, ('load_dataset', 'detect_corners', 'init_cam_poses'), BAG_TOPICS[:1])
+    assert ok.returncode == 0, ok.stdout[-2000:] + ok.stderr[-2000:]
+    assert (result / 'calib-cam-imu_init_poses.cereal').is_file()
+
+
+@pytest.mark.parametrize('press, topics, message', [
+    (('load_dataset',), (), 'No calibration found'),
+    (('load_dataset',), ('/nope',), "'/nope' is not an image topic of this bag"),
+    (('detect_corners',), (), 'no dataset loaded'),
+    (('optimize',), (), 'no dataset loaded'),
+    (('no_such_button',), (), "unknown button 'no_such_button'"),
+])
+def test_imu_stage_scripted_press_reports_failure(tmp_path: Path, bag: Path, press: tuple[str, ...],
+                                                  topics: tuple[str, ...], message: str) -> None:
+    result = tmp_path / 'result'
+    result.mkdir()
+    proc = _run_imu_gui(bag, result, _aprilgrid(tmp_path), press, topics)
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert message in proc.stderr, proc.stderr[-2000:]
+
+
+def test_imu_stage_optimize_needs_init_opt(tmp_path: Path, bag: Path) -> None:
+    """optimizeWithParam calls an optimisation that was never set up converged; a script must not."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1]).returncode == 0
+    proc = _run_imu_gui(bag, result, grid, ('load_dataset', 'optimize'), BAG_TOPICS[:1])
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert 'optimisation not set up' in proc.stderr
+
+
+@pytest.mark.parametrize('flag', ['--accel-noise-std', '--gyro-noise-std', '--accel-bias-std', '--gyro-bias-std'])
+@pytest.mark.parametrize('value', ['0', '-0.01', 'nan', 'inf'])
+def test_imu_stage_noise_values_must_be_positive_and_finite(tmp_path: Path, flag: str, value: str) -> None:
+    """Zero or inf switched the IMU terms off or made them infinite with no message."""
+    cmd = [str(IMU_BINARY), '--dataset-path', str(tmp_path), '--dataset-type', 'bag2', '--aprilgrid',
+           str(_aprilgrid(tmp_path)), '--result-path', str(tmp_path), '--gui-quit', flag, value]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                          env=dict(os.environ, PANGOLIN_WINDOW_URI='headless://'))
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert 'must be finite and above 0' in proc.stderr
+
+
+def test_imu_stage_bag_that_cannot_be_opened_is_refused(tmp_path: Path) -> None:
+    broken = tmp_path / 'broken.mcap'
+    broken.write_bytes(b'not a bag')
+    result = tmp_path / 'result'
+    result.mkdir()
+    proc = _run_imu_gui(broken, result, _aprilgrid(tmp_path), ('load_dataset', 'detect_corners'))
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert 'dataset could not be read' in proc.stderr and 'Started detecting corners' not in proc.stdout
+
+
+def test_imu_stage_cache_of_another_topic_is_not_used(tmp_path: Path, bag: Path) -> None:
+    """Both topics have the same camera and frame counts; cam_a's corners were solved with cam_b's intrinsics."""
+    grid = _aprilgrid(tmp_path)
+    first, second = tmp_path / 'a', tmp_path / 'b'
+    press = ('load_dataset', 'detect_corners', 'init_cam_poses')
+    for result, topic in ((first, BAG_TOPICS[0]), (second, BAG_TOPICS[1])):
+        assert _run_bag(bag, result, grid, ['pinhole'], (topic,)).returncode == 0
+    assert _run_imu_gui(bag, first, grid, press, BAG_TOPICS[:1]).returncode == 0
+    again = _run_imu_gui(bag, first, grid, ('load_dataset',), BAG_TOPICS[:1])
+    assert again.returncode == 0 and 'Loaded detected corners' in again.stdout and 'Loaded initial poses' in again.stdout
+
+    for cache in first.glob('calib-cam-imu_*'):
+        shutil.copy(cache, second / cache.name)
+    other = _run_imu_gui(bag, second, grid, ('load_dataset', 'init_cam_poses'), BAG_TOPICS[1:])
+    assert other.returncode == 1, other.stdout[-2000:] + other.stderr[-2000:]
+    assert 'No corner or pose cache for this dataset' in other.stdout and 'Loaded detected corners' not in other.stdout
+    assert 'No corners detected' in other.stderr
+
+    # A cache without a stamp, as an older version wrote it, is not used either.
+    (first / 'calib-cam-imu_dataset_stamp.txt').unlink()
+    old = _run_imu_gui(bag, first, grid, ('load_dataset',), BAG_TOPICS[:1])
+    assert old.returncode == 0 and 'Loaded detected corners' not in old.stdout
+    # New corners take the poses made from the old ones off the disk.
+    assert _run_imu_gui(bag, first, grid, ('load_dataset', 'detect_corners'), BAG_TOPICS[:1]).returncode == 0
+    assert not (first / 'calib-cam-imu_init_poses.cereal').exists()
+    assert (first / 'calib-cam-imu_dataset_stamp.txt').is_file()
+
+
+def test_imu_stage_truncated_cache_is_dropped(tmp_path: Path, bag: Path) -> None:
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1]).returncode == 0
+    assert _run_imu_gui(bag, result, grid, ('load_dataset', 'detect_corners'), BAG_TOPICS[:1]).returncode == 0
+    cache = result / 'calib-cam-imu_detected_corners.cereal'
+    cache.write_bytes(cache.read_bytes()[:40])
+    proc = _run_imu_gui(bag, result, grid, ('load_dataset', 'init_cam_poses'), BAG_TOPICS[:1])
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert 'cannot be read' in proc.stderr and 'No corners detected' in proc.stderr
+
+    press = ('load_dataset', 'detect_corners', 'init_cam_poses')
+    assert _run_imu_gui(bag, result, grid, press, BAG_TOPICS[:1]).returncode == 0
+    poses = result / 'calib-cam-imu_init_poses.cereal'
+    poses.write_bytes(poses.read_bytes()[:40])
+    proc = _run_imu_gui(bag, result, grid, ('load_dataset', 'init_cam_imu'), BAG_TOPICS[:1])
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert 'cannot be read' in proc.stderr and 'Initialize camera poses first' in proc.stderr
+
+
+MOTION_SECONDS, MOTION_FRAME_HZ, MOTION_IMU_HZ = 12.0, 10, 200
+MOTION_GRAVITY = np.array([0.0, 0.0, 9.81])
+
+
+def _motion_pose(t: float) -> tuple[np.ndarray, np.ndarray]:
+    """Board-to-camera pose on a smooth path that turns about and moves along every axis."""
+    R = _rot(np.pi + 0.30 * np.sin(1.9 * t), 0.30 * np.sin(1.3 * t + 0.7), 0.25 * np.sin(1.6 * t + 0.3))
+    t_vec = -R @ np.array([0.33, 0.33, 0.0]) + np.array(
+        [0.05 * np.sin(2.3 * t), 0.04 * np.sin(1.7 * t + 1.0), 1.15 + 0.12 * np.sin(2.1 * t + 0.5)])
+    return R, t_vec
+
+
+def _camera_in_board(t: float) -> tuple[np.ndarray, np.ndarray]:
+    R, t_vec = _motion_pose(t)
+    return R.T, -R.T @ t_vec
+
+
+def _imu_sample(t: float) -> tuple[np.ndarray, np.ndarray]:
+    """Gyro and accelerometer readings of an IMU that sits in the camera frame, by central differences."""
+    h = 1e-3
+    R, p = _camera_in_board(t)
+    R_next, p_next = _camera_in_board(t + h)
+    R_prev, p_prev = _camera_in_board(t - h)
+    skew = R.T @ (R_next - R_prev) / (2 * h)
+    gyro = np.array([skew[2, 1], skew[0, 2], skew[1, 0]])
+    accel = R.T @ ((p_next - 2 * p + p_prev) / h**2 + MOTION_GRAVITY)
+    return gyro, accel
+
+
+@pytest.fixture(scope='module')
+def motion_bag(tmp_path_factory) -> Path:
+    """One camera moving smoothly in front of the board, with the IMU readings that motion gives."""
+    rosbag2_py = pytest.importorskip('rosbag2_py')
+    from rclpy.serialization import serialize_message
+    from sensor_msgs.msg import Image, Imu
+
+    path = tmp_path_factory.mktemp('motion') / 'cam_imu'
+    writer = rosbag2_py.SequentialWriter()
+    writer.open(rosbag2_py.StorageOptions(uri=str(path), storage_id='mcap'), rosbag2_py.ConverterOptions('', ''))
+    for i, (name, msg_type) in enumerate(((BAG_TOPICS[0], 'sensor_msgs/msg/Image'),
+                                          (BAG_IMU_TOPIC, 'sensor_msgs/msg/Imu'))):
+        writer.create_topic(rosbag2_py.TopicMetadata(id=i, name=name, type=msg_type, serialization_format='cdr'))
+    tex = _board_texture()
+    noise = np.random.default_rng(3)
+    start_ns = s2e.FIRST_TIMESTAMP_NS
+    frame_every = MOTION_IMU_HZ // MOTION_FRAME_HZ
+    frames_written = 0
+    for k in range(int(MOTION_SECONDS * MOTION_IMU_HZ)):
+        t = k / MOTION_IMU_HZ
+        t_ns = start_ns + k * (10**9 // MOTION_IMU_HZ)
+        gyro, accel = _imu_sample(t)
+        # Sensor noise: without it the solver's increment test fires and the cost test is never needed.
+        gyro, accel = gyro + noise.normal(0, 0.003, 3), accel + noise.normal(0, 0.05, 3)
+        imu = Imu()
+        imu.header.stamp.sec, imu.header.stamp.nanosec = divmod(t_ns, 10**9)
+        imu.angular_velocity.x, imu.angular_velocity.y, imu.angular_velocity.z = (float(v) for v in gyro)
+        imu.linear_acceleration.x, imu.linear_acceleration.y, imu.linear_acceleration.z = (float(v) for v in accel)
+        writer.write(BAG_IMU_TOPIC, serialize_message(imu), t_ns)
+        img = _render(tex, *_motion_pose(t)) if k % frame_every == 0 else None
+        if img is not None:
+            msg = Image()
+            msg.header.stamp = imu.header.stamp
+            msg.height, msg.width = img.shape
+            msg.encoding, msg.step = 'mono8', img.shape[1]
+            msg.data = img.tobytes()
+            writer.write(BAG_TOPICS[0], serialize_message(msg), t_ns)
+            frames_written += 1
+    del writer
+    assert frames_written >= 100, f'only {frames_written} frames fit in the image'
+    return path
+
+
+IMU_SOLVE = ('load_dataset', 'detect_corners', 'init_cam_poses', 'init_cam_imu', 'init_opt', 'optimize', 'save_calib')
+
+
+def test_imu_stage_solves_a_moving_camera_and_reports_convergence(tmp_path: Path, motion_bag: Path) -> None:
+    """H-G4f: the solve stalled near 100 px and never reported convergence; the IMU here sits in the camera frame."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(motion_bag, result, grid, ['pinhole']).returncode == 0
+    proc = _run_imu_gui(motion_bag, result, grid, IMU_SOLVE)
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert 'Optimization Converged !!' in proc.stdout
+    assert proc.stdout.count('Current error') < 100
+    pose = json.loads((result / 'calibration.json').read_text())['value0']['T_imu_cam'][0]
+    assert max(abs(pose[k]) for k in ('px', 'py', 'pz')) < 0.01, pose
+    assert max(abs(pose[k]) for k in ('qx', 'qy', 'qz')) < 0.01, pose
+
+
+def test_imu_stage_second_load_needs_a_new_init_opt(tmp_path: Path, motion_bag: Path) -> None:
+    """A second load_dataset replaced the calibration under a solver that still pointed at the old one."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(motion_bag, result, grid, ['pinhole']).returncode == 0
+    proc = _run_imu_gui(motion_bag, result, grid, (*IMU_SOLVE[:5], 'load_dataset', 'optimize', 'save_calib'))
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert 'optimisation not set up' in proc.stderr and 'Saved calibration' not in proc.stdout
+
+
+def test_imu_stage_corner_cache_that_cannot_be_written_is_an_error(tmp_path: Path, bag: Path) -> None:
+    """A full disk during detect_corners ended the program; now the press fails and no stamp is left."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1]).returncode == 0
+    (result / 'calib-cam-imu_detected_corners.cereal').symlink_to('/dev/full')
+    proc = _run_imu_gui(bag, result, grid, ('load_dataset', 'detect_corners', 'init_cam_poses'), BAG_TOPICS[:1])
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert 'cannot write the corner cache or its stamp' in proc.stderr
+    assert not (result / 'calib-cam-imu_dataset_stamp.txt').exists() and 'Started initial camera pose' not in proc.stdout
