@@ -425,6 +425,21 @@ bool splineKnotsFollowPoses() {
   return check(ok, "spline_knots_follow_poses");
 }
 
+// Regression for H-G8: 5568 x 4872 stills lost tags with no message.
+bool largeImageRule() {
+  using basalt::CalibHelper;
+  const bool ok = !CalibHelper::imageMayLoseTags(4000, 16) &&
+                  CalibHelper::imageMayLoseTags(4001, 16) &&
+                  CalibHelper::imageMayLoseTags(16, 4001) &&
+                  !CalibHelper::imageMayLoseTags(0, 0) &&
+                  !CalibHelper::imageMayLoseTags(4000, 4000) &&
+                  CalibHelper::detectDownscale(4000, 3000) == 1 &&
+                  CalibHelper::detectDownscale(5568, 4872) == 2 &&
+                  CalibHelper::detectDownscale(16, 8000) == 2 &&
+                  CalibHelper::detectDownscale(8001, 16) == 3;
+  return check(ok, "large_image_rule");
+}
+
 }  // namespace
 
 int main() {
@@ -440,5 +455,6 @@ int main() {
   if (!rejectPassesStopRule()) return 1;
   if (!exitCodesRankFailureFirst()) return 1;
   if (!splineKnotsFollowPoses()) return 1;
+  if (!largeImageRule()) return 1;
   return 0;
 }

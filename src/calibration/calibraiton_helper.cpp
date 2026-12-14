@@ -35,6 +35,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <basalt/calibration/calibration_helper.h>
 
+#include <sstream>
+
 #include <basalt/utils/apriltag.h>
 
 #include <tbb/parallel_for.h>
@@ -214,6 +216,26 @@ bool estimateTransformation(
   return inliers.size() > 8;
 }
 
+/// @brief Print one warning per run when an image is too large for the
+/// tag detector.
+/// @param img Decoded image.
+/// @param warned Set by the first call that warns; later calls print nothing.
+static void warnIfImageMayLoseTags(const ManagedImage<uint16_t> &img,
+                                   std::atomic<bool> &warned) {
+  if (!CalibHelper::imageMayLoseTags(img.w, img.h)) return;
+  if (warned.exchange(true)) return;
+  std::ostringstream os;
+  os << "\nWARNING: images are " << img.w << " x " << img.h
+     << ", longer than " << CalibHelper::DETECT_WARN_LONG_SIDE_PX
+     << " px on one side. The tag detector may miss tags at this size. "
+        "Calibrate on smaller images: for stills, stills_to_euroc.py "
+        "--downscale "
+     << CalibHelper::detectDownscale(img.w, img.h)
+     << " (or the next factor that divides both sides), then "
+        "export_mono_intrinsics.py scales the result back to full size.\n";
+  std::cerr << os.str() << std::flush;
+}
+
 void CalibHelper::detectCorners(const VioDatasetPtr &vio_data,
                                 const AprilGrid &april_grid,
                                 CalibCornerMap &calib_corners,
@@ -229,6 +251,12 @@ void CalibHelper::detectCorners(const VioDatasetPtr &vio_data,
   size_t total_frames = vio_data->get_image_timestamps().size();
   std::atomic<size_t> processed_frames{0};
 
+  // WHY: the tag detector merges edge pixels with a tolerance that shrinks as
+  // an edge gets longer (Edge::mergeEdges), so on large images long tag edges
+  // break up and tags are missed without any error. Checked on every image as
+  // it is decoded, so no frame is read twice and no camera is skipped.
+  std::atomic<bool> warned_large{false};
+
   tbb::parallel_for(
       tbb::blocked_range<size_t>(0, vio_data->get_image_timestamps().size()),
       [&](const tbb::blocked_range<size_t> &r) {
@@ -242,6 +270,7 @@ void CalibHelper::detectCorners(const VioDatasetPtr &vio_data,
 
           for (size_t i = 0; i < img_vec.size(); i++) {
             if (img_vec[i].img.get()) {
+              warnIfImageMayLoseTags(*img_vec[i].img, warned_large);
               CalibCornerData ccd_good;
               CalibCornerData ccd_bad;
               ad.detectTags(*img_vec[i].img, ccd_good.corners,

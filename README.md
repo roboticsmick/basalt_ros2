@@ -305,7 +305,7 @@ python3 scripts/export_mono_intrinsics.py --result <result folder> --dataset <da
 
 | Setting | Range | Default | What it does |
 | --- | --- | --- | --- |
-| `stills_to_euroc.py --downscale` | Integer that divides both image dimensions | 1 | Shrinks the images before detection. The export scales the intrinsics back to the source resolution. |
+| `stills_to_euroc.py --downscale` | Integer that divides both image dimensions | 1 | Shrinks the images before detection. The export scales the intrinsics back to the source resolution. For images longer than 4000 px on one side, use the smallest factor that brings the long side to 4000 px or less, 2 for 5568 x 4872: the tag detector may miss tags above that size. |
 | `basalt_calibrate --no-gui` | Flag | Off | Runs detect, init, optimise (up to 200 iterations) and save, then writes `per_image_reprojection.csv` and `run_status.json`. Exit 0 converged, 1 a stage failed or a camera has fewer than 3 usable frames, 2 not converged or `--reject-px` did not settle. |
 | `basalt_calibrate --holdout-every` | 0, or an integer of 2 or more | 0 | With `--no-gui` or `run_all`, keeps every N-th frame out of the solve and reports its error separately, as the `holdout` block in `run_status.json` and the `holdout` column in the CSV. Compare camera models on this figure. |
 | `basalt_calibrate --radtan8-terms` | 8 or 4 | 8 | With `--no-gui` or `run_all`, and `pinhole-radtan8` on every camera. 8 estimates k1, k2, p1, p2, k3, k4, k5, k6. 4 estimates k1, k2, p1, p2 and holds k3 to k6 at exactly 0, and `run_status.json` records `"radtan8_terms": 4`. Compare the two with `--holdout-every` before choosing 4. |
@@ -318,7 +318,8 @@ python3 scripts/export_mono_intrinsics.py --result <result folder> --dataset <da
 | `basalt_calibrate_imu --gui-quit` | Flag | Off | Exits after `--gui-press` instead of showing the window. The presses stop at the first that fails, so `save_calib` never follows a failed step. Exit 1 if a button could not do its work, 2 if `optimize` did not converge, else 0. With `PANGOLIN_WINDOW_URI=headless://` nothing appears on the desktop. |
 | `--cam-types` | `pinhole`, `pinhole-radtan8`, `kb4`, `ds`, `eucm`, `ucm` | Required | One model per camera. For in-camera dewarped images (GoPro Linear) use `pinhole-radtan8` or `pinhole`; `kb4` starts as a fisheye and drops most frames. |
 
-- Peak memory is about 15 GB when detecting corners on 27 MP images with 8 threads; downscale on smaller machines.
+- Images longer than 4000 px on one side may lose tags in detection with no error. On 5568 x 4872 GoPro stills, 17 of 152 frames got no pose and a quarter of the corners were missed; at `--downscale 2` every frame was used, and on the frames where both sizes found all 144 corners the error was the same. `basalt_calibrate` and `basalt_calibrate_imu` print one warning when detection meets such an image, on any camera and frame. It is not printed when a corner cache is loaded, and it goes to the terminal only, not the GUI. The 4000 px limit sits between the two sizes measured and is an estimate.
+- Peak memory is about 15 GB when detecting corners on 27 MP images with 8 threads, and 2.7 GB at `--downscale 2` with 8 threads pinned to 4 cores.
 - `--no-gui` also works for the stereo and multi-camera runs above.
 
 #### Single camera, then single camera plus IMU, from a ROS 2 bag

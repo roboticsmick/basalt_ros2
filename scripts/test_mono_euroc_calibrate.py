@@ -279,6 +279,54 @@ def test_no_usable_frame_exits_1(tmp_path):
     assert not (tmp_path / 'result' / 'calibration.json').exists()
 
 
+def _warnings(proc: subprocess.CompletedProcess) -> int:
+    return proc.stderr.count('may miss tags')
+
+
+def _no_warning_in_files(result: Path) -> bool:
+    return all(b'may miss tags' not in f.read_bytes() for f in result.rglob('*') if f.is_file())
+
+
+def test_large_images_warn_that_tags_may_be_missed(tmp_path, frames):
+    """Regression: 5568 x 4872 stills lost a quarter of their corners with no message."""
+    grid = _aprilgrid(tmp_path)
+    tall = np.full((8008, 16), 128, np.uint8)
+    large = _run(_mono_dataset(tmp_path, [tall, tall], 'large'), tmp_path / 'large_result', grid, ['pinhole'])
+    assert large.returncode == 1, large.stdout[-3000:] + large.stderr[-3000:]
+    assert _warnings(large) == 1 and '16 x 8008' in large.stderr and '--downscale 3' in large.stderr
+    assert 'may miss tags' not in large.stdout and _no_warning_in_files(tmp_path / 'large_result')
+
+    # The cache from the run above is reused, so detection and the warning are skipped.
+    cached = _run(tmp_path / 'large', tmp_path / 'large_result', grid, ['pinhole'])
+    assert 'Loaded detected corners' in cached.stdout and _warnings(cached) == 0
+
+    at_limit = np.full((16, 4000), 128, np.uint8)
+    limit = _run(_mono_dataset(tmp_path, [at_limit, at_limit], 'limit'), tmp_path / 'limit_result', grid, ['pinhole'])
+    assert limit.returncode == 1 and 'Detecting corners' in limit.stdout
+    assert _warnings(limit) == 0
+
+    small = _run(_mono_dataset(tmp_path, [img0 for img0, _ in frames], 'small'), tmp_path / 'small_result', grid, ['pinhole'])
+    assert small.returncode == 0 and _warnings(small) == 0
+
+
+def test_large_second_camera_warns_once(tmp_path):
+    """The size is checked on every camera, not only cam0 of the first frame."""
+    dataset = tmp_path / 'ds'
+    images = (np.full((16, 16), 128, np.uint8), np.full((16, 4008), 128, np.uint8))
+    for cam, img in enumerate(images):
+        data = dataset / 'mav0' / f'cam{cam}' / 'data'
+        data.mkdir(parents=True)
+        lines = ['#timestamp [ns],filename']
+        for i in range(3):
+            t_ns = s2e.FIRST_TIMESTAMP_NS + i * s2e.TIMESTAMP_STEP_NS
+            cv2.imwrite(str(data / f'{t_ns}.png'), img)
+            lines.append(f'{t_ns},{t_ns}.png')
+        (data.parent / 'data.csv').write_text('\n'.join(lines) + '\n')
+    proc = _run(dataset, tmp_path / 'result', _aprilgrid(tmp_path), ['pinhole', 'pinhole'])
+    assert 'Detecting corners' in proc.stdout
+    assert _warnings(proc) == 1 and '4008 x 16' in proc.stderr
+
+
 def test_stale_cache_from_another_dataset_refused(tmp_path, frames):
     grid = _aprilgrid(tmp_path)
     result = tmp_path / 'result'

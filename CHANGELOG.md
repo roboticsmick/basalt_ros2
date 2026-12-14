@@ -8,6 +8,7 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Added
 
+- Corner detection prints one warning when an image is longer than 4000 px on one side, and names the `stills_to_euroc.py --downscale` factor that brings it under. The tag detector may miss tags at that size: on 5568 x 4872 GoPro stills it left 17 of 152 frames without a pose and missed 26 percent of the corners on the rest.
 - `scripts/generate_aprilgrid_image.py` renders a Kalibr-layout AprilGrid as a pixel-exact PNG for display on a monitor, reading the tag codes from the detector's own header. Checked by calibrating 40 synthetic views with `basalt_calibrate --no-gui`: 5652 of 5760 corners found, fx 450.31 against a true 450, mean reprojection 0.26 px.
 - `--cam-topics <topics>` in `basalt_calibrate` and `basalt_calibrate_imu` chooses the image topics of a ROS 2 bag, and the order given sets the camera ids. One topic of a stereo bag gives a single-camera calibration. A topic that is not an image topic of the bag, a topic given twice, or the option with a dataset type other than a ROS 2 bag is refused: `basalt_calibrate` exits 1, and `basalt_calibrate_imu` fails at `load_dataset`.
 - `basalt_calibrate_imu --gui-press <buttons>` presses GUI buttons in order at start and waits for each, and `--gui-quit` exits afterwards. An unknown button name exits 1 before anything runs, and the presses stop at the first that fails: exit 1 if a button failed, 2 if `optimize` did not converge in 200 iterations, else 0.

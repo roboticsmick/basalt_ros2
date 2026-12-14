@@ -40,6 +40,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/calibration/calibration.hpp>
 
 #include <tbb/concurrent_unordered_map.h>
+#include <algorithm>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -82,6 +83,32 @@ using CalibInitPoseMap =
 
 class CalibHelper {
  public:
+  /// @brief Long image side, in pixels, above which detectCorners() warns.
+  ///
+  /// Measured on one camera only: 2784 x 2436 detects every frame and
+  /// 5568 x 4872 does not; the value between them is an assumption.
+  static constexpr size_t DETECT_WARN_LONG_SIDE_PX = 4000;
+  static_assert(DETECT_WARN_LONG_SIDE_PX > 0, "divisor in detectDownscale");
+
+  /// @brief Whether an image is large enough for the tag detector to miss tags.
+  /// @param width Image width in pixels.
+  /// @param height Image height in pixels.
+  /// @return True when the longer side exceeds DETECT_WARN_LONG_SIDE_PX.
+  [[nodiscard]] static bool imageMayLoseTags(size_t width, size_t height) {
+    return std::max(width, height) > DETECT_WARN_LONG_SIDE_PX;
+  }
+
+  /// @brief Smallest integer downscale that brings the longer side to
+  /// DETECT_WARN_LONG_SIDE_PX or less.
+  /// @param width Image width in pixels.
+  /// @param height Image height in pixels.
+  /// @return 1 for an image that needs no downscale, else the factor.
+  [[nodiscard]] static size_t detectDownscale(size_t width, size_t height) {
+    const size_t long_side = std::max(width, height);
+    if (long_side <= DETECT_WARN_LONG_SIDE_PX) return 1;
+    return (long_side + DETECT_WARN_LONG_SIDE_PX - 1) / DETECT_WARN_LONG_SIDE_PX;
+  }
+
   static void detectCorners(const VioDatasetPtr& vio_data,
                             const AprilGrid& april_grid,
                             CalibCornerMap& calib_corners,
