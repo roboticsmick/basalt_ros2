@@ -1193,17 +1193,20 @@ def test_stamp_that_cannot_be_written_leaves_no_cache(tmp_path: Path, frames, pr
 IMU_BINARY = BINARY.parent / 'basalt_calibrate_imu'
 BAG_TOPICS = ('/cam_a/image_raw', '/cam_b/image_raw')
 BAG_IMU_TOPIC = '/imu/data'
+BAG_MOCAP_TOPIC = '/mocap/pose'
 
 
 def _write_bag(path: Path, pairs: list[tuple[np.ndarray, np.ndarray]], images: bool = True,
-               tamper=None, imu: bool = True, extra_imu_ns: tuple[int, ...] = ()) -> Path:
+               tamper=None, imu: bool = True, extra_imu_ns: tuple[int, ...] = (), mocap: bool = False) -> Path:
     """Write the frame pairs as a two-camera bag with one IMU message per frame; skips without ROS 2.
 
     With images or imu False those topics are declared but hold no message. tamper(frame, topic, msg), if
     given, may change each image message before it is written. extra_imu_ns adds IMU messages at those times.
+    mocap adds a motion capture topic with one fixed pose per frame.
     """
     rosbag2_py = pytest.importorskip('rosbag2_py')
     from rclpy.serialization import serialize_message
+    from geometry_msgs.msg import TransformStamped
     from sensor_msgs.msg import Image, Imu
 
     writer = rosbag2_py.SequentialWriter()
@@ -1211,6 +1214,8 @@ def _write_bag(path: Path, pairs: list[tuple[np.ndarray, np.ndarray]], images: b
                 rosbag2_py.ConverterOptions('', ''))
     types = {BAG_TOPICS[0]: 'sensor_msgs/msg/Image', BAG_TOPICS[1]: 'sensor_msgs/msg/Image',
              BAG_IMU_TOPIC: 'sensor_msgs/msg/Imu'}
+    if mocap:
+        types[BAG_MOCAP_TOPIC] = 'geometry_msgs/msg/TransformStamped'
     for i, (name, msg_type) in enumerate(types.items()):
         writer.create_topic(rosbag2_py.TopicMetadata(id=i, name=name, type=msg_type, serialization_format='cdr'))
     with_imu = imu
@@ -1221,6 +1226,10 @@ def _write_bag(path: Path, pairs: list[tuple[np.ndarray, np.ndarray]], images: b
         imu.linear_acceleration.z = 9.81
         if with_imu:
             writer.write(BAG_IMU_TOPIC, serialize_message(imu), t_ns)
+        if mocap:
+            pose = TransformStamped()
+            pose.header.stamp = imu.header.stamp
+            writer.write(BAG_MOCAP_TOPIC, serialize_message(pose), t_ns)
         for topic, img in zip(BAG_TOPICS, pair if images else ()):
             msg = Image()
             msg.header.stamp = imu.header.stamp
@@ -1455,6 +1464,17 @@ def test_imu_stage_init_opt_needs_imu_samples(tmp_path: Path, bag: Path, frames)
     ok = _run_imu_gui(bag, result, grid, press, BAG_TOPICS[:1])
     assert ok.returncode == 0, ok.stdout[-2000:] + ok.stderr[-2000:]
     assert 'IMU dt: 0.1 freq: 10\n' in ok.stdout, ok.stdout[-2000:]
+
+
+def test_imu_stage_init_mocap_needs_imu_samples(tmp_path: Path, bag: Path, frames) -> None:
+    """init_mocap read gyro sample -1 when the bag had motion capture poses and fewer than two IMU samples."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1]).returncode == 0
+    no_imu = _write_bag(tmp_path / 'mocap_no_imu', frames, imu=False, mocap=True)
+    proc = _run_imu_gui(no_imu, result, grid, ('load_dataset', 'init_mocap'), BAG_TOPICS[:1])
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert 'init_mocap not run' in proc.stderr, proc.stderr[-2000:]
 
 
 @pytest.mark.parametrize('content', ['', '{"value0": {"T_imu_cam": ['])
