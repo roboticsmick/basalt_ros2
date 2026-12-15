@@ -46,7 +46,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <atomic>
 #include <iostream>
 #include <limits>
+#include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include <basalt/calibration/aprilgrid.h>
 #include <basalt/calibration/calibration_helper.h>
@@ -113,6 +116,8 @@ class CamImuCalib {
   bool optimizeWithParam(bool print_info,
                          std::map<std::string, double> *stats = nullptr);
 
+  /// @brief Write calibration.json, and calibration.yaml when asked, into
+  /// the result folder. Refused before init_opt; reports a failed write.
   void saveCalib();
 
   void saveMocapCalib();
@@ -165,6 +170,14 @@ class CamImuCalib {
   /// @brief Load the corner and pose caches when their stamp is this
   /// dataset's; otherwise leave the maps empty and say so.
   void loadCaches();
+
+  /// A panel button: its name without "ui." and its action; optimize has
+  /// none, pressButton runs optimizeToConvergence for it.
+  using ButtonAction = void (CamImuCalib::*)();
+
+  /// @brief Every panel button with its action, in display order. The one
+  /// list behind buttonNames() and pressButton().
+  static const std::vector<std::pair<std::string, ButtonAction>> &buttons();
 
   /// @brief optimize for pressButton: iterate until converged.
   /// @return 0 converged, 1 optimisation not set up, 2 not converged.

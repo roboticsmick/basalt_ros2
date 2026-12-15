@@ -384,9 +384,9 @@ void CamCalib::finishRunAll() {
 
 bool CamCalib::reloadSavedCalib() {
   BASALT_ASSERT(calib_opt);
-  // WHY: loadCalib keeps the model it has when the file cannot be opened and
-  // throws on one it cannot parse, and neither may pass as a reload. A new
-  // calibration object is the only sign that the file was read.
+  // WHY: loadCalib keeps the model it has when the file cannot be opened or
+  // parsed, and that may not pass as a reload. A new calibration object is
+  // the only sign that the file was read.
   const auto before = calib_opt->calib;
   try {
     calib_opt->loadCalib(cache_path);
@@ -795,6 +795,32 @@ void CamCalib::detectAndCacheCorners() {
             << std::endl;
 }
 
+namespace {
+
+/// @brief Image size of each camera, from the first frame that has an image
+/// for every camera.
+/// @param dataset dataset to read.
+/// @param res receives one width and height per camera.
+/// @return false when no frame has an image for every camera.
+bool firstFullFrameResolution(VioDataset &dataset,
+                              Eigen::aligned_vector<Eigen::Vector2i> &res) {
+  const std::vector<int64_t> &stamps = dataset.get_image_timestamps();
+  for (size_t f = 0; f < stamps.size(); f++) {
+    const std::vector<ImageData> img = dataset.get_image_data(stamps[f]);
+    bool full = img.size() == dataset.get_num_cams();
+    for (size_t i = 0; full && i < img.size(); i++) {
+      full = img[i].img != nullptr;
+    }
+    if (!full) continue;
+    res.clear();
+    for (const ImageData &d : img) res.emplace_back(d.img->w, d.img->h);
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
 void CamCalib::initCamIntrinsics() {
   if (calib_corners.empty()) {
     std::cerr << "No corners detected. Press detect_corners to start corner "
@@ -825,6 +851,18 @@ void CamCalib::initCamIntrinsics() {
 
   for (size_t i = 0; i < corners_per_cam.size(); i++) {
     std::cout << "  Camera " << i << ": " << corners_per_cam[i] << " detections" << std::endl;
+  }
+
+  // WHY: the size probe indexed the timestamp past the last frame and read a
+  // null image when no frame had an image for every camera, as in a bag
+  // whose frames of one camera are all skipped as malformed; it segfaulted.
+  Eigen::aligned_vector<Eigen::Vector2i> resolution;
+  if (!firstFullFrameResolution(*vio_dataset, resolution)) {
+    std::cerr << "ERROR: no frame has an image from every camera, so the "
+                 "image size is unknown; intrinsics not initialised"
+              << std::endl;
+    calib_opt.reset();
+    return;
   }
 
   if (!calib_opt) calib_opt.reset(new PosesOptimization);
@@ -1001,36 +1039,7 @@ void CamCalib::initCamIntrinsics() {
   std::cout << "  4. optimize        - Refine ALL parameters (including distortion)" << std::endl;
   std::cout << "  5. save_calib      - Save final calibration.json" << std::endl;
 
-  // set resolution
-  {
-    size_t img_idx = 1;
-    int64_t t_ns = vio_dataset->get_image_timestamps()[img_idx];
-    auto img_data = vio_dataset->get_image_data(t_ns);
-
-    // Find the frame with all valid images
-    while (img_idx < vio_dataset->get_image_timestamps().size()) {
-      bool img_data_valid = true;
-      for (size_t i = 0; i < vio_dataset->get_num_cams(); i++) {
-        if (!img_data[i].img.get()) img_data_valid = false;
-      }
-
-      if (!img_data_valid) {
-        img_idx++;
-        int64_t t_ns_new = vio_dataset->get_image_timestamps()[img_idx];
-        img_data = vio_dataset->get_image_data(t_ns_new);
-      } else {
-        break;
-      }
-    }
-
-    Eigen::aligned_vector<Eigen::Vector2i> res;
-
-    for (size_t i = 0; i < vio_dataset->get_num_cams(); i++) {
-      res.emplace_back(img_data[i].img->w, img_data[i].img->h);
-    }
-
-    calib_opt->setResolution(res);
-  }
+  calib_opt->setResolution(resolution);
 }
 
 void CamCalib::initCamPoses() {

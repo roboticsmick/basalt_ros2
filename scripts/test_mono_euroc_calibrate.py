@@ -573,12 +573,16 @@ def test_calibration_guards_selftest() -> None:
     assert 'PASS cost_drop_decision' in proc.stdout
     assert 'PASS fixed_intrinsics_stay_fixed' in proc.stdout
     assert 'PASS mask_zeroes_only_fixed_blocks' in proc.stdout
+    assert 'PASS mask_follows_the_model' in proc.stdout
     assert 'PASS measurements_can_be_replaced' in proc.stdout
     assert 'PASS reject_rule_selects_corners' in proc.stdout
     assert 'PASS reject_rule_drops_frames' in proc.stdout
     assert 'PASS reject_passes_stop_rule' in proc.stdout
     assert 'PASS exit_codes_rank_failure_first' in proc.stdout
     assert 'PASS spline_knots_follow_poses' in proc.stdout
+    assert 'PASS spline_knots_across_poses' in proc.stdout
+    assert 'PASS spline_relative_cost_stop' in proc.stdout
+    assert 'PASS large_image_rule' in proc.stdout
 
 
 def test_holdout_and_cache_reuse_repeat_byte_identical(tmp_path: Path, many_frames) -> None:
@@ -848,6 +852,20 @@ def test_gui_run_all_writes_the_headless_files(tmp_path: Path, frames, press: tu
         status = json.loads((tmp_path / 'gui' / 'run_status.json').read_text())
         assert status['radtan8_terms'] == 4 and status['holdout']['corners'] > 0
         assert status['reject']['frames_dropped'] == 1
+
+
+@pytest.mark.parametrize('content', ['', '{"value0": {"T_imu_cam": ['])
+def test_gui_load_dataset_survives_an_unreadable_calibration(tmp_path: Path, frames, content: str) -> None:
+    """A truncated or empty calibration.json in the result folder ended the GUI at load_dataset."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    result = tmp_path / 'gui'
+    result.mkdir()
+    (result / 'calibration.json').write_text(content)
+    gui = _run_gui(dataset, result, grid, ['pinhole'], ('load_dataset', 'run_all'))
+    assert gui.returncode == 0, gui.stdout[-3000:] + gui.stderr[-3000:]
+    assert 'calibration.json cannot be read' in gui.stderr
+    assert _intrinsics(result)[0]['fx'] == pytest.approx(K_TRUE[0, 0], rel=0.005)
 
 
 def test_gui_optimize_refused_after_run_all(tmp_path: Path, frames) -> None:
@@ -1177,8 +1195,13 @@ BAG_TOPICS = ('/cam_a/image_raw', '/cam_b/image_raw')
 BAG_IMU_TOPIC = '/imu/data'
 
 
-def _write_bag(path: Path, pairs: list[tuple[np.ndarray, np.ndarray]]) -> Path:
-    """Write the frame pairs as a two-camera bag with a few IMU messages; skips without ROS 2."""
+def _write_bag(path: Path, pairs: list[tuple[np.ndarray, np.ndarray]], images: bool = True,
+               tamper=None, imu: bool = True, extra_imu_ns: tuple[int, ...] = ()) -> Path:
+    """Write the frame pairs as a two-camera bag with one IMU message per frame; skips without ROS 2.
+
+    With images or imu False those topics are declared but hold no message. tamper(frame, topic, msg), if
+    given, may change each image message before it is written. extra_imu_ns adds IMU messages at those times.
+    """
     rosbag2_py = pytest.importorskip('rosbag2_py')
     from rclpy.serialization import serialize_message
     from sensor_msgs.msg import Image, Imu
@@ -1190,19 +1213,28 @@ def _write_bag(path: Path, pairs: list[tuple[np.ndarray, np.ndarray]]) -> Path:
              BAG_IMU_TOPIC: 'sensor_msgs/msg/Imu'}
     for i, (name, msg_type) in enumerate(types.items()):
         writer.create_topic(rosbag2_py.TopicMetadata(id=i, name=name, type=msg_type, serialization_format='cdr'))
+    with_imu = imu
     for i, pair in enumerate(pairs):
         t_ns = s2e.FIRST_TIMESTAMP_NS + i * s2e.TIMESTAMP_STEP_NS
         imu = Imu()
         imu.header.stamp.sec, imu.header.stamp.nanosec = divmod(t_ns, 10**9)
         imu.linear_acceleration.z = 9.81
-        writer.write(BAG_IMU_TOPIC, serialize_message(imu), t_ns)
-        for topic, img in zip(BAG_TOPICS, pair):
+        if with_imu:
+            writer.write(BAG_IMU_TOPIC, serialize_message(imu), t_ns)
+        for topic, img in zip(BAG_TOPICS, pair if images else ()):
             msg = Image()
             msg.header.stamp = imu.header.stamp
             msg.height, msg.width = img.shape
             msg.encoding, msg.step = 'mono8', img.shape[1]
             msg.data = img.tobytes()
+            if tamper is not None:
+                tamper(i, topic, msg)
             writer.write(topic, serialize_message(msg), t_ns)
+    for t_ns in extra_imu_ns:
+        imu = Imu()
+        imu.header.stamp.sec, imu.header.stamp.nanosec = divmod(t_ns, 10**9)
+        imu.linear_acceleration.z = 9.81
+        writer.write(BAG_IMU_TOPIC, serialize_message(imu), t_ns)
     del writer   # closes the bag
     return path
 
@@ -1261,6 +1293,7 @@ def test_bag_cam_topics_order_sets_camera_ids(tmp_path: Path, bag: Path) -> None
     (('/nope',), "'/nope' is not an image topic of this bag"),
     ((BAG_IMU_TOPIC,), f"'{BAG_IMU_TOPIC}' is not an image topic of this bag"),
     ((BAG_TOPICS[0], BAG_TOPICS[0]), 'is given twice'),
+    ((f'{BAG_TOPICS[0]} {BAG_TOPICS[1]}',), 'holds whitespace'),
 ])
 def test_bag_cam_topics_bad_list_refused(tmp_path: Path, bag: Path, topics: tuple[str, ...], message: str) -> None:
     result = tmp_path / 'result'
@@ -1280,6 +1313,52 @@ def test_bag_corner_cache_of_another_topic_refused(tmp_path: Path, bag: Path) ->
     assert 'another dataset' in proc.stderr
 
 
+TAMPERED_FRAME = 3
+
+
+def _short_data(msg) -> None:
+    msg.data = bytes(msg.data)[:len(msg.data) // 2]
+
+
+def _huge_step(msg) -> None:
+    msg.step = 2**31
+
+
+def _long_frame_id(msg) -> None:
+    msg.header.frame_id = '9' * 25
+
+
+@pytest.mark.parametrize('change, skipped_frames', [(_short_data, 1), (_huge_step, 1), (_long_frame_id, 0)])
+def test_bag_image_that_does_not_fit_its_data_is_skipped(tmp_path: Path, frames, change, skipped_frames: int) -> None:
+    """The reader trusted width, height and step against the data size, and std::stol threw on a long frame_id."""
+    def tamper(frame: int, topic: str, msg) -> None:
+        if frame == TAMPERED_FRAME and topic == BAG_TOPICS[0]:
+            change(msg)
+
+    bag_path = _write_bag(tmp_path / 'tampered', frames, tamper=tamper)
+    result = tmp_path / 'result'
+    proc = _run_bag(bag_path, result, _aprilgrid(tmp_path), ['pinhole'], BAG_TOPICS[:1])
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    # Each read of the frame reports it; only the tampered frame is reported.
+    skipped = {line for line in proc.stderr.splitlines() if 'frame skipped' in line}
+    assert len(skipped) == skipped_frames, proc.stderr[-2000:]
+    assert _intrinsics(result)[0]['fx'] == pytest.approx(K_TRUE[0, 0], rel=0.005)
+
+
+def test_bag_camera_with_every_frame_bad_is_refused(tmp_path: Path, frames) -> None:
+    """The image size probe read past the last frame and a null image when no frame had both cameras."""
+    def tamper(frame: int, topic: str, msg) -> None:
+        if topic == BAG_TOPICS[1]:
+            _short_data(msg)
+
+    bag_path = _write_bag(tmp_path / 'right_bad', frames, tamper=tamper)
+    result = tmp_path / 'result'
+    proc = _run_bag(bag_path, result, _aprilgrid(tmp_path), ['pinhole', 'pinhole'])
+    assert proc.returncode == 1, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert 'no frame has an image from every camera' in proc.stderr, proc.stderr[-2000:]
+    assert not (result / 'calibration.json').exists()
+
+
 def test_cam_topics_refused_for_a_dataset_without_topics(tmp_path: Path, frames) -> None:
     dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
     proc = _run(dataset, tmp_path / 'result', _aprilgrid(tmp_path), ['pinhole'], ('--cam-topics', '/cam'))
@@ -1289,11 +1368,11 @@ def test_cam_topics_refused_for_a_dataset_without_topics(tmp_path: Path, frames)
 
 
 def _run_imu_gui(bag_path: Path, result: Path, grid: Path, press: tuple[str, ...],
-                 topics: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+                 topics: tuple[str, ...] = (), extra: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
     """Run basalt_calibrate_imu in an offscreen window with scripted button presses."""
     assert IMU_BINARY.is_file(), f'build basalt_calibrate_imu first: {IMU_BINARY}'
     cmd = [str(IMU_BINARY), '--dataset-path', str(bag_path), '--dataset-type', 'bag2', '--aprilgrid', str(grid),
-           '--result-path', str(result), '--gui-press', *press, '--gui-quit']
+           '--result-path', str(result), '--gui-press', *press, '--gui-quit', *extra]
     if topics:
         cmd += ['--cam-topics', *topics]
     env = dict(os.environ, PANGOLIN_WINDOW_URI='headless://')
@@ -1313,6 +1392,21 @@ def test_imu_stage_refuses_a_camera_count_other_than_the_calibration(tmp_path: P
     ok = _run_imu_gui(bag, result, grid, ('load_dataset', 'detect_corners', 'init_cam_poses'), BAG_TOPICS[:1])
     assert ok.returncode == 0, ok.stdout[-2000:] + ok.stderr[-2000:]
     assert (result / 'calib-cam-imu_init_poses.cereal').is_file()
+
+
+def test_imu_stage_refuses_fewer_extrinsics_than_intrinsics(tmp_path: Path, bag: Path) -> None:
+    """A hand-edited calibration.json with a T_imu_cam entry missing read past T_i_c in the solver."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(bag, result, grid, ['pinhole', 'pinhole']).returncode == 0
+    calib_file = result / 'calibration.json'
+    calib = json.loads(calib_file.read_text())
+    del calib['value0']['T_imu_cam'][1]
+    calib_file.write_text(json.dumps(calib))
+    proc = _run_imu_gui(bag, result, grid, ('load_dataset', 'detect_corners'))
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert 'has 2 intrinsics and 1 extrinsics' in proc.stderr, proc.stderr[-2000:]
+    assert 'Started detecting corners' not in proc.stdout
 
 
 @pytest.mark.parametrize('press, topics, message', [
@@ -1341,6 +1435,135 @@ def test_imu_stage_optimize_needs_init_opt(tmp_path: Path, bag: Path) -> None:
     assert 'optimisation not set up' in proc.stderr
 
 
+def test_imu_stage_init_opt_needs_imu_samples(tmp_path: Path, bag: Path, frames) -> None:
+    """The IMU rate read gyro samples 0 to 100 unchecked: past the end of a short bag, or of an empty list."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1]).returncode == 0
+    press = ('load_dataset', 'detect_corners', 'init_cam_poses', 'init_opt')
+    no_imu = _write_bag(tmp_path / 'no_imu', frames, imu=False)
+    proc = _run_imu_gui(no_imu, result, grid, press, BAG_TOPICS[:1])
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert 'needs at least two IMU samples' in proc.stderr and '(0 accel, 0 gyro)' in proc.stderr
+    # init_cam_imu comes before init_opt in the usual order; it read gyro sample -1 with fewer than two.
+    one_imu = _write_bag(tmp_path / 'one_imu', frames, imu=False, extra_imu_ns=(s2e.FIRST_TIMESTAMP_NS,))
+    for bag_path, counts in ((no_imu, '(0 accel, 0 gyro)'), (one_imu, '(1 accel, 1 gyro)')):
+        proc = _run_imu_gui(bag_path, result, grid, press[:-1] + ('init_cam_imu',), BAG_TOPICS[:1])
+        assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+        assert counts in proc.stderr and 'init_cam_imu not run' in proc.stderr, proc.stderr[-2000:]
+    # One IMU message per frame: the rate comes from the 11 gaps there are.
+    ok = _run_imu_gui(bag, result, grid, press, BAG_TOPICS[:1])
+    assert ok.returncode == 0, ok.stdout[-2000:] + ok.stderr[-2000:]
+    assert 'IMU dt: 0.1 freq: 10\n' in ok.stdout, ok.stdout[-2000:]
+
+
+@pytest.mark.parametrize('content', ['', '{"value0": {"T_imu_cam": ['])
+def test_imu_stage_unreadable_calibration_is_refused(tmp_path: Path, bag: Path, content: str) -> None:
+    """A truncated or empty calibration.json ended the program at load_dataset."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    result.mkdir()
+    (result / 'calibration.json').write_text(content)
+    proc = _run_imu_gui(bag, result, grid, ('load_dataset', 'detect_corners'), BAG_TOPICS[:1])
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert 'calibration.json cannot be read' in proc.stderr and 'Started detecting corners' not in proc.stdout
+
+
+def test_imu_stage_buttons_fail_without_corners_or_poses(tmp_path: Path, bag: Path, frames) -> None:
+    """detect_corners with no corner, and init_cam_poses with no pose, must report failure to a script."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1]).returncode == 0
+    blank = np.full_like(frames[0][0], 128)
+    blank_bag = _write_bag(tmp_path / 'blank', [(blank, blank)] * len(frames))
+    detect = _run_imu_gui(blank_bag, result, grid, ('load_dataset', 'detect_corners'), BAG_TOPICS[:1])
+    assert detect.returncode == 1, detect.stdout[-2000:] + detect.stderr[-2000:]
+    assert 'detect_corners did not finish' in detect.stderr
+    # The empty corner cache is stamped for this bag, so the next load uses it.
+    poses = _run_imu_gui(blank_bag, result, grid, ('load_dataset', 'init_cam_poses'), BAG_TOPICS[:1])
+    assert poses.returncode == 1, poses.stdout[-2000:] + poses.stderr[-2000:]
+    assert 'Loaded detected corners' in poses.stdout and 'Computed 0 initial poses' in poses.stdout
+    assert 'init_cam_poses did not finish' in poses.stderr
+
+
+def test_imu_stage_cam_topics_refused_for_a_dataset_without_topics(tmp_path: Path, frames) -> None:
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    result = tmp_path / 'result'
+    result.mkdir()
+    cmd = [str(IMU_BINARY), '--dataset-path', str(dataset), '--dataset-type', 'euroc', '--aprilgrid',
+           str(_aprilgrid(tmp_path)), '--result-path', str(result), '--gui-press', 'load_dataset', '--gui-quit',
+           '--cam-topics', '/cam']
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
+                          env=dict(os.environ, PANGOLIN_WINDOW_URI='headless://'))
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert '--cam-topics needs a ROS 2 bag' in proc.stderr and 'load_dataset did not finish' in proc.stderr
+
+
+def test_imu_stage_unconverged_optimize_stops_the_presses(tmp_path: Path, bag: Path) -> None:
+    """Exit 2 from optimize must end the presses, so save_calib cannot overwrite the camera calibration."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1]).returncode == 0
+    before = (result / 'calibration.json').read_bytes()
+    # The bag's IMU says the camera stands still while the poses move; with tiny noise values the solve
+    # cannot settle.
+    press = ('load_dataset', 'detect_corners', 'init_cam_poses', 'init_cam_imu', 'init_opt', 'optimize', 'save_calib')
+    proc = _run_imu_gui(bag, result, grid, press, BAG_TOPICS[:1], ('--accel-noise-std', '1e-6', '--gyro-noise-std', '1e-6'))
+    assert proc.returncode == 2, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert 'optimize did not converge' in proc.stderr and 'Saved calibration' not in proc.stdout
+    assert (result / 'calibration.json').read_bytes() == before
+
+
+def test_imu_stage_saves_the_default_noise_values(tmp_path: Path, bag: Path) -> None:
+    """Without noise flags the saved calibration carries the BNO086 defaults (owner, 2026-12-14)."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1]).returncode == 0
+    press = ('load_dataset', 'detect_corners', 'init_cam_poses', 'init_cam_imu', 'init_opt', 'optimize', 'save_calib')
+    proc = _run_imu_gui(bag, result, grid, press, BAG_TOPICS[:1])
+    assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
+    calib = json.loads((result / 'calibration.json').read_text())['value0']
+    expected = {'accel_noise_std': 0.02, 'gyro_noise_std': 0.0005, 'accel_bias_std': 0.001, 'gyro_bias_std': 0.0001}
+    assert {key: calib[key] for key in expected} == {key: [value] * 3 for key, value in expected.items()}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason='root can write a read-only file')
+def test_imu_stage_save_calib_reports_failure(tmp_path: Path, bag: Path) -> None:
+    """save_calib before init_opt reported success, a failed write printed Saved, and a YAML error ended the program."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1]).returncode == 0
+    early = _run_imu_gui(bag, result, grid, ('load_dataset', 'save_calib'), BAG_TOPICS[:1])
+    assert early.returncode == 1, early.stdout[-2000:] + early.stderr[-2000:]
+    assert 'nothing to save' in early.stderr and 'Saved calibration' not in early.stdout
+
+    press = ('load_dataset', 'detect_corners', 'init_cam_poses', 'init_cam_imu', 'init_opt', 'optimize', 'save_calib')
+    # The YAML writer throws when its target cannot be opened; a folder of that name does it.
+    (result / 'calibration.yaml').mkdir()
+    yaml = _run_imu_gui(bag, result, grid, press, BAG_TOPICS[:1], ('--output-format', 'yaml'))
+    assert yaml.returncode == 1, yaml.stdout[-2000:] + yaml.stderr[-2000:]
+    assert 'Cannot write calibration YAML' in yaml.stderr
+    (result / 'calibration.yaml').rmdir()
+
+    (result / 'calibration.json').chmod(0o444)
+    read_only = _run_imu_gui(bag, result, grid, press, BAG_TOPICS[:1])
+    assert read_only.returncode == 1, read_only.stdout[-2000:] + read_only.stderr[-2000:]
+    assert 'cannot write' in read_only.stderr and 'Saved calibration' not in read_only.stdout
+
+
+def test_imu_stage_refuses_a_stray_timestamp(tmp_path: Path, bag: Path, frames) -> None:
+    """One IMU message stamped far from the rest asked the spline for more knots than an int holds."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1]).returncode == 0
+    # 2e4 s after the frames: 2 million knots at 10 ms, over the limit but cheap if the check is missing.
+    stray = _write_bag(tmp_path / 'stray', frames, extra_imu_ns=(s2e.FIRST_TIMESTAMP_NS + 2 * 10**13,))
+    press = ('load_dataset', 'detect_corners', 'init_cam_poses', 'init_opt')
+    proc = _run_imu_gui(stray, result, grid, press, BAG_TOPICS[:1])
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert 'too long for the spline' in proc.stderr and 'Initialized optimization' not in proc.stdout
+
+
 @pytest.mark.parametrize('flag', ['--accel-noise-std', '--gyro-noise-std', '--accel-bias-std', '--gyro-bias-std'])
 @pytest.mark.parametrize('value', ['0', '-0.01', 'nan', 'inf'])
 def test_imu_stage_noise_values_must_be_positive_and_finite(tmp_path: Path, flag: str, value: str) -> None:
@@ -1361,6 +1584,19 @@ def test_imu_stage_bag_that_cannot_be_opened_is_refused(tmp_path: Path) -> None:
     proc = _run_imu_gui(broken, result, _aprilgrid(tmp_path), ('load_dataset', 'detect_corners'))
     assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
     assert 'dataset could not be read' in proc.stderr and 'Started detecting corners' not in proc.stdout
+
+
+def test_imu_stage_bag_without_image_messages_is_refused(tmp_path: Path, bag: Path, frames) -> None:
+    """A bag whose image topic holds no message read as a dataset with no frames; the slider and plots read frame 0."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1]).returncode == 0
+    empty = _write_bag(tmp_path / 'no_images', frames, images=False)
+    proc = _run_imu_gui(empty, result, grid, ('load_dataset', 'detect_corners'), BAG_TOPICS[:1])
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    # The bag was read and the topic found; only the frames are missing.
+    assert 'Total images indexed: 0' in proc.stdout and f'cam_topics: {BAG_TOPICS[0]}' in proc.stdout
+    assert 'has no images' in proc.stderr and 'Started detecting corners' not in proc.stdout
 
 
 def test_imu_stage_cache_of_another_topic_is_not_used(tmp_path: Path, bag: Path) -> None:

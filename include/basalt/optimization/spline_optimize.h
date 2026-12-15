@@ -142,29 +142,48 @@ class SplineOptimization {
 
   void resetMocapCalib() { mocap_calib.reset(new MocapCalibration<Scalar>); }
 
+  /// @brief Load calibration.json from a folder.
+  ///
+  /// A file that cannot be opened or parsed leaves the calibration as it was.
+  /// @param p folder path ending in a separator.
   void loadCalib(const std::string& p) {
     std::string path = p + "calibration.json";
 
     std::ifstream is(path);
 
-    if (is.good()) {
-      cereal::JSONInputArchive archive(is);
-      calib.reset(new Calibration<Scalar>);
-      archive(*calib);
-      std::cout << "Loaded calibration from: " << path << std::endl;
-    } else {
+    if (!is.good()) {
       std::cerr << "No calibration found. Run camera calibration first!!!"
                 << std::endl;
+      return;
     }
+    typename Calibration<Scalar>::Ptr loaded(new Calibration<Scalar>);
+    // WHY: cereal throws on a truncated or empty file, and the exception
+    // ended the program at load_dataset.
+    try {
+      cereal::JSONInputArchive archive(is);
+      archive(*loaded);
+    } catch (const std::exception& e) {
+      std::cerr << "ERROR: " << path << " cannot be read: " << e.what()
+                << std::endl;
+      return;
+    }
+    calib = loaded;
+    std::cout << "Loaded calibration from: " << path << std::endl;
   }
 
-  void saveCalib(const std::string& path) const {
-    if (calib) {
-      std::ofstream os(path + "calibration.json");
+  /// @brief Write calibration.json into a folder.
+  /// @param path folder path ending in a separator.
+  /// @return true when there was a calibration and the file was written.
+  [[nodiscard]] bool saveCalib(const std::string& path) const {
+    if (!calib) return false;
+    std::ofstream os(path + "calibration.json");
+    {
+      // The archive writes its last bytes when it goes out of scope.
       cereal::JSONOutputArchive archive(os);
-
       archive(*calib);
     }
+    os.close();
+    return !os.fail();
   }
 
   void saveMocapCalib(const std::string& path,
@@ -312,9 +331,9 @@ class SplineOptimization {
   // low, those steps were rejected and the solve stalled near 100 px.
   void setKnotsFromPoses() {
     BASALT_ASSERT(!pose_measurements.empty());
-    const int num_knots = static_cast<int>(spline.numKnots());
+    const int64_t num_knots = static_cast<int64_t>(spline.numKnots());
     size_t j = 0;
-    for (int i = 0; i < num_knots; i++) {
+    for (int64_t i = 0; i < num_knots; i++) {
       // Knot i has its largest weight at this time.
       const int64_t t_ns = min_time_us + (2 * i - (N - 2)) * dt_ns / 2;
       while (j + 1 < pose_measurements.size() &&
@@ -339,13 +358,26 @@ class SplineOptimization {
     }
   }
 
-  void init() {
-    int64_t time_interval_us = max_time_us - min_time_us;
+  /// Most spline knots init() builds: 10^4 s at the default 10 ms.
+  static constexpr int64_t MAX_KNOTS = 1000000;
 
+  /// @brief Knots init() needs to span every measurement added so far.
+  int64_t knotsNeeded() const {
+    if (max_time_us < min_time_us) return 0;
+    return (max_time_us - min_time_us) / dt_ns + N + 1;
+  }
+
+  /// @brief Build the spline over the measurements, then size the problem.
+  /// Needs at least one pose measurement and knotsNeeded() <= MAX_KNOTS.
+  void init() {
     if (spline.numKnots() == 0) {
+      // WHY: one message stamped far from the rest (an IMU stamp of 0 in a
+      // bag of epoch stamps) asked for 10^11 knots, past int, and the
+      // knot times in setKnotsFromPoses overflowed.
+      BASALT_ASSERT(knotsNeeded() <= MAX_KNOTS);
       spline.setStartTimeNs(min_time_us);
       spline.setKnots(pose_measurements.front().data,
-                      time_interval_us / dt_ns + N + 1);
+                      static_cast<int>(knotsNeeded()));
       setKnotsFromPoses();
     }
     small_cost_steps_ = 0;

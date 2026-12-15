@@ -10,12 +10,16 @@
 
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <set>
 #include <string>
 #include <vector>
+
+#include <unistd.h>
 
 #include <basalt/calibration/calibration_helper.h>
 #include <basalt/optimization/poses_optimize.h>
@@ -199,6 +203,45 @@ bool fixedIntrinsicsStayFixed() {
   for (const int k : fixed) ok = ok && p[k] == 0.0;
   ok = ok && p[4] != 0.0 && p[5] != 0.0 && p[0] != 590.0;
   return check(ok, "fixed_intrinsics_stay_fixed");
+}
+
+/// H-G2f: the fixed-parameter mask is dropped with the model it was set
+/// for (resetCalib, a calibration.json that loads) and kept when nothing
+/// replaces the model (no file, a file that cannot be parsed). An empty list
+/// frees the camera.
+bool maskFollowsTheModel() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() /
+                       ("calib_guards_mask_" + std::to_string(::getpid()));
+  fs::create_directories(dir);
+  const std::string folder = dir.string() + "/";
+  const std::vector<int> high = {8, 9, 10, 11};
+  basalt::PosesOptimization po;
+  po.resetCalib(1, {"pinhole-radtan8"});
+  po.saveCalib(folder);
+  const auto mask_is = [&po](const std::vector<int> &want) {
+    return po.fixedIntrinsics().size() == 1 && po.fixedIntrinsics()[0] == want;
+  };
+
+  bool ok = po.setFixedIntrinsics(0, high) && mask_is(high);
+  po.resetCalib(1, {"pinhole-radtan8"});
+  ok = ok && po.fixedIntrinsics().empty();
+
+  ok = ok && po.setFixedIntrinsics(0, high);
+  po.loadCalib(folder + "missing/");
+  ok = ok && mask_is(high);
+  fs::create_directories(dir / "broken");
+  std::ofstream(folder + "broken/calibration.json") << "{\"value0\": {";
+  po.loadCalib(folder + "broken/");
+  ok = ok && mask_is(high);
+  po.loadCalib(folder);
+  ok = ok && po.fixedIntrinsics().empty();
+
+  ok = ok && po.setFixedIntrinsics(0, high) && po.setFixedIntrinsics(0, {}) &&
+       mask_is({});
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  return check(ok, "mask_follows_the_model");
 }
 
 /// H-G2: the mask zeroes the rows, columns and gradient of the fixed
@@ -425,6 +468,79 @@ bool splineKnotsFollowPoses() {
   return check(ok, "spline_knots_follow_poses");
 }
 
+// H-G4i: knots across more than two poses, with two poses at one time, and
+// knots before the first and past the last pose, which hold those poses.
+bool splineKnotsAcrossPoses() {
+  constexpr int64_t KNOT_DT_NS = 100000000;
+  constexpr int64_t MS = 1000000;
+  basalt::SplineOptimization<5, double> opt(KNOT_DT_NS);
+  opt.calib.reset(new basalt::Calibration<double>);
+  const auto at_x = [](double x) {
+    return Sophus::SE3d(Sophus::SO3d(), Eigen::Vector3d(x, 0, 0));
+  };
+  opt.addPoseMeasurement(0, at_x(0));
+  opt.addPoseMeasurement(500 * MS, at_x(1));
+  opt.addPoseMeasurement(500 * MS, at_x(1));
+  opt.addPoseMeasurement(1000 * MS, at_x(3));
+  opt.init();
+
+  // Knot i peaks at (2i - 3) * 50 ms: -150, -50, 50, ..., 1350 ms.
+  const std::vector<double> expected = {0,   0,   0.1, 0.3, 0.5, 0.7, 0.9, 1.2,
+                                        1.6, 2.0, 2.4, 2.8, 3,   3,   3,   3};
+  const auto &spline = opt.getSpline();
+  bool ok = spline.numKnots() == expected.size();
+  for (size_t i = 0; ok && i < expected.size(); i++) {
+    const Eigen::Vector3d p = spline.getKnot(i).translation();
+    ok = p.allFinite() && std::abs(p.x() - expected[i]) < 1e-9;
+    if (!ok) std::cout << "  knot " << i << " x " << p.x() << std::endl;
+  }
+  return check(ok, "spline_knots_across_poses");
+}
+
+// Regression for H-G4g4: on real bags the largest increment never fell under
+// stop_thresh, so the camera-IMU solve ran to its limit and reported "not
+// converged". stop_thresh 0 switches the increment test off, so only the
+// relative-cost stop can end this solve.
+bool splineRelativeCostStop() {
+  constexpr int64_t KNOT_DT_NS = 100000000;  // 10 knots a second
+  constexpr int64_t POSE_DT_NS = 10000000;   // 10 poses per knot
+  constexpr int NUM_POSES = 101;
+  constexpr int MAX_CALLS = 60;
+  basalt::SplineOptimization<5, double> opt(KNOT_DT_NS);
+  opt.resetCalib(1, {"pinhole"});
+  for (int i = 0; i < NUM_POSES; i++) {
+    const double t = 0.01 * i;
+    // Smooth path plus a fixed jitter large enough that the last small steps
+    // stay well above rounding noise; at 0.002 the second small step was
+    // decided by the sign of rounding noise and 1 run in 30 never stopped.
+    const double jitter = 0.1 * std::sin(7.3 * i) * std::cos(3.1 * i);
+    const Sophus::SE3d pose(
+        Sophus::SO3d::exp(Eigen::Vector3d(0.3 * t + jitter, 0.2 * t * t, 0)),
+        Eigen::Vector3d(t, 0.5 * t * t + jitter, -jitter));
+    opt.addPoseMeasurement(i * POSE_DT_NS, pose);
+  }
+  opt.init();
+
+  double error = 0;
+  double reproj = 0;
+  int num_points = 0;
+  int calls = 0;
+  bool converged = false;
+  while (!converged && calls < MAX_CALLS) {
+    converged = opt.optimize(false, true, false, false, false, false, 1.0, 0.0,
+                             error, num_points, reproj, false);
+    calls++;
+  }
+  // The first call must do work: an uninitialised spline also returns true.
+  // Two small accepted steps are needed, so it cannot stop before call 3.
+  const bool ok = converged && calls >= 3 && error > 0;
+  if (!ok) {
+    std::cout << "  converged " << converged << " after " << calls
+              << " calls, error " << error << std::endl;
+  }
+  return check(ok, "spline_relative_cost_stop");
+}
+
 // Regression for H-G8: 5568 x 4872 stills lost tags with no message.
 bool largeImageRule() {
   using basalt::CalibHelper;
@@ -449,12 +565,15 @@ int main() {
   if (!costDropDecision()) return 1;
   if (!fixedIntrinsicsStayFixed()) return 1;
   if (!maskZeroesOnlyFixedBlocks()) return 1;
+  if (!maskFollowsTheModel()) return 1;
   if (!measurementsCanBeReplaced()) return 1;
   if (!rejectRuleSelectsCorners()) return 1;
   if (!rejectRuleDropsFrames()) return 1;
   if (!rejectPassesStopRule()) return 1;
   if (!exitCodesRankFailureFirst()) return 1;
   if (!splineKnotsFollowPoses()) return 1;
+  if (!splineKnotsAcrossPoses()) return 1;
+  if (!splineRelativeCostStop()) return 1;
   if (!largeImageRule()) return 1;
   return 0;
 }

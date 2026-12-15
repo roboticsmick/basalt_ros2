@@ -86,20 +86,35 @@ class PosesOptimization {
     calib->T_i_c.resize(num_cams);
   }
 
+  /// @brief Load calibration.json from a folder.
+  ///
+  /// A file that cannot be opened or parsed leaves the calibration and the
+  /// fixed intrinsics as they were; a loaded file replaces the calibration
+  /// object, so a caller can tell the two apart.
+  /// @param p folder path ending in a separator.
   void loadCalib(const std::string &p) {
     std::string path = p + "calibration.json";
 
     std::ifstream is(path);
 
-    if (is.good()) {
-      cereal::JSONInputArchive archive(is);
-      calib.reset(new Calibration<Scalar>);
-      fixed_intrinsics.clear();
-      archive(*calib);
-      std::cout << "Loaded calibration from: " << path << std::endl;
-    } else {
+    if (!is.good()) {
       std::cout << "No calibration found" << std::endl;
+      return;
     }
+    std::shared_ptr<Calibration<Scalar>> loaded(new Calibration<Scalar>);
+    // WHY: cereal throws on a truncated or empty file, and the exception
+    // ended the GUI at load_dataset.
+    try {
+      cereal::JSONInputArchive archive(is);
+      archive(*loaded);
+    } catch (const std::exception &e) {
+      std::cerr << "ERROR: " << path << " cannot be read: " << e.what()
+                << std::endl;
+      return;
+    }
+    calib = loaded;
+    fixed_intrinsics.clear();
+    std::cout << "Loaded calibration from: " << path << std::endl;
   }
 
   void saveCalib(const std::string &path) const {
@@ -129,6 +144,12 @@ class PosesOptimization {
     fixed_intrinsics.resize(calib->intrinsics.size());
     fixed_intrinsics[cam_id] = indices;
     return true;
+  }
+
+  /// @brief Per camera, the intrinsic indices held fixed; empty when no
+  /// camera has a list.
+  const std::vector<std::vector<int>> &fixedIntrinsics() const {
+    return fixed_intrinsics;
   }
 
   bool calibInitialized() const { return calib != nullptr; }

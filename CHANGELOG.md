@@ -4,6 +4,28 @@ All notable changes to `basalt_ros2`. Format follows Added / Changed / Fixed, ne
 
 This file tracks shipped changes. Planning and review detail lives in `dev/notes/`.
 
+## 2026-12-15
+
+### Added
+
+- Tests: `basalt_calibrate_imu` refuses a bag whose image topics hold no message, and a `calibration.json` with fewer `T_imu_cam` entries than intrinsics. A self-test case drives the camera-IMU `optimize` with the increment test switched off and checks that the relative-cost stop ends the solve.
+- Tests for the IMU stage: buttons that find no corner or no pose report failure to a script, `--cam-topics` with a EuRoC dataset is refused, an unconverged `optimize` stops the presses before `save_calib`, the default noise values reach the saved calibration, and spline knots start from the poses across more than two poses.
+- `PosesOptimization::fixedIntrinsics()` returns the fixed-parameter mask, and a self-test checks it is dropped with the model it was set for and kept when a load fails.
+
+### Changed
+
+- `--cam-topics` refuses a topic name holding whitespace, which a ROS 2 topic name cannot, because the dataset stamp separates topics with spaces.
+
+### Fixed
+
+- ROS 2 bag reader: an image message whose data is shorter than its width, height and step claim was read past its end. Such a frame is now reported and skipped.
+- ROS 2 bag reader: a numeric `frame_id` too long for `std::stol` threw and ended the program. The frame is now kept with its exposure unset.
+- `basalt_calibrate`: when no frame had an image from every camera, for example a bag whose frames from one camera are all skipped, `init_cam_intr` read past the last frame and crashed. It now reports the problem, and the run exits 1.
+- `basalt_calibrate_imu`: `init_opt` read 101 gyro samples and one gyro sample per accel sample without checking the lists, past the end for a bag with few IMU messages or none, and `init_cam_imu` and `init_mocap` read the sample before the first. The IMU rate now comes from the samples there are. All three are refused with fewer than two IMU samples, with sample 100 (or the last) no later than the first, or with unequal accel and gyro counts.
+- `basalt_calibrate_imu` and the `basalt_calibrate` GUI: a truncated or empty `calibration.json` in the result folder ended the program at `load_dataset`. It is now reported; `basalt_calibrate_imu` refuses the load, and `basalt_calibrate` carries on as if there were no file.
+- `basalt_calibrate_imu`: `save_calib` before `init_opt` saved the camera result back and reported success, a write that failed still printed "Saved", and a YAML file that could not be written ended the program. It is now refused before `init_opt`, and a failed write is reported with exit 1 from a script.
+- `basalt_calibrate_imu`: one message stamped far from the rest made `init_opt` build a spline with more knots than an `int` holds. `init_opt` now refuses a span over 10^4 s and names a wrong timestamp as the likely cause.
+
 ## 2026-12-14
 
 ### Added

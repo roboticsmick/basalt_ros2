@@ -36,7 +36,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/io/dataset_io_rosbag2.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <set>
@@ -141,6 +144,16 @@ bool Rosbag2IO::selectCamTopics(const std::set<std::string>& found,
     return true;
   }
   for (const std::string& topic : wanted) {
+    // WHY: the dataset stamp lists the topics separated by spaces, so a
+    // name with whitespace could give two topic lists one stamp. ROS 2
+    // topic names cannot hold whitespace.
+    if (std::any_of(topic.begin(), topic.end(),
+                    [](unsigned char c) { return std::isspace(c) != 0; })) {
+      std::cerr << "ERROR: --cam-topics: '" << topic
+                << "' holds whitespace, which a ROS 2 topic name cannot"
+                << std::endl;
+      return false;
+    }
     if (found.count(topic) == 0) {
       std::cerr << "ERROR: --cam-topics: '" << topic
                 << "' is not an image topic of this bag. Image topics:";
@@ -481,6 +494,45 @@ typename T::SharedPtr Rosbag2IO::deserializeMessage(
   return msg;
 }
 
+namespace {
+
+/// @brief Bytes per pixel of an encoding get_image_data converts, else 0.
+size_t bytesPerPixel(const std::string& encoding) {
+  if (encoding == "mono8") return 1;
+  if (encoding == "mono16") return 2;
+  if (encoding == "bgr8" || encoding == "rgb8") return 3;
+  if (encoding == "bgra8" || encoding == "rgba8") return 4;
+  return 0;
+}
+
+/// @brief True when every row of the image lies inside its data buffer.
+/// @param img decoded message; width, height and step come from the bag.
+/// @param bpp bytes per pixel of its encoding, above 0.
+bool imageFitsData(const sensor_msgs::msg::Image& img, size_t bpp) {
+  const size_t row_bytes = static_cast<size_t>(img.width) * bpp;
+  if (img.width == 0 || img.height == 0 || img.step < row_bytes) return false;
+  const size_t needed =
+      static_cast<size_t>(img.height - 1) * img.step + row_bytes;
+  return img.data.size() >= needed;
+}
+
+/// @brief Exposure in seconds from a frame_id that starts with a count of
+/// nanoseconds, else -1.
+double exposureFromFrameId(const std::string& frame_id) {
+  if (frame_id.empty() ||
+      !std::isdigit(static_cast<unsigned char>(frame_id[0]))) {
+    return -1;
+  }
+  errno = 0;
+  const long long ns = std::strtoll(frame_id.c_str(), nullptr, 10);
+  // WHY: std::stol threw on a digit string past the range of long, and the
+  // exception ended the detection thread and the program.
+  if (errno == ERANGE) return -1;
+  return ns * 1e-9;
+}
+
+}  // namespace
+
 // Lazy image loading implementation
 std::vector<ImageData> Rosbag2VioDataset::get_image_data(int64_t t_ns) {
   std::vector<ImageData> res(num_cams);
@@ -500,19 +552,27 @@ std::vector<ImageData> Rosbag2VioDataset::get_image_data(int64_t t_ns) {
 
     rclcpp::Serialization<sensor_msgs::msg::Image> serializer;
     auto img_msg = std::make_shared<sensor_msgs::msg::Image>();
+    // NOTE: indexMessages decoded these same bytes and dropped any message
+    // that failed, so this decode does not throw.
     serializer.deserialize_message(it->second[i]->serialized_msg.get(),
                                    img_msg.get());
 
+    // WHY: width, height and step came from the bag unchecked, so a message
+    // whose data is shorter than they claim was read past its end. Such a
+    // frame is left without an image, which every caller skips.
+    const size_t bpp = bytesPerPixel(img_msg->encoding);
+    if (bpp != 0 && !imageFitsData(*img_msg, bpp)) {
+      std::cerr << "ERROR: image of camera " << i << " at " << t_ns
+                << " ns has " << img_msg->data.size() << " bytes, too few for "
+                << img_msg->width << " x " << img_msg->height << ", step "
+                << img_msg->step << ", " << img_msg->encoding
+                << "; frame skipped" << std::endl;
+      continue;
+    }
+
     // Allocate image buffer
     id.img.reset(new ManagedImage<uint16_t>(img_msg->width, img_msg->height));
-
-    // Extract exposure from frame_id if available
-    if (!img_msg->header.frame_id.empty() &&
-        std::isdigit(img_msg->header.frame_id[0])) {
-      id.exposure = std::stol(img_msg->header.frame_id) * 1e-9;
-    } else {
-      id.exposure = -1;
-    }
+    id.exposure = exposureFromFrameId(img_msg->header.frame_id);
 
     // Convert image data based on encoding
     // Note: For multi-channel formats, we respect the row stride (step) field
@@ -526,8 +586,8 @@ std::vector<ImageData> Rosbag2VioDataset::get_image_data(int64_t t_ns) {
       uint16_t* data_out = id.img->ptr;
 
       for (uint32_t row = 0; row < height; row++) {
-        const uint8_t* row_in = data_in + row * step;
-        uint16_t* row_out = data_out + row * width;
+        const uint8_t* row_in = data_in + size_t(row) * step;
+        uint16_t* row_out = data_out + size_t(row) * width;
         for (uint32_t col = 0; col < width; col++) {
           int val = row_in[col];
           row_out[col] = val << 8;  // Scale to 16-bit
@@ -539,8 +599,8 @@ std::vector<ImageData> Rosbag2VioDataset::get_image_data(int64_t t_ns) {
       uint16_t* data_out = id.img->ptr;
 
       for (uint32_t row = 0; row < height; row++) {
-        std::memcpy(data_out + row * width,
-                    data_in + row * step,
+        std::memcpy(data_out + size_t(row) * width,
+                    data_in + size_t(row) * step,
                     width * sizeof(uint16_t));
       }
 
@@ -553,8 +613,8 @@ std::vector<ImageData> Rosbag2VioDataset::get_image_data(int64_t t_ns) {
       bool is_bgr = (img_msg->encoding == "bgr8");
 
       for (uint32_t row = 0; row < height; row++) {
-        const uint8_t* row_in = data_in + row * step;
-        uint16_t* row_out = data_out + row * width;
+        const uint8_t* row_in = data_in + size_t(row) * step;
+        uint16_t* row_out = data_out + size_t(row) * width;
         for (uint32_t col = 0; col < width; col++) {
           size_t idx = col * 3;
           uint8_t b = row_in[idx + (is_bgr ? 0 : 2)];
@@ -574,8 +634,8 @@ std::vector<ImageData> Rosbag2VioDataset::get_image_data(int64_t t_ns) {
       bool is_bgr = (img_msg->encoding == "bgra8");
 
       for (uint32_t row = 0; row < height; row++) {
-        const uint8_t* row_in = data_in + row * step;
-        uint16_t* row_out = data_out + row * width;
+        const uint8_t* row_in = data_in + size_t(row) * step;
+        uint16_t* row_out = data_out + size_t(row) * width;
         for (uint32_t col = 0; col < width; col++) {
           size_t idx = col * 4;
           uint8_t b = row_in[idx + (is_bgr ? 0 : 2)];

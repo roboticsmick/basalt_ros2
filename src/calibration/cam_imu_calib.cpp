@@ -39,6 +39,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/utils/filesystem.h>
 #include <basalt/utils/system_utils.h>
 
+#include <algorithm>
+#include <cmath>
 #include <sstream>
 #include <system_error>
 
@@ -47,6 +49,44 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/optimization/spline_optimize.h>
 
 namespace basalt {
+
+namespace {
+
+/// Gyro sample gaps averaged for the IMU rate.
+constexpr size_t IMU_RATE_SAMPLES = 100;
+
+/// @brief Mean IMU rate in Hz over the first gyro sample gaps.
+/// @param gyro gyro samples in time order.
+/// @return the rate, or 0 with fewer than two samples or when sample 100,
+/// or the last if there are fewer, is not later than the first.
+double imuRateHz(const Eigen::aligned_vector<GyroData> &gyro) {
+  if (gyro.size() < 2) return 0;
+  const size_t gaps = std::min(IMU_RATE_SAMPLES, gyro.size() - 1);
+  const double dt =
+      1e-9 * static_cast<double>(gyro[gaps].timestamp_ns -
+                                 gyro.front().timestamp_ns) /
+      static_cast<double>(gaps);
+  return (dt > 0 && std::isfinite(dt)) ? 1.0 / dt : 0;
+}
+
+/// @brief Check the IMU samples an IMU action reads, and say why not.
+/// @param dataset loaded dataset.
+/// @param action name of the refused action, for the message.
+/// @return the IMU rate in Hz, or 0 after printing an error.
+double usableImuRateHz(VioDataset &dataset, const char *action) {
+  const double rate = imuRateHz(dataset.get_gyro_data());
+  const size_t accel = dataset.get_accel_data().size();
+  const size_t gyro = dataset.get_gyro_data().size();
+  if (rate > 0 && accel == gyro) return rate;
+  std::cerr << "ERROR: the dataset needs at least two IMU samples, sample "
+               "100 (or the last) later than the first, and as many accel "
+               "as gyro samples ("
+            << accel << " accel, " << gyro << " gyro); " << action
+            << " not run" << std::endl;
+  return 0;
+}
+
+}  // namespace
 
 CamImuCalib::CamImuCalib(const std::string &dataset_path,
                          const std::string &dataset_type,
@@ -145,33 +185,44 @@ void CamImuCalib::initGui() {
   setNumCameras(1);
 }
 
+const std::vector<std::pair<std::string, CamImuCalib::ButtonAction>> &
+CamImuCalib::buttons() {
+  static const std::vector<std::pair<std::string, ButtonAction>> table = {
+      {"load_dataset", &CamImuCalib::loadDataset},
+      {"detect_corners", &CamImuCalib::detectCorners},
+      {"init_cam_poses", &CamImuCalib::initCamPoses},
+      {"init_cam_imu", &CamImuCalib::initCamImuTransform},
+      {"init_opt", &CamImuCalib::initOptimization},
+      {"optimize", nullptr},
+      {"init_mocap", &CamImuCalib::initMocap},
+      {"save_calib", &CamImuCalib::saveCalib},
+      {"save_mocap_calib", &CamImuCalib::saveMocapCalib}};
+  return table;
+}
+
 const std::vector<std::string> &CamImuCalib::buttonNames() {
-  static const std::vector<std::string> names = {
-      "load_dataset", "detect_corners", "init_cam_poses",
-      "init_cam_imu", "init_opt",       "optimize",
-      "init_mocap",   "save_calib",     "save_mocap_calib"};
+  static const std::vector<std::string> names = [] {
+    std::vector<std::string> out;
+    for (const auto &button : buttons()) out.push_back(button.first);
+    return out;
+  }();
   return names;
 }
 
 int CamImuCalib::pressButton(const std::string &name) {
-  const std::vector<std::function<void()>> actions = {
-      [this]() { loadDataset(); },     [this]() { detectCorners(); },
-      [this]() { initCamPoses(); },    [this]() { initCamImuTransform(); },
-      [this]() { initOptimization(); }, []() {},
-      [this]() { initMocap(); },       [this]() { saveCalib(); },
-      [this]() { saveMocapCalib(); }};
-  const std::vector<std::string> &names = buttonNames();
-  BASALT_ASSERT(actions.size() == names.size());
-  const auto it = std::find(names.begin(), names.end(), name);
-  if (it == names.end()) {
+  const auto &table = buttons();
+  const auto it =
+      std::find_if(table.begin(), table.end(),
+                   [&name](const auto &button) { return button.first == name; });
+  if (it == table.end()) {
     std::cerr << "ERROR: unknown button '" << name << "'" << std::endl;
     return 1;
   }
   if (name != "load_dataset" && !datasetReady()) return 1;
-  if (name == "optimize") return optimizeToConvergence();
+  if (it->second == nullptr) return optimizeToConvergence();
 
   action_ok_ = false;
-  actions[static_cast<size_t>(it - names.begin())]();
+  (this->*(it->second))();
   // WHY: detect_corners returns while its thread is still filling the
   // corner map, so the next scripted press would read it half filled.
   if (processing_thread) {
@@ -424,6 +475,9 @@ void CamImuCalib::initCamImuTransform() {
     return;
   }
   if (!datasetReady()) return;
+  // WHY: with fewer than two gyro samples the nearest-sample search below
+  // found none and read get_gyro_data()[-1], before the buffer.
+  if (usableImuRateHz(*vio_dataset, "init_cam_imu") <= 0) return;
 
   std::vector<int64_t> timestamps_cam;
   Eigen::aligned_vector<Eigen::Vector3d> rot_vel_cam;
@@ -543,6 +597,12 @@ void CamImuCalib::initOptimization() {
   }
   if (!datasetReady()) return;
 
+  // WHY: the gyro list was read at every accel index and at samples 0 to 100
+  // for the IMU rate, unchecked, so a bag with fewer IMU messages, or none,
+  // was read past the end of the list.
+  const double imu_rate_hz = usableImuRateHz(*vio_dataset, "init_opt");
+  if (imu_rate_hz <= 0) return;
+
   calib_opt->setAprilgridCorners3d(april_grid.aprilgrid_corner_pos_3d);
 
   // Clear previous measurements to avoid doubling on re-initialization
@@ -609,23 +669,26 @@ void CamImuCalib::initOptimization() {
     }
   }
 
-  const int num_samples = 100;
-  double dt = 0.0;
-  for (int i = 0; i < num_samples; i++) {
-    dt += 1e-9 * (vio_dataset->get_gyro_data()[i + 1].timestamp_ns -
-                  vio_dataset->get_gyro_data()[i].timestamp_ns);
-  }
-  dt /= num_samples;
+  std::cout << "IMU dt: " << 1.0 / imu_rate_hz << " freq: " << imu_rate_hz
+            << std::endl;
 
-  std::cout << "IMU dt: " << dt << " freq: " << 1.0 / dt << std::endl;
-
-  calib_opt->calib->imu_update_rate = 1.0 / dt;
+  calib_opt->calib->imu_update_rate = imu_rate_hz;
 
   // WHY: with no usable initial pose nothing was added above, the spline
   // read the front of an empty pose list and gravity was never set.
   if (!g_initialized) {
     std::cerr << "ERROR: no frame has a usable initial pose, or gravity could "
                  "not be initialised; optimisation not set up"
+              << std::endl;
+    return;
+  }
+
+  if (calib_opt->knotsNeeded() > calib_opt->MAX_KNOTS) {
+    std::cerr << "ERROR: the image and IMU timestamps span "
+              << 1e-9 * static_cast<double>(calib_opt->getMaxTimeNs() -
+                                            calib_opt->getMinTimeNs())
+              << " s, too long for the spline; a message may have a wrong "
+                 "timestamp. Optimisation not set up"
               << std::endl;
     return;
   }
@@ -650,6 +713,9 @@ void CamImuCalib::initMocap() {
     std::cerr << "The dataset contains no Mocap data!" << std::endl;
     return;
   }
+  // WHY: with fewer than two gyro samples the nearest-sample search below
+  // found none and read get_gyro_data()[-1], before the buffer.
+  if (usableImuRateHz(*vio_dataset, "init_mocap") <= 0) return;
 
   {
     std::vector<int64_t> timestamps_cam;
@@ -1030,19 +1096,32 @@ bool CamImuCalib::optimizeWithParam(bool print_info,
 }
 
 void CamImuCalib::saveCalib() {
-  if (calib_opt) {
-    calib_opt->saveCalib(cache_path);
-
-    std::cout << "Saved calibration in " << cache_path << "calibration.json"
+  // WHY: before init_opt this saved the camera result back unchanged and
+  // reported success; a write that failed still printed "Saved"; and the
+  // YAML writer throws, which ended the program from a button.
+  if (!calib_opt || !calib_opt->initialized()) {
+    std::cerr << "ERROR: nothing to save. Press init_opt and optimize first."
               << std::endl;
-
-    if (save_yaml_) {
-      const std::string yaml_path = cache_path + "calibration.yaml";
-      saveCalibToYAML(yaml_path, *calib_opt->calib);
-      std::cout << "Saved calibration in " << yaml_path << std::endl;
-    }
-    action_ok_ = true;
+    return;
   }
+  const std::string json_path = cache_path + "calibration.json";
+  if (!calib_opt->saveCalib(cache_path)) {
+    std::cerr << "ERROR: cannot write " << json_path << std::endl;
+    return;
+  }
+  std::cout << "Saved calibration in " << json_path << std::endl;
+
+  if (save_yaml_) {
+    const std::string yaml_path = cache_path + "calibration.yaml";
+    try {
+      saveCalibToYAML(yaml_path, *calib_opt->calib);
+    } catch (const std::exception &e) {
+      std::cerr << "ERROR: " << e.what() << std::endl;
+      return;
+    }
+    std::cout << "Saved calibration in " << yaml_path << std::endl;
+  }
+  action_ok_ = true;
 }
 
 void CamImuCalib::saveMocapCalib() {
