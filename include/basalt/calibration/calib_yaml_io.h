@@ -9,7 +9,6 @@ All rights reserved.
 */
 #pragma once
 
-#include <fstream>
 #include <string>
 
 #include <yaml-cpp/yaml.h>
@@ -19,8 +18,8 @@ All rights reserved.
 
 namespace basalt {
 
-/// Write a Calibration<double> to a human-readable YAML file whose structure
-/// matches the loadCalibrationFromYAML() reader in visual_odometer_node.cpp.
+/// @brief Text of calibration.yaml, in the structure the
+/// loadCalibrationFromYAML() reader in visual_odometer_node.cpp expects.
 ///
 /// Both JSON (calibration.json via cereal) and this YAML file are written by
 /// the calibration tools so that the two-step pipeline (basalt_calibrate →
@@ -29,8 +28,8 @@ namespace basalt {
 ///
 /// Note: the `vignette` field is JSON-only — it holds photometric B-spline
 /// data that is never read by the VIO runtime.
-inline void saveCalibToYAML(const std::string& path,
-                            const Calibration<double>& calib) {
+/// @param calib calibration to write.
+inline std::string calibToYaml(const Calibration<double>& calib) {
   YAML::Emitter out;
   out.SetDoublePrecision(17);  // round-trip safe double precision
 
@@ -168,10 +167,7 @@ inline void saveCalibToYAML(const std::string& path,
 
   out << YAML::EndMap;
 
-  std::ofstream file(path);
-  if (!file.is_open())
-    throw std::runtime_error("Cannot write calibration YAML: " + path);
-  file << out.c_str() << "\n";
+  return std::string(out.c_str()) + "\n";
 }
 
 }  // namespace basalt

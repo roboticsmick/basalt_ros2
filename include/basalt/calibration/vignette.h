@@ -66,7 +66,10 @@ class VignetteEstimator {
 
   void compute_data_log(std::vector<std::vector<float>> &vign_data_log);
 
-  void save_vign_png(const std::string &path);
+  /// @brief Write one vignette image per camera into a folder.
+  /// @param path the folder.
+  /// @return false after printing an error.
+  [[nodiscard]] bool save_vign_png(const std::string &path);
 
   inline const std::vector<basalt::RdSpline<1, SPLINE_N>> &get_vign_param() {
     return vign_param;

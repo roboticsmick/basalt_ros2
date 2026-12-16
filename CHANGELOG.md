@@ -4,6 +4,56 @@ All notable changes to `basalt_ros2`. Format follows Added / Changed / Fixed, ne
 
 This file tracks shipped changes. Planning and review detail lives in `dev/notes/`.
 
+## 2026-12-16
+
+### Added
+
+- `PendingFile` and `replaceFile` in `basalt/utils/filesystem.h` write a file beside its target and rename it when it is complete. A read-only target is refused and a symbolic link is followed.
+- `saveCalibFiles`, `calibIsUsable`, `dropForeignCorners`, `dropForeignPoses`, `rotationFromRates` and `imuRateHz` in `basalt/calibration/calibration_helper.h`, shared by both calibration tools.
+- ROS 2 bag reader: a warning when the bag lists more messages than could be read, or when a `.mcap` file does not end as one. A cut-off MCAP file gave a calibration from the part that was left, without a word.
+
+### Changed
+
+- `saveCalibToYAML` is replaced by `calibToYaml`, which returns the text. `saveCalib` of `PosesOptimization` and `SplineOptimization` is replaced by `saveCalibFiles`.
+- `basalt_calibrate`: a corner or pose cache that cannot be read counts as no cache, so `--no-gui` and `run_all` detect again.
+- `basalt_calibrate` GUI: `load_dataset` leaves out a cache of another dataset, `init_cam_intr` refuses an unknown camera model, and `init_opt` needs 3 usable frames per camera, as `run_all` does.
+- `--reject-px`: the corner list of a dropped frame no longer counts as a change of the rejected set, which could cost refits and end in exit 2. Values above 0 and below 1e-6 are refused.
+- The IMU rate comes from the whole recording when the first 101 samples disagree with it by more than a factor of 1.5, so one wrong timestamp no longer sets it. An IMU read in bursts of up to about 100 samples keeps its mean rate.
+- `basalt_calibrate --no-gui` and `run_all` keep the `calibration.json`, `calibration.yaml` and report of an earlier run until the new calibration is ready. A run that fails leaves them; only `run_status.json` is removed at the start.
+- A save without YAML renames an older `calibration.yaml` to `calibration.yaml.old`, and is refused when that file is read-only.
+- `basalt_calibrate_imu`: `save_calib` needs an `optimize` that worked since the last `init_opt` or `init_cam_imu`. Before, the starting point could replace the camera result.
+- `basalt_calibrate --cam-topics` records the list in `calibration_cam_topics.txt` beside `calibration.json`, and `load_dataset` in `basalt_calibrate_imu` refuses a calibration made with another list.
+- `load_dataset` in `basalt_calibrate` clears the corners, poses and calibration of the load before it.
+- ROS 2 bag reader: an image that does not fit its data is reported once, not on every read.
+
+### Fixed
+
+- `basalt_calibrate_imu` and the `basalt_calibrate` GUI: `save_calib` emptied `calibration.json` before writing it, so a full disk destroyed the camera result, and a YAML error left a new JSON beside an old YAML. Both files are now complete before either is replaced.
+- `basalt_calibrate`: a save that ran out of disk space was reported as done, and `--no-gui --output-format yaml` ended with an abort when the YAML could not be written. Both now exit 1.
+- Both tools: the pose cache could not be written to a full disk, or the AprilGrid file was missing, cut short or had no tags, and the program aborted. They now report it and exit 1.
+- Both tools: pressing a button, or drawing, while corners were being detected read the corner map as it was being filled. Buttons that use the corners, and `opt_until_converge`, now wait, and the overlay says that detection is running.
+- `basalt_calibrate`: a run refused for its dataset or its cache had already deleted the calibration of the run before.
+- `basalt_calibrate`: images of two sizes in one camera were solved together, which could move the focal length with exit 0. Images that differ from the first full frame are left out, with an error.
+- Both tools: a `calibration.json` for another image size was used as it was, with a focal length of the wrong scale.
+- `basalt_calibrate` GUI: a `calibration.json` for another number of cameras was read and written past its end.
+- `basalt_calibrate` GUI: `detect_corners` left the pose cache of another dataset beside the new stamp, where it passed as this dataset's.
+- `basalt_calibrate` GUI: a refused second `load_dataset` left the old corners beside an empty dataset, and the next button crashed.
+- `basalt_calibrate` GUI: `compute_vign` aborted, losing an unsaved solve, when the optical centre was far from the image centre, and did not report a PNG it could not write.
+- Both GUIs: a frame slider dragged past its end read past the last timestamp.
+- Both tools: a damaged length in a corner or pose cache could ask for tens of GB of memory.
+- `basalt_calibrate_imu`: a gyro that reads zero gave a half turn between camera and IMU, and `init_cam_imu` reported success.
+- `basalt_calibrate_imu`: with a camera time offset longer than the recording no corner was used, and the IMU readings alone converged and were saved.
+- `basalt_calibrate_imu`: motion capture outside the IMU recording was paired with the first or last gyro reading, and its clock offset was read from an unsorted list, so one delayed message could set it.
+- EuRoC reader: a timestamp that is negative or past the signed range, and a half-written line in `exposure.csv`, are now reported and skipped.
+- `basalt_calibrate_imu`: a refused second `init_opt` had already replaced the measurements under the solver of the first. Everything that can fail is now checked first.
+- `basalt_calibrate_imu`: a NaN IMU reading was accepted into the solve and could reach `calibration.json`. `init_cam_imu` and `init_opt` refuse such a recording, and the solver stops on a cost that is not finite.
+- `basalt_calibrate_imu`: `init_cam_imu` and `init_mocap` aborted, or returned an arbitrary rotation, on a recording that rotates about fewer than three axes or has two equal timestamps.
+- `basalt_calibrate_imu`: `init_mocap` before `init_opt`, or with motion capture stamps outside the recording, ended the program. `save_mocap_calib` before `init_mocap` saved identity poses, and a failed write was not reported.
+- `basalt_calibrate_imu`: `load_dataset` refuses a `calibration.json` with values that are not finite, a focal length of 0 or a quaternion that is not a unit one, and drops cached corners and poses that do not fit the dataset.
+- ROS 2 bag reader: an unsupported image encoding, a timestamp before 1970, a damaged SQLite bag or a motion capture pose with a zero quaternion ended the program. The first is reported and its frames are skipped, the next two refuse the bag, and the last is ignored with a warning.
+- EuRoC reader: an image that cannot be decoded, or in an unsupported format, and a blank or half-written line in `data.csv` are now reported and skipped.
+- `run_status.json` was not valid JSON when the dataset path held a quote or a backslash.
+
 ## 2026-12-15
 
 ### Added
@@ -247,7 +297,6 @@ Both panellists independently led with the same two findings, and both were righ
 ### Changed
 
 - The 2026-09-10 panel review was corrected after an independent verification pass. Nine claimed blockers were regraded to five. One finding was marked false, two were promoted from major, and two missed findings were added.
-- `.claude/state/tasks.md` restructured to mirror the plan's stages.
 
 ### Fixed
 
@@ -267,7 +316,6 @@ Three new problems were found while building the plan, all scheduled:
 
 - Five AprilGrid calibration-motion diagrams in `assets/`, covering arc east-west, arc north-south, translation east-west, translation north-south, and yaw spin in both directions.
 - `devel/generate_calibration_motion_diagrams.py`, the generator script for those diagrams.
-- `.claude/state/` scaffold with `plan.md`, `tasks.md` and `snapshots/`.
 
 ### Changed
 

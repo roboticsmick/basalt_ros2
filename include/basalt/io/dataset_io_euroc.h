@@ -38,6 +38,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/io/dataset_io.h>
 #include <basalt/utils/filesystem.h>
 
+#include <mutex>
+#include <set>
+#include <string>
+
 #include <opencv2/highgui/highgui.hpp>
 
 namespace basalt {
@@ -97,6 +101,14 @@ class EurocVioDataset : public VioDataset {
 
       if (fs::exists(full_image_path)) {
         cv::Mat img = cv::imread(full_image_path, cv::IMREAD_UNCHANGED);
+        // WHY: an image that cannot be decoded has the type of an 8 bit grey
+        // one and gave an image of 0 x 0; any other type ended the program.
+        const int type = img.type();
+        if (img.empty() ||
+            (type != CV_8UC1 && type != CV_8UC3 && type != CV_16UC1)) {
+          reportBadImage(full_image_path);
+          continue;
+        }
 
         if (img.type() == CV_8UC1) {
           res[i].img.reset(new ManagedImage<uint16_t>(img.cols, img.rows));
@@ -122,14 +134,10 @@ class EurocVioDataset : public VioDataset {
             val = val << 8;
             data_out[i] = val;
           }
-        } else if (img.type() == CV_16UC1) {
+        } else {
           res[i].img.reset(new ManagedImage<uint16_t>(img.cols, img.rows));
           std::memcpy(res[i].img->ptr, img.ptr(),
                       img.cols * img.rows * sizeof(uint16_t));
-
-        } else {
-          std::cerr << "img.fmt.bpp " << img.type() << std::endl;
-          std::abort();
         }
 
         auto exp_it = exposure_times[i].find(t_ns);
@@ -143,6 +151,20 @@ class EurocVioDataset : public VioDataset {
   }
 
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+
+ private:
+  /// @brief Report an image once; every calibration stage reads it again.
+  void reportBadImage(const std::string &file) {
+    const std::lock_guard<std::mutex> lock(report_mutex_);
+    if (!reported_.insert(file).second) return;
+    std::cerr << "ERROR: " << file
+              << " cannot be read, or is not an 8 bit grey, 8 bit colour or 16 "
+                 "bit grey image; frame skipped"
+              << std::endl;
+  }
+
+  std::mutex report_mutex_;
+  std::set<std::string> reported_;  //!< guarded by report_mutex_
 
   friend class EurocIO;
 };
@@ -209,41 +231,68 @@ class EurocIO : public DatasetIoInterface {
   VioDatasetPtr get_data() { return data; }
 
  private:
+  /// @brief Read the next line that is not empty and not a comment.
+  // WHY: a blank line, common at the end of a file edited by hand, was read as
+  // a sample with unset values.
+  static bool nextDataLine(std::istream &is, std::string &line) {
+    while (std::getline(is, line)) {
+      if (line.find_first_not_of(" \t\r") != std::string::npos &&
+          line[0] != '#') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// @brief Say how many lines of a file were left out, if any.
+  static void reportBadLines(const std::string &file, size_t count) {
+    if (count == 0) return;
+    std::cerr << "WARNING: ignored " << count << " line(s) of " << file
+              << " that could not be used" << std::endl;
+  }
+
   void read_exposure(const std::string &path,
                      std::unordered_map<int64_t, double> &exposure_data) {
     exposure_data.clear();
 
     std::ifstream f(path + "exposure.csv");
     std::string line;
-    while (std::getline(f, line)) {
-      if (line[0] == '#') continue;
-
+    size_t bad_lines = 0;
+    while (nextDataLine(f, line)) {
       std::stringstream ss(line);
 
       char tmp;
       int64_t timestamp, exposure_int;
-      Eigen::Vector3d gyro, accel;
 
-      ss >> timestamp >> tmp >> exposure_int;
+      // WHY: a half-written last line stored an exposure that was never set.
+      if (!(ss >> timestamp >> tmp >> exposure_int) || exposure_int < 0) {
+        bad_lines++;
+        continue;
+      }
 
       exposure_data[timestamp] = exposure_int * 1e-9;
     }
+    reportBadLines(path + "exposure.csv", bad_lines);
   }
 
   void read_image_timestamps(const std::string &path) {
     std::ifstream f(path + "data.csv");
     std::string line;
-    while (std::getline(f, line)) {
-      if (line[0] == '#') continue;
+    size_t bad_lines = 0;
+    while (nextDataLine(f, line)) {
       std::stringstream ss(line);
       char tmp;
       int64_t t_ns;
-      std::string path;
-      ss >> t_ns >> tmp >> path;
+      std::string image;
+      if (!(ss >> t_ns >> tmp >> image) || t_ns < 0) {
+        bad_lines++;
+        continue;
+      }
 
       data->image_timestamps.emplace_back(t_ns);
-      data->image_path[t_ns] = path;
+      data->image_path[t_ns] = image;
     }
+    reportBadLines(path + "data.csv", bad_lines);
   }
 
   void read_imu_data(const std::string &path) {
@@ -252,17 +301,23 @@ class EurocIO : public DatasetIoInterface {
 
     std::ifstream f(path + "data.csv");
     std::string line;
-    while (std::getline(f, line)) {
-      if (line[0] == '#') continue;
-
+    size_t bad_lines = 0;
+    while (nextDataLine(f, line)) {
       std::stringstream ss(line);
 
       char tmp;
-      uint64_t timestamp;
+      // WHY: read as unsigned and stored as signed, a stamp past the signed
+      // range turned negative, and the time span it gave overflowed past the
+      // limit on spline knots.
+      int64_t timestamp;
       Eigen::Vector3d gyro, accel;
 
       ss >> timestamp >> tmp >> gyro[0] >> tmp >> gyro[1] >> tmp >> gyro[2] >>
           tmp >> accel[0] >> tmp >> accel[1] >> tmp >> accel[2];
+      if (!ss || timestamp < 0) {
+        bad_lines++;
+        continue;
+      }
 
       data->accel_data.emplace_back();
       data->accel_data.back().timestamp_ns = timestamp;
@@ -272,6 +327,7 @@ class EurocIO : public DatasetIoInterface {
       data->gyro_data.back().timestamp_ns = timestamp;
       data->gyro_data.back().data = gyro;
     }
+    reportBadLines(path + "data.csv", bad_lines);
   }
 
   void read_gt_data_state(const std::string &path) {
@@ -280,13 +336,12 @@ class EurocIO : public DatasetIoInterface {
 
     std::ifstream f(path + "data.csv");
     std::string line;
-    while (std::getline(f, line)) {
-      if (line[0] == '#') continue;
-
+    size_t bad_lines = 0;
+    while (nextDataLine(f, line)) {
       std::stringstream ss(line);
 
       char tmp;
-      uint64_t timestamp;
+      int64_t timestamp;
       Eigen::Quaterniond q;
       Eigen::Vector3d pos, vel, accel_bias, gyro_bias;
 
@@ -296,9 +351,14 @@ class EurocIO : public DatasetIoInterface {
           tmp >> accel_bias[1] >> tmp >> accel_bias[2] >> tmp >> gyro_bias[0] >>
           tmp >> gyro_bias[1] >> tmp >> gyro_bias[2];
 
+      if (!ss || timestamp < 0 || !isRecordedPose(q, pos)) {
+        bad_lines++;
+        continue;
+      }
       data->gt_timestamps.emplace_back(timestamp);
       data->gt_pose_data.emplace_back(q, pos);
     }
+    reportBadLines(path + "data.csv", bad_lines);
   }
 
   void read_gt_data_pose(const std::string &path) {
@@ -307,22 +367,26 @@ class EurocIO : public DatasetIoInterface {
 
     std::ifstream f(path + "data.csv");
     std::string line;
-    while (std::getline(f, line)) {
-      if (line[0] == '#') continue;
-
+    size_t bad_lines = 0;
+    while (nextDataLine(f, line)) {
       std::stringstream ss(line);
 
       char tmp;
-      uint64_t timestamp;
+      int64_t timestamp;
       Eigen::Quaterniond q;
       Eigen::Vector3d pos;
 
       ss >> timestamp >> tmp >> pos[0] >> tmp >> pos[1] >> tmp >> pos[2] >>
           tmp >> q.w() >> tmp >> q.x() >> tmp >> q.y() >> tmp >> q.z();
 
+      if (!ss || timestamp < 0 || !isRecordedPose(q, pos)) {
+        bad_lines++;
+        continue;
+      }
       data->gt_timestamps.emplace_back(timestamp);
       data->gt_pose_data.emplace_back(q, pos);
     }
+    reportBadLines(path + "data.csv", bad_lines);
   }
 
   std::shared_ptr<EurocVioDataset> data;

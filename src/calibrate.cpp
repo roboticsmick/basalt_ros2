@@ -59,8 +59,11 @@ static bool runOptionsAreValid(bool no_gui, int holdout_every,
   }
   // WHY: CLI11 parses "nan", and NaN passes its range check and every
   // comparison below, so it reached setRejectPx and aborted on its assert.
-  if (!std::isfinite(reject_px) || reject_px < 0) {
-    std::cerr << "ERROR: --reject-px must be a number from 0 to 1000"
+  // A threshold that is tiny but not 0 can round to 0 once it is scaled.
+  constexpr double MIN_REJECT_PX = 1e-6;
+  if (!std::isfinite(reject_px) || reject_px < 0 ||
+      (reject_px > 0 && reject_px < MIN_REJECT_PX)) {
+    std::cerr << "ERROR: --reject-px must be 0, or a number from 1e-6 to 1000"
               << std::endl;
     return false;
   }
@@ -82,6 +85,7 @@ static bool runOptionsAreValid(bool no_gui, int holdout_every,
 }
 
 /// @brief Register the options used by --no-gui and by the run_all button.
+/// @param app the command line parser to add the options to.
 /// @param[out] holdout_every target of --holdout-every.
 /// @param[out] radtan8_terms target of --radtan8-terms.
 /// @param[out] reject_px target of --reject-px.
@@ -108,6 +112,7 @@ static void addRunOptions(CLI::App &app, int &holdout_every,
 }
 
 /// @brief Register the options that script the GUI.
+/// @param app the command line parser to add the options to.
 /// @param[out] gui_press target of --gui-press.
 /// @param[out] gui_quit target of --gui-quit.
 static void addGuiScriptOptions(CLI::App &app,
@@ -201,16 +206,23 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  const bool save_yaml = (output_format == "yaml");
-  basalt::CamCalib cv(dataset_path, dataset_type, aprilgrid_path, result_path,
-                      cache_dataset_name, skip_images, cam_types, !no_gui,
-                      save_yaml);
+  // WHY: an exception from a stage, for example a file it cannot read, ended
+  // the program with an abort instead of exit 1.
+  try {
+    const bool save_yaml = (output_format == "yaml");
+    basalt::CamCalib cv(dataset_path, dataset_type, aprilgrid_path, result_path,
+                        cache_dataset_name, skip_images, cam_types, !no_gui,
+                        save_yaml);
 
-  cv.setHoldoutEvery(holdout_every);
-  cv.setRadtan8Terms(radtan8_terms);
-  cv.setRejectPx(reject_px);
-  cv.setCamTopics(cam_topics);
+    cv.setHoldoutEvery(holdout_every);
+    cv.setRadtan8Terms(radtan8_terms);
+    cv.setRejectPx(reject_px);
+    cv.setCamTopics(cam_topics);
 
-  if (no_gui) return cv.runHeadless(basalt::CamCalib::MAX_OPT_ITERATIONS);
-  return runGui(cv, gui_press, gui_quit);
+    if (no_gui) return cv.runHeadless(basalt::CamCalib::MAX_OPT_ITERATIONS);
+    return runGui(cv, gui_press, gui_quit);
+  } catch (const std::exception &e) {
+    std::cerr << "ERROR: " << e.what() << std::endl;
+    return 1;
+  }
 }

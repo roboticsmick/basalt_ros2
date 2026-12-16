@@ -156,23 +156,30 @@ int main(int argc, char **argv) {
                                      accel_bias_std, gyro_bias_std};
   if (!optionsAreValid(noise, gui_press)) return 1;
 
-  const bool save_yaml = (output_format == "yaml");
-  basalt::CamImuCalib cv(
-      dataset_path, dataset_type, aprilgrid_path, result_path,
-      cache_dataset_name, skip_images, noise,
-      /*show_gui=*/true, save_yaml);
+  // WHY: an exception from a stage, for example a file it cannot read, ended
+  // the program with an abort instead of exit 1.
+  try {
+    const bool save_yaml = (output_format == "yaml");
+    basalt::CamImuCalib cv(
+        dataset_path, dataset_type, aprilgrid_path, result_path,
+        cache_dataset_name, skip_images, noise,
+        /*show_gui=*/true, save_yaml);
 
-  cv.setCamTopics(cam_topics);
+    cv.setCamTopics(cam_topics);
 
-  // WHY: the presses carried on after a failure, so save_calib after a
-  // failed or unconverged optimize overwrote the camera calibration.
-  int code = 0;
-  for (size_t i = 0; i < gui_press.size() && code == 0; i++) {
-    code = cv.pressButton(gui_press[i]);
+    // WHY: the presses carried on after a failure, so save_calib after a
+    // failed or unconverged optimize overwrote the camera calibration.
+    int code = 0;
+    for (size_t i = 0; i < gui_press.size() && code == 0; i++) {
+      code = cv.pressButton(gui_press[i]);
+    }
+    if (gui_quit) return code;
+
+    cv.renderingLoop();
+
+    return 0;
+  } catch (const std::exception &e) {
+    std::cerr << "ERROR: " << e.what() << std::endl;
+    return 1;
   }
-  if (gui_quit) return code;
-
-  cv.renderingLoop();
-
-  return 0;
 }

@@ -85,11 +85,10 @@ class CamCalib {
    *
    * Does what runHeadless does, with the same checks, options and output
    * files, and leaves the result on screen. The solver sliders are set back
-   * to their defaults first, and outputs of an earlier run in the result
-   * path are removed. Blocks until the run ends. Afterwards optimize and
+   * to their defaults first. Blocks until the run ends. Afterwards optimize and
    * opt_until_converge are refused until init_opt is pressed.
    * After exit code 1 no calibration is left to save. A result path whose
-   * cache has no dataset stamp is refused before anything is removed.
+   * cache has no dataset stamp is refused.
    *
    * @return the runHeadless exit code, 0, 1 or 2; also 1 when the cache has
    * no stamp, when a stage throws, or when the saved calibration cannot be
@@ -118,7 +117,11 @@ class CamCalib {
   /// @brief Names of the panel buttons, in display order, without "ui.".
   static const std::vector<std::string> &buttonNames();
 
-  void computeVign();
+  /// @brief Fit the vignette of every camera, keep it in the calibration and
+  /// write it as PNG files. Needs a solved calibration.
+  /// @return false, after printing an error, when an optical centre is far
+  /// outside its image or a file could not be written.
+  bool computeVign();
 
   void setNumCameras(size_t n);
 
@@ -138,6 +141,8 @@ class CamCalib {
 
   void initOptimization();
 
+  /// @brief Read the dataset and its caches, dropping what an earlier load,
+  /// solve or detection left. No dataset is left when it is refused.
   void loadDataset();
 
   void optimize();
@@ -145,7 +150,10 @@ class CamCalib {
   bool optimizeWithParam(bool print_info,
                          std::map<std::string, double> *stats = nullptr);
 
-  void saveCalib();
+  /// @brief Write calibration.json, and calibration.yaml when asked, into the
+  /// result folder. A failed write leaves the files that were there.
+  /// @return false, after printing an error, when nothing was saved.
+  [[nodiscard]] bool saveCalib();
 
   void drawImageOverlay(pangolin::View &v, size_t cam_id);
 
@@ -227,7 +235,9 @@ class CamCalib {
    * Loads the dataset, detects corners (unless cached), initialises
    * intrinsics, poses and extrinsics, optimises until converged or
    * max_iterations is reached, saves the calibration and writes
-   * per_image_reprojection.csv to the result path.
+   * per_image_reprojection.csv to the result path. run_status.json of an
+   * earlier run is removed first; its other files stay until this run has a
+   * calibration to save.
    *
    * @param max_iterations Upper bound on optimiser iterations, > 0.
    * @return 0 on a converged calibration, 1 on a failed stage,
@@ -250,6 +260,24 @@ class CamCalib {
   bool writeReprojectionReport(const std::string &path);
 
  private:
+  /// @brief Every stage of runHeadless, without its handling of old files.
+  /// @param max_iterations as for runHeadless.
+  /// @param[out] saved set to true once calibration.json is written.
+  /// @return the runHeadless exit code.
+  int runStages(int max_iterations, bool &saved);
+
+  /// @brief Write the --cam-topics of a saved calibration to
+  /// CALIB_TOPICS_FILE, or remove an older one when there are none.
+  /// @return false, after printing an error, when a wrong record is left.
+  bool recordCamTopics() const;
+
+  /// @brief Load calibration.json of the result path into a new solver. A file
+  /// that does not fit the dataset is left out with a warning.
+  void loadSavedCalib();
+
+  /// @brief Frame chosen on the slider, put back into its range first.
+  size_t shownFrame();
+
   /// @brief Load the detected-corner cache if present and drop entries that do
   /// not fit the dataset or grid.
   void loadCachedCorners();
@@ -263,6 +291,10 @@ class CamCalib {
 
   /// @brief Frames of cam_id that take part in the optimisation.
   size_t countUsedFrames(size_t cam_id) const;
+
+  /// @brief Whether cam_id has MIN_USED_FRAMES_PER_CAM frames in the
+  /// optimisation; prints an error when not.
+  bool hasEnoughFrames(size_t cam_id) const;
 
   /// @brief True when the frame at this dataset index is held out.
   bool isHoldoutIndex(size_t frame_index) const {
@@ -283,7 +315,7 @@ class CamCalib {
   /// @brief Step the optimiser until it converges or the cap is reached.
   /// @param[out] converged true when the stop test fired.
   /// @return false when the cost is not finite; nothing may be saved then.
-  bool solveToConvergence(int max_iterations, bool &converged);
+  [[nodiscard]] bool solveToConvergence(int max_iterations, bool &converged);
 
   /// @brief Reprojection error of every corner of every frame in
   /// reject_frames_, against the current model. A dropped frame is scored
@@ -301,20 +333,38 @@ class CamCalib {
   /// @brief Score, reject and refit until the rejected set is stable.
   /// @param[in,out] converged result of the last solve.
   /// @return false when a refit fails or leaves a camera too few frames.
-  bool rejectAndRefit(int max_iterations, bool &converged);
+  [[nodiscard]] bool rejectAndRefit(int max_iterations, bool &converged);
 
   /// @brief The "reject" member of run_status.json, with its leading comma.
   std::string rejectStatusJson() const;
 
-  /// @brief Action of each button in buttonNames(), same order. One list
-  /// for initGui and pressButton, so the two cannot differ. An action
-  /// returns 0, or 1 when it could not do its work.
-  std::vector<std::function<int()>> guiButtons();
+  /// Action of a panel button: 0, or 1 when it could not do its work.
+  using ButtonAction = std::function<int(CamCalib &)>;
+
+  /// @brief Every panel button with its action, in display order. The one
+  /// list behind initGui(), buttonNames() and pressButton().
+  static const std::vector<std::pair<std::string, ButtonAction>> &buttons();
+
+  /// @brief Wait for a running corner detection to end.
+  void waitForDetection();
+
+  /// @brief The load_dataset button: loadDataset, then leave out caches whose
+  /// stamp is not this dataset's. @return 1 when no dataset was loaded.
+  int guiLoadDataset();
+
+  /// @brief The init_cam_intr button. @return 1 when there are no corners, a
+  /// camera got no usable intrinsics, or a camera model is unknown.
+  int guiInitCamIntrinsics();
+
+  /// @brief Whether the solver holds the model asked for in cam_types for
+  /// every camera; prints an error when not.
+  bool camTypesAreKnown() const;
 
   /// @brief The init_opt button: drop the solver's measurements, then
   /// initOptimization with every option that belongs to run_all switched
-  /// off. Poses keep their values. @return 0, or 1 with nothing changed
-  /// when there is no calibration or no initial pose.
+  /// off. Poses keep their values. @return 0, or 1 when there is no
+  /// calibration or no initial pose, or a camera has too few usable frames;
+  /// optimize stays refused after 1.
   int guiInitOptimization();
 
   /// @brief The compute_vign button. @return 1 when there is no
@@ -323,9 +373,10 @@ class CamCalib {
 
   /// @brief Leave the GUI consistent with the files after runHeadless.
   /// After exit code 1 the solver and the projections are dropped. When
-  /// reloadSavedCalib fails, run_all_exit_code_ becomes 1 and the output
-  /// files of the run are removed.
-  void finishRunAll();
+  /// reloadSavedCalib fails, the output files of the run are removed.
+  /// @param exit_code what runHeadless returned.
+  /// @return exit_code, or 1 when reloadSavedCalib fails.
+  int finishRunAll(int exit_code);
 
   /// @brief Replace the solver's calibration with the saved calibration.json
   /// and recompute the projections. @return false when the file cannot be
@@ -343,23 +394,23 @@ class CamCalib {
   /// @brief True when the solver has a calibration object.
   bool hasCalib() const;
 
-  /// @brief True when there is at least one camera and every camera has
-  /// finite intrinsics with fx, fy > 0 and a finite T_i_c.
+  /// @brief True when the solver has a calibration that passes
+  /// basalt::calibIsUsable.
   bool calibIsUsable() const;
 
   /// @brief True when at least one frame has a detected corner.
   bool detectedAnyCorner() const;
 
   /// @brief The save_calib button. @return 1 when the calibration is not
-  /// usable (calibIsUsable) or calibration.json or calibration.yaml cannot
-  /// be opened for writing. When only the YAML open fails, the new
-  /// calibration.json is already written and an older calibration.yaml
-  /// stays beside it. A write that fails after the open is not detected.
+  /// usable (calibIsUsable) or could not be written.
   int guiSaveCalib();
 
   /// @brief True when the result path has a corner or pose cache but no
   /// dataset stamp.
   bool cacheHasNoStamp() const;
+
+  /// @brief True when the stamp beside the caches is this dataset's.
+  bool cacheStampMatches() const;
 
   /// @brief Write the dataset stamp next to the caches.
   /// @param report print an error when it cannot be written.
@@ -435,9 +486,13 @@ class CamCalib {
   std::atomic<bool> detect_failed_{false};
   /// init_opt has run since the calibration was last replaced.
   bool solver_ready_ = false;
-  int run_all_exit_code_ = 0;     //!< result of the last runAll
+  /// The detection thread owns the corner maps while this is true.
+  std::atomic<bool> detecting_{false};
 
   const size_t MIN_CORNERS = 15;
+
+  /// A camera needs this many frames in the solve.
+  static constexpr size_t MIN_USED_FRAMES_PER_CAM = 3;
 
   //////////////////////
 

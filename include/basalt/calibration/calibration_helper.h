@@ -43,6 +43,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <algorithm>
 #include <map>
 #include <set>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -152,6 +153,91 @@ class CalibHelper {
       const Sophus::SE3d& T_target_camera, double& error);
 };
 
+/// @brief Image size of each camera, from the first frame that has an image
+/// for every camera.
+/// @param dataset dataset to read.
+/// @param[out] sizes width and height per camera. Without such a frame, the
+/// first image of each camera, or zero for a camera without images.
+/// @return false when no frame has an image for every camera.
+[[nodiscard]] bool cameraImageSizes(
+    VioDataset& dataset, Eigen::aligned_vector<Eigen::Vector2i>& sizes);
+
+/// File beside calibration.json with the --cam-topics it was made from, one per
+/// line in camera order. Missing when the option was not given.
+inline constexpr const char* CALIB_TOPICS_FILE = "calibration_cam_topics.txt";
+
+/// @brief Compare the image sizes of a calibration with a dataset.
+/// @param dataset dataset to read.
+/// @param calib calibration; cameras it has no image size for are not checked.
+/// @return false, after printing an error, when a size differs.
+// WHY: the size was never compared, so intrinsics made at 1280 x 800 were used
+// on 640 x 400 images with a focal length twice too large.
+[[nodiscard]] bool imageSizesMatch(VioDataset& dataset,
+                                   const Calibration<double>& calib);
+
+/// @brief Write calibration.json, and calibration.yaml when given, into a
+/// folder.
+///
+/// Both files are complete before either is put in place, calibration.yaml
+/// first, so a failed write leaves the files of an earlier save. Without yaml,
+/// an older calibration.yaml is renamed to calibration.yaml.old, or .old2 and
+/// so on, and a read-only one refuses the save.
+/// @param folder folder path ending in a separator.
+/// @param calib calibration to save.
+/// @param yaml text of calibration.yaml (see calibToYaml); empty writes none.
+/// @return false after printing an error.
+[[nodiscard]] bool saveCalibFiles(const std::string& folder,
+                                  const Calibration<double>& calib,
+                                  const std::string& yaml = "");
+
+/// @brief Whether a calibration can be solved from or saved: at least one
+/// camera, one T_i_c per camera, finite intrinsics with fx and fy above 0, and
+/// finite extrinsics with unit quaternions.
+[[nodiscard]] bool calibIsUsable(const Calibration<double>& calib);
+
+/// @brief Drop cached corner sets that cannot belong to a dataset.
+/// @param[in,out] corners map loaded from a corner cache.
+/// @param timestamps image timestamps of the dataset.
+/// @param num_cams cameras in the dataset.
+/// @param grid_size corners on the AprilGrid; 0 skips the id range check.
+/// @return number of entries dropped.
+size_t dropForeignCorners(CalibCornerMap& corners,
+                          const std::vector<int64_t>& timestamps,
+                          size_t num_cams, size_t grid_size);
+
+/// @brief Drop cached initial poses that cannot belong to a dataset or are
+/// not a pose: not finite, or a quaternion that is not a unit one.
+/// @param[in,out] poses map loaded from a pose cache.
+/// @param timestamps image timestamps of the dataset.
+/// @param num_cams cameras in the dataset.
+/// @return number of entries dropped.
+size_t dropForeignPoses(CalibInitPoseMap& poses,
+                        const std::vector<int64_t>& timestamps,
+                        size_t num_cams);
+
+/// @brief Rotation that best maps one set of angular rates onto another.
+/// @param from rates in the first frame, rad/s.
+/// @param to the same rates in the second frame, same length.
+/// @param[out] R_to_from set only on success.
+/// @return false, after printing why, with fewer than three pairs, a value
+/// that is not finite, or rates in either frame that do not cover all three
+/// axes.
+[[nodiscard]] bool rotationFromRates(
+    const Eigen::aligned_vector<Eigen::Vector3d>& from,
+    const Eigen::aligned_vector<Eigen::Vector3d>& to,
+    Eigen::Matrix3d& R_to_from);
+
+/// @brief IMU rate from the first 101 gyro samples, or fewer if there are
+/// fewer.
+///
+/// The mean gap is used, unless it is more than a factor of 1.5 from the
+/// median of that mean over every stretch of 101 samples in the recording.
+/// Then a stamp is taken to be wrong and the median is used.
+/// @param gyro gyro samples in recording order.
+/// @return the rate in Hz, or 0 with fewer than two samples or when the
+/// stamps do not increase overall.
+[[nodiscard]] double imuRateHz(const Eigen::aligned_vector<GyroData>& gyro);
+
 /// @brief Rule for rejecting corners after a solve.
 struct CornerRejectRule {
   double threshold_px = 0.0;  //!< reject a corner whose error is above this
@@ -166,9 +252,20 @@ struct CornerRejection {
   std::map<TimeCamId, std::vector<size_t>> corners;
   std::set<TimeCamId> frames;  //!< frames dropped whole
 
+  /// @brief Whether both leave the same corners out of the solve. The corner
+  /// list of a dropped frame is not compared, none of its corners is used.
+  // WHY: the list of a dropped frame changes with every refit although the
+  // solve does not, which cost refits and could end a run as not settled.
   bool operator==(const CornerRejection& o) const {
-    return corners == o.corners && frames == o.frames;
+    if (frames != o.frames) return false;
+    const auto used = [](const CornerRejection& r) {
+      std::map<TimeCamId, std::vector<size_t>> out = r.corners;
+      for (const TimeCamId& frame : r.frames) out.erase(frame);
+      return out;
+    };
+    return used(*this) == used(o);
   }
+  /// @brief Opposite of operator==.
   bool operator!=(const CornerRejection& o) const { return !(*this == o); }
 };
 
@@ -215,7 +312,7 @@ inline CornerRejection selectRejectedCorners(
     const std::vector<double>& errors = kv.second;
     std::vector<size_t> rejected;
     for (size_t k = 0; k < errors.size(); k++) {
-      // Written so that NaN, which fails every comparison, is rejected.
+      // NOTE: written so that NaN, which fails every comparison, is rejected.
       if (!(errors[k] <= rule.threshold_px)) rejected.emplace_back(k);
     }
     if (rejected.empty()) continue;
@@ -271,14 +368,48 @@ RejectPassResult runRejectPasses(int max_passes, CornerRejection& current,
 
 }  // namespace basalt
 
+namespace basalt {
+
+/// @brief Read a list from a cache, refusing a length no grid can have.
+/// @param ar archive to read from.
+/// @param[out] list the elements read.
+// WHY: cereal makes room for the stored length before it reads an element, so
+// a damaged length asked for tens of GB of memory.
+template <class Archive, class ListT>
+void loadCornerList(Archive& ar, ListT& list) {
+  constexpr cereal::size_type MAX_GRID_CORNERS = 100 * 100 * 4;
+  cereal::size_type size = 0;
+  ar(cereal::make_size_tag(size));
+  if (size > MAX_GRID_CORNERS) {
+    throw cereal::Exception("it holds a list longer than any AprilGrid");
+  }
+  list.resize(static_cast<size_t>(size));
+  for (auto& element : list) ar(element);
+}
+
+}  // namespace basalt
+
 namespace cereal {
 template <class Archive>
-void serialize(Archive& ar, basalt::CalibCornerData& c) {
+void save(Archive& ar, const basalt::CalibCornerData& c) {
   ar(c.corners, c.corner_ids, c.radii);
 }
 
 template <class Archive>
-void serialize(Archive& ar, basalt::CalibInitPoseData& c) {
+void load(Archive& ar, basalt::CalibCornerData& c) {
+  basalt::loadCornerList(ar, c.corners);
+  basalt::loadCornerList(ar, c.corner_ids);
+  basalt::loadCornerList(ar, c.radii);
+}
+
+template <class Archive>
+void save(Archive& ar, const basalt::CalibInitPoseData& c) {
   ar(c.T_a_c, c.num_inliers, c.reprojected_corners);
+}
+
+template <class Archive>
+void load(Archive& ar, basalt::CalibInitPoseData& c) {
+  ar(c.T_a_c, c.num_inliers);
+  basalt::loadCornerList(ar, c.reprojected_corners);
 }
 }  // namespace cereal

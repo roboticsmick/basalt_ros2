@@ -40,6 +40,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <basalt/io/dataset_io.h>
@@ -90,6 +91,10 @@ class Rosbag2VioDataset : public VioDataset {
 
   std::mutex m;  // Mutex for thread-safe lazy loading
 
+  // What get_image_data has already reported; guarded by m.
+  std::set<size_t> reported_encoding_;  //!< cameras
+  std::set<std::pair<int64_t, size_t>> reported_frames_;  //!< stamp, camera
+
  public:
   ~Rosbag2VioDataset() {}
 
@@ -115,6 +120,11 @@ class Rosbag2VioDataset : public VioDataset {
 
   int64_t get_mocap_to_imu_offset_ns() const { return mocap_to_imu_offset_ns; }
 
+  /// @brief Decode the images of one timestamp, one entry per camera.
+  ///
+  /// A camera without a message at t_ns, with an unsupported encoding or with
+  /// less data than its size claims has a null image; the last two are
+  /// reported once.
   std::vector<ImageData> get_image_data(int64_t t_ns);
 
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW

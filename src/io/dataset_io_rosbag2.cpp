@@ -36,10 +36,12 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/io/dataset_io_rosbag2.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <set>
@@ -59,6 +61,50 @@ static rclcpp::SerializedMessage createSerializedMessage(
 
   return rclcpp::SerializedMessage(rcl_msg);
 }
+
+namespace {
+
+/// @brief Warn about every MCAP file of a bag that does not end as one.
+/// @param path a .mcap file, or a bag folder.
+// WHY: the reader stops without an error where a cut-off file ends. The count
+// in metadata.yaml shows it for a bag folder, but for a single file the count
+// comes from the damaged file itself.
+void warnAboutCutShortMcap(const std::string& path) {
+  constexpr std::array<char, 8> MCAP_MAGIC = {'\x89', 'M', 'C',  'A',
+                                              'P',    '0', '\r', '\n'};
+  std::vector<fs::path> files;
+  std::error_code ec;
+  if (fs::is_directory(path, ec)) {
+    for (const auto& entry : fs::directory_iterator(path, ec)) {
+      files.push_back(entry.path());
+    }
+  } else {
+    files.emplace_back(path);
+  }
+  for (const fs::path& file : files) {
+    if (file.extension() != ".mcap") continue;
+    std::array<char, 8> end{};
+    std::ifstream is(file, std::ios::binary);
+    is.seekg(-static_cast<std::streamoff>(end.size()), std::ios::end);
+    is.read(end.data(), end.size());
+    if (is && end == MCAP_MAGIC) continue;
+    std::cerr << "WARNING: " << file.string()
+              << " is cut short or was not closed; only the part before that "
+                 "is used"
+              << std::endl;
+  }
+}
+
+/// @brief Middle value, the upper one of an even count.
+/// @param values at least one; reordered.
+int64_t medianOf(std::vector<int64_t>& values) {
+  BASALT_ASSERT(!values.empty());
+  const auto mid = values.begin() + static_cast<std::ptrdiff_t>(values.size() / 2);
+  std::nth_element(values.begin(), mid, values.end());
+  return *mid;
+}
+
+}  // namespace
 
 void Rosbag2IO::read(const std::string& path) {
   // WHY: a read that failed part way left the dataset of this or an earlier
@@ -84,6 +130,8 @@ void Rosbag2IO::read(const std::string& path) {
             << Rosbag2Detector::getFormatName(bag_info.format) << " ("
             << bag_info.storage_id << ")" << std::endl;
   std::cout << "Storage files: " << bag_info.storage_files.size() << std::endl;
+
+  warnAboutCutShortMcap(path);
 
   // Initialize dataset
   data.reset(new Rosbag2VioDataset);
@@ -126,7 +174,16 @@ void Rosbag2IO::read(const std::string& path) {
   data->num_cams = cam_topics.size();
 
   // Index all messages (single pass through bag)
-  indexMessages(reader, cam_topics, imu_topic, mocap_topic, point_topic);
+  // WHY: the storage reader throws on a truncated or damaged bag, and
+  // rclcpp::Time on a stamp before 1970; either ended the program.
+  try {
+    indexMessages(reader, cam_topics, imu_topic, mocap_topic, point_topic);
+  } catch (const std::exception& e) {
+    std::cerr << "ERROR: the bag " << path << " is damaged or holds a message "
+              << "with a bad timestamp: " << e.what() << std::endl;
+    data.reset();
+    return;
+  }
 
   std::cout << "Total images indexed: " << data->image_data_idx.size()
             << std::endl;
@@ -280,7 +337,7 @@ void Rosbag2IO::indexMessages(rosbag2_cpp::readers::SequentialReader& reader,
     return timestamp_ns;
   };
 
-  int num_msgs = 0;
+  uint64_t num_msgs = 0;
 
   // Iterate through all messages
   while (reader.has_next()) {
@@ -423,10 +480,10 @@ void Rosbag2IO::indexMessages(rosbag2_cpp::readers::SequentialReader& reader,
   // Calculate mocap-to-IMU offset (median)
   if (!system_to_mocap_offset_vec.empty() &&
       !system_to_imu_offset_vec.empty()) {
-    int64_t system_to_imu_offset =
-        system_to_imu_offset_vec[system_to_imu_offset_vec.size() / 2];
-    int64_t system_to_mocap_offset =
-        system_to_mocap_offset_vec[system_to_mocap_offset_vec.size() / 2];
+    // WHY: the middle element of the unsorted list was taken for the median,
+    // so one delayed message could set the clock offset.
+    const int64_t system_to_imu_offset = medianOf(system_to_imu_offset_vec);
+    const int64_t system_to_mocap_offset = medianOf(system_to_mocap_offset_vec);
     data->mocap_to_imu_offset_ns =
         system_to_imu_offset - system_to_mocap_offset;
   }
@@ -435,6 +492,7 @@ void Rosbag2IO::indexMessages(rosbag2_cpp::readers::SequentialReader& reader,
   data->gt_pose_data.clear();
   data->gt_timestamps.clear();
 
+  size_t bad_poses = 0;
   if (!mocap_msgs.empty()) {
     for (size_t i = 0; i < mocap_msgs.size() - 1; i++) {
       auto mocap_msg = mocap_msgs[i];
@@ -449,6 +507,11 @@ void Rosbag2IO::indexMessages(rosbag2_cpp::readers::SequentialReader& reader,
       Eigen::Vector3d t(mocap_msg->transform.translation.x,
                        mocap_msg->transform.translation.y,
                        mocap_msg->transform.translation.z);
+
+      if (!isRecordedPose(q, t)) {
+        bad_poses++;
+        continue;
+      }
 
       int64_t timestamp_ns = time + data->mocap_to_imu_offset_ns;
       data->gt_timestamps.emplace_back(timestamp_ns);
@@ -465,11 +528,29 @@ void Rosbag2IO::indexMessages(rosbag2_cpp::readers::SequentialReader& reader,
 
       Eigen::Vector3d t(point_msg->point.x, point_msg->point.y,
                        point_msg->point.z);
+      if (!t.allFinite()) {
+        bad_poses++;
+        continue;
+      }
 
       int64_t timestamp_ns = time;  // No offset for point data
       data->gt_timestamps.emplace_back(timestamp_ns);
       data->gt_pose_data.emplace_back(Sophus::SO3d(), t);
     }
+  }
+
+  if (bad_poses > 0) {
+    std::cerr << "WARNING: ignored " << bad_poses
+              << " mocap pose(s) that are not finite or have no rotation"
+              << std::endl;
+  }
+
+  // WHY: the MCAP reader stops or skips without an error at damaged data, so a
+  // bag cut short gave a calibration from what was left of it, unannounced.
+  const uint64_t listed = reader.get_metadata().message_count;
+  if (listed > num_msgs) {
+    std::cerr << "WARNING: the bag lists " << listed << " messages but only "
+              << num_msgs << " could be read; it may be damaged" << std::endl;
   }
 
   std::cout << "Total messages processed: " << num_msgs << std::endl;
@@ -528,7 +609,7 @@ double exposureFromFrameId(const std::string& frame_id) {
   // WHY: std::stol threw on a digit string past the range of long, and the
   // exception ended the detection thread and the program.
   if (errno == ERANGE) return -1;
-  return ns * 1e-9;
+  return static_cast<double>(ns) * 1e-9;
 }
 
 }  // namespace
@@ -561,12 +642,27 @@ std::vector<ImageData> Rosbag2VioDataset::get_image_data(int64_t t_ns) {
     // whose data is shorter than they claim was read past its end. Such a
     // frame is left without an image, which every caller skips.
     const size_t bpp = bytesPerPixel(img_msg->encoding);
-    if (bpp != 0 && !imageFitsData(*img_msg, bpp)) {
-      std::cerr << "ERROR: image of camera " << i << " at " << t_ns
-                << " ns has " << img_msg->data.size() << " bytes, too few for "
-                << img_msg->width << " x " << img_msg->height << ", step "
-                << img_msg->step << ", " << img_msg->encoding
-                << "; frame skipped" << std::endl;
+    if (bpp == 0) {
+      // WHY: this allocated an image from the unchecked width and height, then
+      // aborted, so one topic in a format like yuv422 ended the program.
+      if (reported_encoding_.insert(i).second) {
+        std::cerr << "ERROR: camera " << i << " has encoding '"
+                  << img_msg->encoding
+                  << "', which is not supported; its frames are skipped. "
+                     "Supported: mono8, mono16, bgr8, rgb8, bgra8, rgba8"
+                  << std::endl;
+      }
+      continue;
+    }
+    if (!imageFitsData(*img_msg, bpp)) {
+      // Every calibration stage reads each frame again; say it once.
+      if (reported_frames_.emplace(t_ns, i).second) {
+        std::cerr << "ERROR: image of camera " << i << " at " << t_ns
+                  << " ns has " << img_msg->data.size()
+                  << " bytes, too few for " << img_msg->width << " x "
+                  << img_msg->height << ", step " << img_msg->step << ", "
+                  << img_msg->encoding << "; frame skipped" << std::endl;
+      }
       continue;
     }
 
@@ -648,11 +744,7 @@ std::vector<ImageData> Rosbag2VioDataset::get_image_data(int64_t t_ns) {
       }
 
     } else {
-      std::cerr << "Encoding " << img_msg->encoding << " is not supported."
-                << std::endl;
-      std::cerr << "Supported encodings: mono8, mono16, bgr8, rgb8, bgra8, rgba8"
-                << std::endl;
-      std::abort();
+      BASALT_ASSERT_MSG(false, "bytesPerPixel and this list differ");
     }
   }
 

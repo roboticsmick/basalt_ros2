@@ -52,38 +52,55 @@ namespace basalt {
 
 namespace {
 
-/// Gyro sample gaps averaged for the IMU rate.
-constexpr size_t IMU_RATE_SAMPLES = 100;
-
-/// @brief Mean IMU rate in Hz over the first gyro sample gaps.
-/// @param gyro gyro samples in time order.
-/// @return the rate, or 0 with fewer than two samples or when sample 100,
-/// or the last if there are fewer, is not later than the first.
-double imuRateHz(const Eigen::aligned_vector<GyroData> &gyro) {
-  if (gyro.size() < 2) return 0;
-  const size_t gaps = std::min(IMU_RATE_SAMPLES, gyro.size() - 1);
-  const double dt =
-      1e-9 * static_cast<double>(gyro[gaps].timestamp_ns -
-                                 gyro.front().timestamp_ns) /
-      static_cast<double>(gaps);
-  return (dt > 0 && std::isfinite(dt)) ? 1.0 / dt : 0;
-}
-
 /// @brief Check the IMU samples an IMU action reads, and say why not.
 /// @param dataset loaded dataset.
 /// @param action name of the refused action, for the message.
 /// @return the IMU rate in Hz, or 0 after printing an error.
 double usableImuRateHz(VioDataset &dataset, const char *action) {
-  const double rate = imuRateHz(dataset.get_gyro_data());
-  const size_t accel = dataset.get_accel_data().size();
-  const size_t gyro = dataset.get_gyro_data().size();
-  if (rate > 0 && accel == gyro) return rate;
-  std::cerr << "ERROR: the dataset needs at least two IMU samples, sample "
-               "100 (or the last) later than the first, and as many accel "
-               "as gyro samples ("
-            << accel << " accel, " << gyro << " gyro); " << action
-            << " not run" << std::endl;
-  return 0;
+  const auto &accel = dataset.get_accel_data();
+  const auto &gyro = dataset.get_gyro_data();
+  const double rate = imuRateHz(gyro);
+  if (!(rate > 0) || accel.size() != gyro.size()) {
+    std::cerr << "ERROR: the dataset needs at least two IMU samples, with "
+                 "timestamps that increase, and as many accel as gyro samples ("
+              << accel.size() << " accel, " << gyro.size() << " gyro); "
+              << action << " not run" << std::endl;
+    return 0;
+  }
+  // WHY: one NaN reading made the whole cost NaN, and the solver took the step
+  // and wrote NaN into the calibration.
+  size_t bad = 0;
+  for (const auto &a : accel) bad += a.data.allFinite() ? 0 : 1;
+  for (const auto &g : gyro) bad += g.data.allFinite() ? 0 : 1;
+  if (bad > 0) {
+    std::cerr << "ERROR: " << bad << " IMU reading(s) are not finite; "
+              << action << " not run" << std::endl;
+    return 0;
+  }
+  return rate;
+}
+
+/// @brief Gyro reading nearest in time, the first sample left out.
+/// @param gyro at least two samples.
+/// @param t_ns time to look up.
+/// @param[out] rate the reading, set only on success.
+/// @return false when no sample lies within 50 ms.
+// WHY: a time outside the recording took the first or last reading, and those
+// false pairs turned the motion capture rotation by many degrees.
+[[nodiscard]] bool nearestGyro(const Eigen::aligned_vector<GyroData> &gyro,
+                               int64_t t_ns, Eigen::Vector3d &rate) {
+  constexpr int64_t MAX_DISTANCE_NS = 50000000;
+  BASALT_ASSERT(gyro.size() >= 2);
+  size_t best = 1;
+  for (size_t i = 2; i < gyro.size(); i++) {
+    if (std::abs(gyro[i].timestamp_ns - t_ns) <
+        std::abs(gyro[best].timestamp_ns - t_ns)) {
+      best = i;
+    }
+  }
+  if (std::abs(gyro[best].timestamp_ns - t_ns) > MAX_DISTANCE_NS) return false;
+  rate = gyro[best].data;
+  return true;
 }
 
 }  // namespace
@@ -131,11 +148,7 @@ CamImuCalib::CamImuCalib(const std::string &dataset_path,
   if (show_gui) initGui();
 }
 
-CamImuCalib::~CamImuCalib() {
-  if (processing_thread) {
-    processing_thread->join();
-  }
-}
+CamImuCalib::~CamImuCalib() { waitForDetection(); }
 
 void CamImuCalib::initGui() {
   pangolin::CreateWindowAndBind("Main", 1600, 1000);
@@ -155,32 +168,11 @@ void CamImuCalib::initGui() {
                                   0.01f);
   plot_display.AddDisplay(*plotter);
 
-  pangolin::Var<std::function<void(void)>> load_dataset(
-      "ui.load_dataset", std::bind(&CamImuCalib::loadDataset, this));
-
-  pangolin::Var<std::function<void(void)>> detect_corners(
-      "ui.detect_corners", std::bind(&CamImuCalib::detectCorners, this));
-
-  pangolin::Var<std::function<void(void)>> init_cam_poses(
-      "ui.init_cam_poses", std::bind(&CamImuCalib::initCamPoses, this));
-
-  pangolin::Var<std::function<void(void)>> init_cam_imu(
-      "ui.init_cam_imu", std::bind(&CamImuCalib::initCamImuTransform, this));
-
-  pangolin::Var<std::function<void(void)>> init_opt(
-      "ui.init_opt", std::bind(&CamImuCalib::initOptimization, this));
-
-  pangolin::Var<std::function<void(void)>> optimize(
-      "ui.optimize", std::bind(&CamImuCalib::optimize, this));
-
-  pangolin::Var<std::function<void(void)>> init_mocap(
-      "ui.init_mocap", std::bind(&CamImuCalib::initMocap, this));
-
-  pangolin::Var<std::function<void(void)>> save_calib(
-      "ui.save_calib", std::bind(&CamImuCalib::saveCalib, this));
-
-  pangolin::Var<std::function<void(void)>> save_mocap_calib(
-      "ui.save_mocap_calib", std::bind(&CamImuCalib::saveMocapCalib, this));
+  for (const auto &button : buttons()) {
+    const ButtonAction action = button.second;
+    pangolin::Var<std::function<void(void)>> var(
+        "ui." + button.first, [this, action]() { (this->*action)(); });
+  }
 
   setNumCameras(1);
 }
@@ -193,7 +185,7 @@ CamImuCalib::buttons() {
       {"init_cam_poses", &CamImuCalib::initCamPoses},
       {"init_cam_imu", &CamImuCalib::initCamImuTransform},
       {"init_opt", &CamImuCalib::initOptimization},
-      {"optimize", nullptr},
+      {"optimize", &CamImuCalib::optimize},
       {"init_mocap", &CamImuCalib::initMocap},
       {"save_calib", &CamImuCalib::saveCalib},
       {"save_mocap_calib", &CamImuCalib::saveMocapCalib}};
@@ -219,20 +211,24 @@ int CamImuCalib::pressButton(const std::string &name) {
     return 1;
   }
   if (name != "load_dataset" && !datasetReady()) return 1;
-  if (it->second == nullptr) return optimizeToConvergence();
+  if (name == "optimize") return optimizeToConvergence();
 
   action_ok_ = false;
+  // DEVIATION P10-9: one call through a member pointer, from a constant table.
   (this->*(it->second))();
   // WHY: detect_corners returns while its thread is still filling the
   // corner map, so the next scripted press would read it half filled.
-  if (processing_thread) {
-    processing_thread->join();
-    processing_thread.reset();
-  }
+  waitForDetection();
   if (!action_ok_) {
     std::cerr << "ERROR: " << name << " did not finish" << std::endl;
   }
   return action_ok_ ? 0 : 1;
+}
+
+void CamImuCalib::waitForDetection() {
+  if (!processing_thread) return;
+  processing_thread->join();
+  processing_thread.reset();
 }
 
 bool CamImuCalib::datasetReady() const {
@@ -252,7 +248,10 @@ int CamImuCalib::optimizeToConvergence() {
     return 1;
   }
   for (int i = 0; i < MAX_OPT_ITERATIONS; i++) {
-    if (optimizeWithParam(true)) return 0;
+    std::map<std::string, double> stats;
+    if (optimizeWithParam(true, &stats)) return 0;
+    const auto cost = stats.find("energy_error");
+    if (cost == stats.end() || !std::isfinite(cost->second)) return 1;
   }
   std::cerr << "WARNING: optimize did not converge in " << MAX_OPT_ITERATIONS
             << " iterations" << std::endl;
@@ -272,13 +271,25 @@ void CamImuCalib::setNumCameras(size_t n) {
   }
 }
 
+size_t CamImuCalib::shownFrame() {
+  BASALT_ASSERT(vio_dataset && !vio_dataset->get_image_timestamps().empty());
+  const int last =
+      static_cast<int>(vio_dataset->get_image_timestamps().size()) - 1;
+  const int frame = show_frame;
+  // WHY: a slider can be dragged past its range, which read past the last
+  // timestamp.
+  const int clamped = std::max(0, std::min(frame, last));
+  if (clamped != frame) show_frame = clamped;
+  return static_cast<size_t>(clamped);
+}
+
 void CamImuCalib::renderingLoop() {
   while (!pangolin::ShouldQuit()) {
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     if (vio_dataset.get()) {
       if (show_frame.GuiChanged()) {
-        size_t frame_id = static_cast<size_t>(show_frame);
+        const size_t frame_id = shownFrame();
         int64_t timestamp = vio_dataset->get_image_timestamps()[frame_id];
 
         const std::vector<ImageData> &img_vec =
@@ -356,10 +367,7 @@ void CamImuCalib::computeProjections() {
 
 void CamImuCalib::detectCorners() {
   if (!datasetReady()) return;
-  if (processing_thread) {
-    processing_thread->join();
-    processing_thread.reset();
-  }
+  waitForDetection();
 
   // WHY: the poses in memory and on disk belong to the corners being
   // replaced, and the stamp must never describe a cache that is half
@@ -376,55 +384,51 @@ void CamImuCalib::detectCorners() {
   }
   calib_init_poses.clear();
 
+  detecting_ = true;
   processing_thread.reset(new std::thread([this, prefix]() {
-    std::cout << "Started detecting corners" << std::endl;
-
-    CalibHelper::detectCorners(this->vio_dataset, this->april_grid,
-                               this->calib_corners,
-                               this->calib_corners_rejected);
-
-    const std::string path = prefix + "_detected_corners.cereal";
-    bool written = false;
-    // WHY: cereal throws when a write comes up short, and an exception
-    // that leaves a thread ends the program.
-    try {
-      std::ofstream os(path, std::ios::binary);
-      if (os.good()) {
-        cereal::BinaryOutputArchive archive(os);
-        archive(this->calib_corners);
-        archive(this->calib_corners_rejected);
-      }
-      os.close();
-      written = !os.fail();
-    } catch (const std::exception &) {
-      written = false;
-    }
-    if (written) {
-      std::ofstream stamp(prefix + "_dataset_stamp.txt");
-      stamp << datasetStamp();
-      stamp.close();
-      written = !stamp.fail();
-    }
-    if (!written) {
-      std::cerr << "ERROR: cannot write the corner cache or its stamp in "
-                << cache_path << std::endl;
-      return;
-    }
-
-    std::cout << "Done detecting corners. Saved them here: " << path
-              << std::endl;
-    for (const auto &kv : this->calib_corners) {
-      if (!kv.second.corner_ids.empty()) action_ok_ = true;
-    }
+    detectAndCacheCorners(prefix);
+    detecting_ = false;
   }));
 
-  if (!show_gui) {
-    processing_thread->join();
-    processing_thread.reset();
+  if (!show_gui) waitForDetection();
+}
+
+void CamImuCalib::detectAndCacheCorners(const std::string &prefix) {
+  std::cout << "Started detecting corners" << std::endl;
+  const std::string path = prefix + "_detected_corners.cereal";
+  bool written = false;
+  // WHY: an exception that leaves a thread ends the program.
+  try {
+    CalibHelper::detectCorners(vio_dataset, april_grid, calib_corners,
+                               calib_corners_rejected);
+    written = replaceFile(path, [this](std::ofstream &os) {
+      cereal::BinaryOutputArchive archive(os);
+      archive(calib_corners);
+      archive(calib_corners_rejected);
+    });
+  } catch (const std::exception &e) {
+    std::cerr << "ERROR: corner detection stopped: " << e.what() << std::endl;
+    calib_corners.clear();
+    calib_corners_rejected.clear();
+  }
+  // The stamp is written last, so it never describes a cache that is missing.
+  if (!written || !replaceFile(prefix + "_dataset_stamp.txt",
+                               [this](std::ofstream &os) {
+                                 os << datasetStamp();
+                               })) {
+    std::cerr << "ERROR: cannot write the corner cache or its stamp in "
+              << cache_path << std::endl;
+    return;
+  }
+
+  std::cout << "Done detecting corners. Saved them here: " << path << std::endl;
+  for (const auto &kv : calib_corners) {
+    if (!kv.second.corner_ids.empty()) action_ok_ = true;
   }
 }
 
 void CamImuCalib::initCamPoses() {
+  waitForDetection();
   if (calib_corners.empty()) {
     std::cerr << "No corners detected. Press detect_corners to start corner "
                  "detection."
@@ -439,27 +443,26 @@ void CamImuCalib::initCamPoses() {
     return;
   }
 
-  if (processing_thread) {
-    processing_thread->join();
-    processing_thread.reset();
+  std::cout << "Started initial camera pose computation " << std::endl;
+
+  CalibHelper::initCamPoses(calib_opt->calib,
+                            april_grid.aprilgrid_corner_pos_3d,
+                            this->calib_corners, this->calib_init_poses);
+
+  const std::string path =
+      cache_path + cache_dataset_name + "_init_poses.cereal";
+  // WHY: cereal throws when a write comes up short, which ended the program
+  // from a button. The poses in memory are good, but a cache that is asked
+  // for and missing is a failed press.
+  if (!replaceFile(path, [this](std::ofstream &os) {
+        cereal::BinaryOutputArchive archive(os);
+        archive(calib_init_poses);
+      })) {
+    return;
   }
-  {
-    std::cout << "Started initial camera pose computation " << std::endl;
-
-    CalibHelper::initCamPoses(calib_opt->calib,
-                              april_grid.aprilgrid_corner_pos_3d,
-                              this->calib_corners, this->calib_init_poses);
-
-    std::string path = cache_path + cache_dataset_name + "_init_poses.cereal";
-    std::ofstream os(path, std::ios::binary);
-    cereal::BinaryOutputArchive archive(os);
-
-    archive(this->calib_init_poses);
-
-    std::cout << "Done initial camera pose computation. Saved them here: "
-              << path << std::endl;
-    action_ok_ = !calib_init_poses.empty();
-  };
+  std::cout << "Done initial camera pose computation. Saved them here: " << path
+            << std::endl;
+  action_ok_ = !calib_init_poses.empty();
 }
 
 void CamImuCalib::initCamImuTransform() {
@@ -479,7 +482,6 @@ void CamImuCalib::initCamImuTransform() {
   // found none and read get_gyro_data()[-1], before the buffer.
   if (usableImuRateHz(*vio_dataset, "init_cam_imu") <= 0) return;
 
-  std::vector<int64_t> timestamps_cam;
   Eigen::aligned_vector<Eigen::Vector3d> rot_vel_cam;
   Eigen::aligned_vector<Eigen::Vector3d> rot_vel_imu;
 
@@ -504,6 +506,10 @@ void CamImuCalib::initCamImuTransform() {
       continue;
     }
 
+    // WHY: two frames with one stamp divided by zero below, and the infinite
+    // rate reached Sophus, which aborts.
+    if (timestamp1_ns <= timestamp0_ns) continue;
+
     Sophus::SE3d T_a_c0 = cp0->second.T_a_c;
     Sophus::SE3d T_a_c1 = cp1->second.T_a_c;
 
@@ -512,67 +518,25 @@ void CamImuCalib::initCamImuTransform() {
     Eigen::Vector3d rot_vel_c0 =
         R_i_c0_init * (T_a_c0.so3().inverse() * T_a_c1.so3()).log() / dt;
 
-    timestamps_cam.push_back(timestamp0_ns);
-    rot_vel_cam.push_back(rot_vel_c0);
-  }
-
-  for (size_t j = 0; j < timestamps_cam.size(); j++) {
-    int idx = -1;
-    int64_t min_dist = std::numeric_limits<int64_t>::max();
-
-    for (size_t i = 1; i < vio_dataset->get_gyro_data().size(); i++) {
-      int64_t dist =
-          vio_dataset->get_gyro_data()[i].timestamp_ns - timestamps_cam[j];
-      if (std::abs(dist) < min_dist) {
-        min_dist = std::abs(dist);
-        idx = i;
-      }
+    Eigen::Vector3d gyro_rate;
+    if (!nearestGyro(vio_dataset->get_gyro_data(), timestamp0_ns, gyro_rate)) {
+      continue;
     }
-
-    rot_vel_imu.push_back(vio_dataset->get_gyro_data()[idx].data);
+    rot_vel_cam.push_back(rot_vel_c0);
+    rot_vel_imu.push_back(gyro_rate);
   }
 
-  // WHY: with no usable pose pair the matrix inverted below is zero and a
-  // NaN rotation reached Sophus, which aborts. Three pairs are the minimum
-  // for a 3x3 fit.
-  constexpr size_t MIN_ROT_VEL_PAIRS = 3;
-  if (rot_vel_cam.size() < MIN_ROT_VEL_PAIRS) {
-    std::cerr << "ERROR: only " << rot_vel_cam.size()
-              << " consecutive frame pair(s) have a usable initial pose; "
-                 "camera-IMU rotation not initialised"
+  Eigen::Matrix3d R_i_c0;
+  if (!rotationFromRates(rot_vel_cam, rot_vel_imu, R_i_c0)) {
+    std::cerr << "ERROR: camera-IMU rotation not initialised from "
+              << rot_vel_cam.size()
+              << " consecutive frame pair(s) with a usable initial pose"
               << std::endl;
     return;
   }
 
-  BASALT_ASSERT_STREAM(rot_vel_cam.size() == rot_vel_imu.size(),
-                       "rot_vel_cam.size() " << rot_vel_cam.size()
-                                             << " rot_vel_imu.size() "
-                                             << rot_vel_imu.size());
-
-  //  R_i_c * rot_vel_cam = rot_vel_imu
-  //  R_i_c * rot_vel_cam * rot_vel_cam.T = rot_vel_imu * rot_vel_cam.T
-  //  R_i_c  = rot_vel_imu * rot_vel_cam.T * (rot_vel_cam * rot_vel_cam.T)^-1;
-
-  Eigen::Matrix<double, 3, Eigen::Dynamic> rot_vel_cam_m(3, rot_vel_cam.size()),
-      rot_vel_imu_m(3, rot_vel_imu.size());
-
-  for (size_t i = 0; i < rot_vel_cam.size(); i++) {
-    rot_vel_cam_m.col(i) = rot_vel_cam[i];
-    rot_vel_imu_m.col(i) = rot_vel_imu[i];
-  }
-
-  Eigen::Matrix3d R_i_c0 =
-      rot_vel_imu_m * rot_vel_cam_m.transpose() *
-      (rot_vel_cam_m * rot_vel_cam_m.transpose()).inverse();
-
-  // std::cout << "raw R_i_c0\n" << R_i_c0 << std::endl;
-
-  Eigen::AngleAxisd aa(R_i_c0);  // RotationMatrix to AxisAngle
-  R_i_c0 = aa.toRotationMatrix();
-
-  // std::cout << "R_i_c0\n" << R_i_c0 << std::endl;
-
   Sophus::SE3d T_i_c0(R_i_c0, Eigen::Vector3d::Zero());
+  solved_ = false;  // the extrinsics below are a new starting point
 
   std::cout << "T_i_c0\n" << T_i_c0.matrix() << std::endl;
 
@@ -588,7 +552,43 @@ void CamImuCalib::initCamImuTransform() {
   action_ok_ = true;
 }
 
+bool CamImuCalib::initialPoses(Eigen::aligned_vector<PoseData> &poses,
+                               Eigen::Vector3d &g_a_init) const {
+  constexpr int64_t MAX_ACCEL_DT_NS = 3000000;
+  poses.clear();
+  bool g_initialized = false;
+
+  for (const int64_t timestamp_ns : vio_dataset->get_image_timestamps()) {
+    const auto cp_it = calib_init_poses.find(TimeCamId(timestamp_ns, 0));
+    // WHY: a failed or weak pose init is stored with a low num_inliers and
+    // an identity or poor pose. Only presence was checked, so it entered the
+    // spline as a real pose measurement and could set the gravity
+    // initialisation.
+    if (cp_it == calib_init_poses.end() ||
+        cp_it->second.num_inliers < MIN_CORNERS) {
+      continue;
+    }
+    PoseData pose;
+    pose.timestamp_ns = timestamp_ns;
+    pose.data = cp_it->second.T_a_c * calib_opt->getCamT_i_c(0).inverse();
+    poses.push_back(pose);
+    if (g_initialized) continue;
+
+    for (const basalt::AccelData &ad : vio_dataset->get_accel_data()) {
+      if (std::abs(ad.timestamp_ns - timestamp_ns) < MAX_ACCEL_DT_NS) {
+        g_a_init = pose.data.so3() * ad.data;
+        g_initialized = true;
+        std::cout << "g_a initialized with " << g_a_init.transpose()
+                  << std::endl;
+        break;
+      }
+    }
+  }
+  return g_initialized;
+}
+
 void CamImuCalib::initOptimization() {
+  waitForDetection();
   if (!calib_opt.get() || !calib_opt->calibInitialized()) {
     std::cerr << "No camera intrinsics. Calibrate camera using "
                  "basalt_calibrate first!"
@@ -603,6 +603,48 @@ void CamImuCalib::initOptimization() {
   const double imu_rate_hz = usableImuRateHz(*vio_dataset, "init_opt");
   if (imu_rate_hz <= 0) return;
 
+  // WHY: the measurements were replaced before the poses, gravity and the time
+  // span were checked. A refused second init_opt left the spline of the first
+  // beside the new measurements, and optimize and save_calib went on with
+  // the mix. Everything that can fail comes first.
+  Eigen::aligned_vector<PoseData> poses;
+  Eigen::Vector3d g_a_init;
+  if (!initialPoses(poses, g_a_init)) {
+    std::cerr << "ERROR: no frame has a usable initial pose, or gravity could "
+                 "not be initialised; optimisation not set up"
+              << std::endl;
+    return;
+  }
+
+  std::set<uint64_t> invalid_timestamps;
+  for (const auto &kv : calib_corners) {
+    if (kv.second.corner_ids.size() < MIN_CORNERS)
+      invalid_timestamps.insert(kv.first.frame_id);
+  }
+
+  int64_t min_ns = std::numeric_limits<int64_t>::max();
+  int64_t max_ns = std::numeric_limits<int64_t>::min();
+  const auto cover = [&min_ns, &max_ns](int64_t t_ns) {
+    min_ns = std::min(min_ns, t_ns);
+    max_ns = std::max(max_ns, t_ns);
+  };
+  for (const auto &a : vio_dataset->get_accel_data()) cover(a.timestamp_ns);
+  for (const auto &g : vio_dataset->get_gyro_data()) cover(g.timestamp_ns);
+  for (const auto &pose : poses) cover(pose.timestamp_ns);
+  for (const auto &kv : calib_corners) {
+    if (invalid_timestamps.count(kv.first.frame_id) == 0)
+      cover(kv.first.frame_id);
+  }
+  if (calib_opt->knotsNeeded(min_ns, max_ns) > calib_opt->MAX_KNOTS) {
+    std::cerr << "ERROR: the image and IMU timestamps span "
+              << 1e-9 * static_cast<double>(max_ns - min_ns)
+              << " s, too long for the spline; a message may have a wrong "
+                 "timestamp. Optimisation not set up"
+              << std::endl;
+    return;
+  }
+
+  solved_ = false;
   calib_opt->setAprilgridCorners3d(april_grid.aprilgrid_corner_pos_3d);
 
   // Clear previous measurements to avoid doubling on re-initialization
@@ -616,12 +658,6 @@ void CamImuCalib::initOptimization() {
     calib_opt->addGyroMeasurement(gd.timestamp_ns, gd.data);
   }
 
-  std::set<uint64_t> invalid_timestamps;
-  for (const auto &kv : calib_corners) {
-    if (kv.second.corner_ids.size() < MIN_CORNERS)
-      invalid_timestamps.insert(kv.first.frame_id);
-  }
-
   for (const auto &kv : calib_corners) {
     if (invalid_timestamps.find(kv.first.frame_id) == invalid_timestamps.end())
       calib_opt->addAprilgridMeasurement(kv.first.frame_id, kv.first.cam_id,
@@ -633,65 +669,14 @@ void CamImuCalib::initOptimization() {
     calib_opt->addMocapMeasurement(vio_dataset->get_gt_timestamps()[i],
                                    vio_dataset->get_gt_pose_data()[i]);
   }
-
-  bool g_initialized = false;
-  Eigen::Vector3d g_a_init;
-
-  for (size_t j = 0; j < vio_dataset->get_image_timestamps().size(); ++j) {
-    int64_t timestamp_ns = vio_dataset->get_image_timestamps()[j];
-
-    TimeCamId tcid(timestamp_ns, 0);
-    const auto cp_it = calib_init_poses.find(tcid);
-
-    // WHY: a failed or weak pose init is stored with a low num_inliers and
-    // an identity or poor pose. Only presence was checked, so it entered the
-    // spline as a real pose measurement and could set the gravity
-    // initialisation.
-    if (cp_it != calib_init_poses.end() &&
-        cp_it->second.num_inliers >= MIN_CORNERS) {
-      Sophus::SE3d T_a_i =
-          cp_it->second.T_a_c * calib_opt->getCamT_i_c(0).inverse();
-
-      calib_opt->addPoseMeasurement(timestamp_ns, T_a_i);
-
-      if (!g_initialized) {
-        for (size_t i = 0;
-             i < vio_dataset->get_accel_data().size() && !g_initialized; i++) {
-          const basalt::AccelData &ad = vio_dataset->get_accel_data()[i];
-          if (std::abs(ad.timestamp_ns - timestamp_ns) < 3000000) {
-            g_a_init = T_a_i.so3() * ad.data;
-            g_initialized = true;
-            std::cout << "g_a initialized with " << g_a_init.transpose()
-                      << std::endl;
-          }
-        }
-      }
-    }
+  for (const PoseData &pose : poses) {
+    calib_opt->addPoseMeasurement(pose.timestamp_ns, pose.data);
   }
 
   std::cout << "IMU dt: " << 1.0 / imu_rate_hz << " freq: " << imu_rate_hz
             << std::endl;
 
   calib_opt->calib->imu_update_rate = imu_rate_hz;
-
-  // WHY: with no usable initial pose nothing was added above, the spline
-  // read the front of an empty pose list and gravity was never set.
-  if (!g_initialized) {
-    std::cerr << "ERROR: no frame has a usable initial pose, or gravity could "
-                 "not be initialised; optimisation not set up"
-              << std::endl;
-    return;
-  }
-
-  if (calib_opt->knotsNeeded() > calib_opt->MAX_KNOTS) {
-    std::cerr << "ERROR: the image and IMU timestamps span "
-              << 1e-9 * static_cast<double>(calib_opt->getMaxTimeNs() -
-                                            calib_opt->getMinTimeNs())
-              << " s, too long for the spline; a message may have a wrong "
-                 "timestamp. Optimisation not set up"
-              << std::endl;
-    return;
-  }
 
   calib_opt->setG(g_a_init);
   calib_opt->init();
@@ -703,110 +688,70 @@ void CamImuCalib::initOptimization() {
 }
 
 void CamImuCalib::initMocap() {
-  if (!calib_opt.get() || !calib_opt->calibInitialized()) {
+  // WHY: before init_opt there is no spline to place the motion capture frame
+  // in, and reading its pose tripped an assert.
+  if (!calib_opt || !calib_opt->calibInitialized() ||
+      !calib_opt->initialized()) {
     std::cerr << "Initalize optimization first!" << std::endl;
     return;
   }
   if (!datasetReady()) return;
 
-  if (vio_dataset->get_gt_timestamps().empty()) {
+  const std::vector<int64_t> &stamps = vio_dataset->get_gt_timestamps();
+  const auto &mocap_poses = vio_dataset->get_gt_pose_data();
+  if (stamps.empty()) {
     std::cerr << "The dataset contains no Mocap data!" << std::endl;
     return;
   }
-  // WHY: with fewer than two gyro samples the nearest-sample search below
-  // found none and read get_gyro_data()[-1], before the buffer.
-  if (usableImuRateHz(*vio_dataset, "init_mocap") <= 0) return;
+  // init_opt refuses a dataset without usable IMU samples.
+  BASALT_ASSERT(vio_dataset->get_gyro_data().size() >= 2);
 
-  {
-    std::vector<int64_t> timestamps_cam;
-    Eigen::aligned_vector<Eigen::Vector3d> rot_vel_mocap;
-    Eigen::aligned_vector<Eigen::Vector3d> rot_vel_imu;
-
-    Sophus::SO3d R_i_mark_init = calib_opt->mocap_calib->T_i_mark.so3();
-
-    for (size_t i = 1; i < vio_dataset->get_gt_timestamps().size(); i++) {
-      int64_t timestamp0_ns = vio_dataset->get_gt_timestamps()[i - 1];
-      int64_t timestamp1_ns = vio_dataset->get_gt_timestamps()[i];
-
-      Sophus::SE3d T_a_mark0 = vio_dataset->get_gt_pose_data()[i - 1];
-      Sophus::SE3d T_a_mark1 = vio_dataset->get_gt_pose_data()[i];
-
-      double dt = (timestamp1_ns - timestamp0_ns) * 1e-9;
-
-      Eigen::Vector3d rot_vel_c0 =
-          R_i_mark_init * (T_a_mark0.so3().inverse() * T_a_mark1.so3()).log() /
-          dt;
-
-      timestamps_cam.push_back(timestamp0_ns);
-      rot_vel_mocap.push_back(rot_vel_c0);
-    }
-
-    for (size_t j = 0; j < timestamps_cam.size(); j++) {
-      int idx = -1;
-      int64_t min_dist = std::numeric_limits<int64_t>::max();
-
-      for (size_t i = 1; i < vio_dataset->get_gyro_data().size(); i++) {
-        int64_t dist =
-            vio_dataset->get_gyro_data()[i].timestamp_ns - timestamps_cam[j];
-        if (std::abs(dist) < min_dist) {
-          min_dist = std::abs(dist);
-          idx = i;
-        }
-      }
-
-      rot_vel_imu.push_back(vio_dataset->get_gyro_data()[idx].data);
-    }
-
-    BASALT_ASSERT_STREAM(rot_vel_mocap.size() == rot_vel_imu.size(),
-                         "rot_vel_cam.size() " << rot_vel_mocap.size()
-                                               << " rot_vel_imu.size() "
-                                               << rot_vel_imu.size());
-
-    //  R_i_c * rot_vel_mocap = rot_vel_imu
-    //  R_i_c * rot_vel_mocap * rot_vel_mocap.T = rot_vel_imu * rot_vel_mocap.T
-    //  R_i_c  = rot_vel_imu * rot_vel_mocap.T * (rot_vel_mocap *
-    //  rot_vel_mocap.T)^-1;
-
-    Eigen::Matrix<double, 3, Eigen::Dynamic> rot_vel_mocap_m(
-        3, rot_vel_mocap.size()),
-        rot_vel_imu_m(3, rot_vel_imu.size());
-
-    for (size_t i = 0; i < rot_vel_mocap.size(); i++) {
-      rot_vel_mocap_m.col(i) = rot_vel_mocap[i];
-      rot_vel_imu_m.col(i) = rot_vel_imu[i];
-    }
-
-    Eigen::Matrix3d R_i_mark =
-        rot_vel_imu_m * rot_vel_mocap_m.transpose() *
-        (rot_vel_mocap_m * rot_vel_mocap_m.transpose()).inverse();
-
-    // std::cout << "raw R_i_c0\n" << R_i_c0 << std::endl;
-
-    Eigen::AngleAxisd aa(R_i_mark);  // RotationMatrix to AxisAngle
-    R_i_mark = aa.toRotationMatrix();
-
-    Sophus::SE3d T_i_mark_new(R_i_mark, Eigen::Vector3d::Zero());
-    calib_opt->mocap_calib->T_i_mark =
-        T_i_mark_new * calib_opt->mocap_calib->T_i_mark;
-
-    std::cout << "Initialized T_i_mark:\n"
-              << calib_opt->mocap_calib->T_i_mark.matrix() << std::endl;
+  // WHY: the middle motion capture stamp was used as it was, and one outside
+  // the spline, from a clock that differs from the camera's, ended the
+  // program. Take the first from the middle on that the spline covers.
+  size_t anchor = stamps.size() / 2;
+  while (anchor < stamps.size() &&
+         (stamps[anchor] < calib_opt->getSplineMinTimeNs() ||
+          stamps[anchor] >= calib_opt->getSplineMaxTimeNs())) {
+    anchor++;
+  }
+  if (anchor == stamps.size()) {
+    std::cerr << "ERROR: no Mocap pose in the second half of the recording "
+                 "lies inside the camera and IMU time range"
+              << std::endl;
+    return;
   }
 
-  // Initialize T_w_moc;
-  Sophus::SE3d T_w_moc;
-
-  // TODO: check for failure cases..
-  for (size_t i = vio_dataset->get_gt_timestamps().size() / 2;
-       i < vio_dataset->get_gt_timestamps().size(); i++) {
-    int64_t timestamp_ns = vio_dataset->get_gt_timestamps()[i];
-    T_w_moc = calib_opt->getT_w_i(timestamp_ns) *
-              calib_opt->mocap_calib->T_i_mark *
-              vio_dataset->get_gt_pose_data()[i].inverse();
-
-    std::cout << "Initialized T_w_moc:\n" << T_w_moc.matrix() << std::endl;
-    break;
+  Eigen::aligned_vector<Eigen::Vector3d> rot_vel_mocap;
+  Eigen::aligned_vector<Eigen::Vector3d> rot_vel_imu;
+  const Sophus::SO3d R_i_mark_init = calib_opt->mocap_calib->T_i_mark.so3();
+  for (size_t i = 1; i < stamps.size(); i++) {
+    if (stamps[i] <= stamps[i - 1]) continue;
+    Eigen::Vector3d gyro_rate;
+    if (!nearestGyro(vio_dataset->get_gyro_data(), stamps[i - 1], gyro_rate)) {
+      continue;
+    }
+    const double dt = (stamps[i] - stamps[i - 1]) * 1e-9;
+    rot_vel_mocap.push_back(
+        R_i_mark_init *
+        (mocap_poses[i - 1].so3().inverse() * mocap_poses[i].so3()).log() / dt);
+    rot_vel_imu.push_back(gyro_rate);
   }
+  Eigen::Matrix3d R_i_mark;
+  if (!rotationFromRates(rot_vel_mocap, rot_vel_imu, R_i_mark)) {
+    std::cerr << "ERROR: Mocap rotation not initialised" << std::endl;
+    return;
+  }
+  calib_opt->mocap_calib->T_i_mark =
+      Sophus::SE3d(R_i_mark, Eigen::Vector3d::Zero()) *
+      calib_opt->mocap_calib->T_i_mark;
+  std::cout << "Initialized T_i_mark:\n"
+            << calib_opt->mocap_calib->T_i_mark.matrix() << std::endl;
+
+  const Sophus::SE3d T_w_moc = calib_opt->getT_w_i(stamps[anchor]) *
+                               calib_opt->mocap_calib->T_i_mark *
+                               mocap_poses[anchor].inverse();
+  std::cout << "Initialized T_w_moc:\n" << T_w_moc.matrix() << std::endl;
 
   calib_opt->setT_w_moc(T_w_moc);
   calib_opt->mocap_initialized = true;
@@ -865,11 +810,43 @@ std::shared_ptr<SplineOptimization<5, double>> CamImuCalib::loadCalibFor(
               << std::endl;
     return nullptr;
   }
+  // WHY: a hand-edited or merged file with a NaN or a quaternion that is not a
+  // unit one was used as it was.
+  if (!calibIsUsable(*opt->calib)) {
+    std::cerr << "ERROR: " << cache_path
+              << "calibration.json has intrinsics or extrinsics that are not "
+                 "finite, a focal length of 0 or less, or a quaternion that is "
+                 "not a unit one"
+              << std::endl;
+    return nullptr;
+  }
   opt->calib->accel_noise_std.setConstant(imu_noise[0]);
   opt->calib->gyro_noise_std.setConstant(imu_noise[1]);
   opt->calib->accel_bias_std.setConstant(imu_noise[2]);
   opt->calib->gyro_bias_std.setConstant(imu_noise[3]);
   return opt;
+}
+
+bool CamImuCalib::calibIsForTheseTopics() const {
+  // WHY: basalt_calibrate keeps an earlier calibration.json when it fails. A
+  // failed run for the right camera then left the left camera's intrinsics
+  // here, and they were solved against the right camera's images.
+  const std::string path = cache_path + CALIB_TOPICS_FILE;
+  std::ifstream is(path);
+  std::vector<std::string> made_from;
+  std::string line;
+  while (std::getline(is, line)) {
+    if (!line.empty()) made_from.push_back(line);
+  }
+  // No record: made without --cam-topics, or calibration.json was copied here.
+  if (made_from.empty() || made_from == cam_topics_) return true;
+  std::cerr << "ERROR: the calibration.json in " << cache_path
+            << " was made with --cam-topics";
+  for (const std::string &topic : made_from) std::cerr << ' ' << topic;
+  std::cerr << " (from " << CALIB_TOPICS_FILE
+            << "). Give the same list here, or calibrate this camera first."
+            << std::endl;
+  return false;
 }
 
 std::string CamImuCalib::datasetStamp() const {
@@ -935,6 +912,22 @@ void CamImuCalib::loadCaches() {
     calib_corners_rejected.clear();
     calib_init_poses.clear();
   }
+  // WHY: an entry for a camera or a corner this run does not have was read
+  // past the end of the extrinsics or the grid by the solver.
+  const std::vector<int64_t> &stamps = vio_dataset->get_image_timestamps();
+  const size_t cams = vio_dataset->get_num_cams();
+  const size_t dropped =
+      dropForeignCorners(calib_corners, stamps, cams,
+                         april_grid.aprilgrid_corner_pos_3d.size()) +
+      dropForeignPoses(calib_init_poses, stamps, cams);
+  // Rejected corners are only drawn, so their ids are not range checked.
+  (void)dropForeignCorners(calib_corners_rejected, stamps, cams, 0);
+  if (dropped > 0) {
+    std::cerr << "WARNING: ignored " << dropped
+              << " cached corner set(s) or pose(s) that do not fit this "
+                 "dataset or grid"
+              << std::endl;
+  }
 }
 
 void CamImuCalib::loadDataset() {
@@ -945,10 +938,8 @@ void CamImuCalib::loadDataset() {
   // load go first; plots and images of it stay on screen until the next
   // successful load.
   // Detection reads the dataset and fills the corner maps on its own thread.
-  if (processing_thread) {
-    processing_thread->join();
-    processing_thread.reset();
-  }
+  waitForDetection();
+  solved_ = false;
   vio_dataset.reset();
   calib_opt.reset();
   calib_corners.clear();
@@ -960,9 +951,24 @@ void CamImuCalib::loadDataset() {
   if (!dataset) return;
   const std::shared_ptr<SplineOptimization<5, double>> opt =
       loadCalibFor(dataset->get_num_cams());
-  if (!opt) return;
+  if (!opt || !calibIsForTheseTopics() || !imageSizesMatch(*dataset, *opt->calib)) {
+    return;
+  }
 
   vio_dataset = dataset;
+  // WHY: an offset as long as the recording moves every frame off the spline,
+  // and the IMU terms alone can still converge.
+  const std::vector<int64_t> &stamps = dataset->get_image_timestamps();
+  const int64_t offset_ns = opt->getCamTimeOffsetNs();
+  const int64_t length_ns = stamps.back() - stamps.front();
+  if (offset_ns != 0 && (offset_ns <= -length_ns || offset_ns >= length_ns)) {
+    std::cerr << "ERROR: " << cache_path
+              << "calibration.json has a camera time offset of " << offset_ns
+              << " ns, longer than the recording (" << length_ns << " ns)"
+              << std::endl;
+    vio_dataset.reset();
+    return;
+  }
   calib_opt = opt;
   calib_opt->resetMocapCalib();
   setNumCameras(vio_dataset->get_num_cams());
@@ -990,6 +996,16 @@ bool CamImuCalib::optimizeWithParam(bool print_info,
     return true;
   }
   if (!datasetReady()) return true;
+  waitForDetection();
+  // WHY: the GUI sliders can be dragged past their range, and a Huber
+  // threshold of zero or less gives meaningless weights. The tick is cleared
+  // because the render loop would repeat the refusal on every frame.
+  if (!(huber_thresh > 0)) {
+    std::cerr << "ERROR: huber_thresh must be above 0, got " << huber_thresh
+              << "; step skipped" << std::endl;
+    opt_until_convg = false;
+    return false;
+  }
 
   bool converged = true;
 
@@ -1007,6 +1023,8 @@ bool CamImuCalib::optimizeWithParam(bool print_info,
                                     num_points, reprojection_error);
 
     auto finish = std::chrono::high_resolution_clock::now();
+    solved_ = std::isfinite(error);
+    if (!solved_) opt_until_convg = false;
 
     if (stats) {
       stats->clear();
@@ -1097,42 +1115,52 @@ bool CamImuCalib::optimizeWithParam(bool print_info,
 
 void CamImuCalib::saveCalib() {
   // WHY: before init_opt this saved the camera result back unchanged and
-  // reported success; a write that failed still printed "Saved"; and the
-  // YAML writer throws, which ended the program from a button.
+  // reported success.
   if (!calib_opt || !calib_opt->initialized()) {
     std::cerr << "ERROR: nothing to save. Press init_opt and optimize first."
               << std::endl;
     return;
   }
-  const std::string json_path = cache_path + "calibration.json";
-  if (!calib_opt->saveCalib(cache_path)) {
-    std::cerr << "ERROR: cannot write " << json_path << std::endl;
+  // WHY: init_opt alone was enough, so the camera result was replaced by a
+  // starting point whose camera-to-IMU translation is zero.
+  if (!solved_) {
+    std::cerr << "ERROR: nothing to save; optimize has not run since init_opt, "
+                 "or it failed"
+              << std::endl;
     return;
   }
-  std::cout << "Saved calibration in " << json_path << std::endl;
-
+  if (!calibIsUsable(*calib_opt->calib)) {
+    std::cerr << "ERROR: the calibration is not finite; nothing saved"
+              << std::endl;
+    return;
+  }
+  if (!saveCalibFiles(cache_path, *calib_opt->calib,
+                      save_yaml_ ? calibToYaml(*calib_opt->calib) : "")) {
+    return;
+  }
+  std::cout << "Saved calibration in " << cache_path << "calibration.json"
+            << std::endl;
   if (save_yaml_) {
-    const std::string yaml_path = cache_path + "calibration.yaml";
-    try {
-      saveCalibToYAML(yaml_path, *calib_opt->calib);
-    } catch (const std::exception &e) {
-      std::cerr << "ERROR: " << e.what() << std::endl;
-      return;
-    }
-    std::cout << "Saved calibration in " << yaml_path << std::endl;
+    std::cout << "Saved calibration in " << cache_path << "calibration.yaml"
+              << std::endl;
   }
   action_ok_ = true;
 }
 
 void CamImuCalib::saveMocapCalib() {
-  if (datasetReady() && calib_opt) {
-    calib_opt->saveMocapCalib(cache_path,
-                              vio_dataset->get_mocap_to_imu_offset_ns());
-
-    std::cout << "Saved Mocap calibration in " << cache_path
-              << "mocap_calibration.json" << std::endl;
-    action_ok_ = true;
+  // WHY: before init_mocap this saved two identity poses and reported success.
+  if (!datasetReady() || !calib_opt || !calib_opt->mocap_initialized) {
+    std::cerr << "ERROR: no Mocap calibration to save. Press init_mocap first."
+              << std::endl;
+    return;
   }
+  if (!calib_opt->saveMocapCalib(cache_path,
+                                 vio_dataset->get_mocap_to_imu_offset_ns())) {
+    return;
+  }
+  std::cout << "Saved Mocap calibration in " << cache_path
+            << "mocap_calibration.json" << std::endl;
+  action_ok_ = true;
 }
 
 void CamImuCalib::drawImageOverlay(pangolin::View &v, size_t cam_id) {
@@ -1144,6 +1172,12 @@ void CamImuCalib::drawImageOverlay(pangolin::View &v, size_t cam_id) {
     int64_t timestamp_ns = vio_dataset->get_image_timestamps()[frame_id];
     TimeCamId tcid(timestamp_ns, cam_id);
 
+    // WHY: the detection thread clears and fills the maps read below.
+    if (detecting_) {
+      pangolin::GlFont::I().Text("Detecting corners").Draw(5, 50);
+      return;
+    }
+
     if (show_corners) {
       glLineWidth(1.0);
       glColor3f(1.0, 0.0, 0.0);
@@ -1152,7 +1186,10 @@ void CamImuCalib::drawImageOverlay(pangolin::View &v, size_t cam_id) {
 
       if (calib_corners.find(tcid) != calib_corners.end()) {
         const CalibCornerData &cr = calib_corners.at(tcid);
-        const CalibCornerData &cr_rej = calib_corners_rejected.at(tcid);
+        static const CalibCornerData no_corners;
+        const auto rej_it = calib_corners_rejected.find(tcid);
+        const CalibCornerData &cr_rej =
+            rej_it == calib_corners_rejected.end() ? no_corners : rej_it->second;
 
         for (size_t i = 0; i < cr.corners.size(); i++) {
           // the radius is the threshold used for maximum displacement. The
@@ -1255,7 +1292,9 @@ void CamImuCalib::recomputeDataLog() {
 
   double min_time = vio_dataset->get_accel_data()[0].timestamp_ns * 1e-9;
 
-  for (size_t i = 0; i < vio_dataset->get_accel_data().size(); i++) {
+  const size_t num_imu = std::min(vio_dataset->get_accel_data().size(),
+                                  vio_dataset->get_gyro_data().size());
+  for (size_t i = 0; i < num_imu; i++) {
     const basalt::AccelData &ad = vio_dataset->get_accel_data()[i];
     const basalt::GyroData &gd = vio_dataset->get_gyro_data()[i];
 
@@ -1301,8 +1340,8 @@ void CamImuCalib::recomputeDataLog() {
         timestamp_ns < calib_opt->getSplineMaxTimeNs())
       pose_sp = calib_opt->getT_w_i(timestamp_ns);
 
-    if (it != calib_init_poses.end() && calib_opt &&
-        calib_opt->calibInitialized())
+    if (it != calib_init_poses.end() && it->second.num_inliers >= MIN_CORNERS &&
+        calib_opt && calib_opt->calibInitialized())
       pose_meas = it->second.T_a_c * calib_opt->getCamT_i_c(0).inverse();
 
     Eigen::Vector3d p_sp = pose_sp.translation();
@@ -1473,7 +1512,7 @@ void CamImuCalib::drawPlots() {
                        pangolin::Colour(0, 1, 1), "rot vel z", &mocap_data_log);
   }
 
-  size_t frame_id = show_frame;
+  const size_t frame_id = shownFrame();
   double min_time = vio_dataset->get_accel_data().empty()
                         ? vio_dataset->get_image_timestamps()[0] * 1e-9
                         : vio_dataset->get_accel_data()[0].timestamp_ns * 1e-9;

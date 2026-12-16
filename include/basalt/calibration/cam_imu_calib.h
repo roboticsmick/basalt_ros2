@@ -99,14 +99,25 @@ class CamImuCalib {
 
   void computeProjections();
 
+  /// @brief Detect the AprilGrid corners on a separate thread and cache them.
+  /// Needs a dataset.
   void detectCorners();
 
+  /// @brief Compute one initial camera pose per frame with corners and cache
+  /// them. Needs corners and camera intrinsics.
   void initCamPoses();
 
+  /// @brief Initialise the camera-to-IMU rotation from the frame poses and the
+  /// gyro. Prints an error and changes nothing when the recording does not
+  /// rotate about all three axes or has fewer than three usable frame pairs.
   void initCamImuTransform();
 
+  /// @brief Give the solver the corners, poses and IMU samples. Prints an
+  /// error and changes nothing when an input is missing or not usable.
   void initOptimization();
 
+  /// @brief Initialise the motion capture frames. Needs init_opt first;
+  /// prints an error and changes nothing when it cannot.
   void initMocap();
 
   void loadDataset();
@@ -120,6 +131,8 @@ class CamImuCalib {
   /// the result folder. Refused before init_opt; reports a failed write.
   void saveCalib();
 
+  /// @brief Write mocap_calibration.json into the result folder. Refused
+  /// before init_mocap; reports a failed write.
   void saveMocapCalib();
 
   void drawImageOverlay(pangolin::View &v, size_t cam_id);
@@ -156,6 +169,13 @@ class CamImuCalib {
   /// read or has no image.
   VioDatasetPtr readDataset() const;
 
+  /// @brief Frame chosen on the slider, put back into its range first.
+  size_t shownFrame();
+
+  /// @brief Whether calibration.json was made with these --cam-topics, going
+  /// by CALIB_TOPICS_FILE. True when there is no such file.
+  bool calibIsForTheseTopics() const;
+
   /// @brief Load calibration.json into a new solver for loadDataset.
   /// @param num_cams cameras in the dataset.
   /// @return the solver, or null after an error message when there is no
@@ -171,12 +191,28 @@ class CamImuCalib {
   /// dataset's; otherwise leave the maps empty and say so.
   void loadCaches();
 
-  /// A panel button: its name without "ui." and its action; optimize has
-  /// none, pressButton runs optimizeToConvergence for it.
+  /// @brief Wait for a running corner detection to end.
+  void waitForDetection();
+
+  /// @brief Body of the detection thread: detect, then write the corner cache
+  /// and its stamp. Reports a failure; does not throw.
+  /// @param prefix path of the cache files up to "_detected_corners.cereal".
+  void detectAndCacheCorners(const std::string &prefix);
+
+  /// @brief IMU poses of the frames with a good initial pose, and gravity.
+  /// @param[out] poses in frame order.
+  /// @param[out] g_a_init gravity in the grid frame, from the accelerometer
+  /// sample nearest the first pose that has one within 3 ms.
+  /// @return false when no pose has such a sample.
+  bool initialPoses(Eigen::aligned_vector<PoseData> &poses,
+                    Eigen::Vector3d &g_a_init) const;
+
+  /// Action of a panel button. pressButton runs optimizeToConvergence for
+  /// "optimize"; a click runs one step.
   using ButtonAction = void (CamImuCalib::*)();
 
   /// @brief Every panel button with its action, in display order. The one
-  /// list behind buttonNames() and pressButton().
+  /// list behind initGui(), buttonNames() and pressButton().
   static const std::vector<std::pair<std::string, ButtonAction>> &buttons();
 
   /// @brief optimize for pressButton: iterate until converged.
@@ -186,6 +222,9 @@ class CamImuCalib {
   /// Set by an action when it reaches its end; pressButton reads it. Atomic
   /// because corner detection sets it from its own thread.
   std::atomic<bool> action_ok_{false};
+
+  /// The detection thread owns the corner maps while this is true.
+  std::atomic<bool> detecting_{false};
 
   VioDatasetPtr vio_dataset;
 
@@ -216,6 +255,8 @@ class CamImuCalib {
   const size_t MIN_CORNERS = 15;
 
   std::vector<double> imu_noise;
+  /// The last optimize step since init_opt ended with a finite cost.
+  bool solved_ = false;
 
   //////////////////////
 

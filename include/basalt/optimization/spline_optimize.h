@@ -44,10 +44,12 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/image/image.h>
 
 #include <basalt/serialization/headers_serialization.h>
+#include <basalt/utils/filesystem.h>
 
 #include <tbb/parallel_reduce.h>
 
 #include <chrono>
+#include <cmath>
 
 namespace basalt {
 
@@ -171,31 +173,19 @@ class SplineOptimization {
     std::cout << "Loaded calibration from: " << path << std::endl;
   }
 
-  /// @brief Write calibration.json into a folder.
+  /// @brief Write mocap_calibration.json into a folder.
   /// @param path folder path ending in a separator.
-  /// @return true when there was a calibration and the file was written.
-  [[nodiscard]] bool saveCalib(const std::string& path) const {
-    if (!calib) return false;
-    std::ofstream os(path + "calibration.json");
-    {
-      // The archive writes its last bytes when it goes out of scope.
-      cereal::JSONOutputArchive archive(os);
-      archive(*calib);
-    }
-    os.close();
-    return !os.fail();
-  }
-
-  void saveMocapCalib(const std::string& path,
-                      int64_t mocap_to_imu_offset_ns = 0) const {
-    if (calib) {
-      std::ofstream os(path + "mocap_calibration.json");
-      cereal::JSONOutputArchive archive(os);
-
-      mocap_calib->mocap_to_imu_offset_ns = mocap_to_imu_offset_ns;
-
-      archive(*mocap_calib);
-    }
+  /// @param mocap_to_imu_offset_ns clock offset to store with it.
+  /// @return false after printing an error, with an older file as it was.
+  [[nodiscard]] bool saveMocapCalib(const std::string& path,
+                                    int64_t mocap_to_imu_offset_ns = 0) const {
+    BASALT_ASSERT(mocap_calib);
+    mocap_calib->mocap_to_imu_offset_ns = mocap_to_imu_offset_ns;
+    return replaceFile(path + "mocap_calibration.json",
+                       [this](std::ofstream& os) {
+                         cereal::JSONOutputArchive archive(os);
+                         archive(*mocap_calib);
+                       });
   }
 
   bool calibInitialized() const { return calib != nullptr; }
@@ -358,14 +348,24 @@ class SplineOptimization {
     }
   }
 
-  /// Most spline knots init() builds: 10^4 s at the default 10 ms.
+  /// Most spline knots init() builds: just under 10^4 s at the default 10 ms.
   static constexpr int64_t MAX_KNOTS = 1000000;
 
-  /// @brief Knots init() needs to span every measurement added so far.
-  int64_t knotsNeeded() const {
-    if (max_time_us < min_time_us) return 0;
-    return (max_time_us - min_time_us) / dt_ns + N + 1;
+  /// @brief Knots a spline needs to span a time range.
+  /// @param min_ns first measurement time, 0 or later.
+  /// @param max_ns last measurement time.
+  /// @return the number of knots, 0 when max_ns is before min_ns.
+  int64_t knotsNeeded(int64_t min_ns, int64_t max_ns) const {
+    if (max_ns < min_ns) return 0;
+    // WHY: the signed difference of two stamps far apart overflows, and a
+    // negative knot count passed the MAX_KNOTS check.
+    const uint64_t span =
+        static_cast<uint64_t>(max_ns) - static_cast<uint64_t>(min_ns);
+    return static_cast<int64_t>(span / static_cast<uint64_t>(dt_ns)) + N + 1;
   }
+
+  /// @brief Knots init() needs to span every measurement added so far.
+  int64_t knotsNeeded() const { return knotsNeeded(min_time_us, max_time_us); }
 
   /// @brief Build the spline over the measurements, then size the problem.
   /// Needs at least one pose measurement and knotsNeeded() <= MAX_KNOTS.
@@ -449,7 +449,12 @@ class SplineOptimization {
     //              << std::endl;
   }
 
-  // Returns true when converged
+  /// @brief One Levenberg-Marquardt step.
+  ///
+  /// When the cost is not finite, error is returned as it is and nothing is
+  /// changed. The same, with error NaN, when corners are asked for and none
+  /// is used.
+  /// @return true when converged, or when there is no spline to optimise.
   bool optimize(bool use_intr, bool use_poses, bool use_april_corners,
                 bool opt_cam_time_offset, bool opt_imu_scale, bool use_mocap,
                 double huber_thresh, double stop_thresh, double& error,
@@ -516,6 +521,25 @@ class SplineOptimization {
       std::cout << "[LINEARIZE] Error: " << lopt.error << " num points "
                 << lopt.num_points << std::endl;
 
+    // WHY: "NaN < 0" is false, so a step with a NaN cost was accepted and NaN
+    // was written into the calibration.
+    if (!std::isfinite(lopt.error)) {
+      std::cerr << "ERROR: cost is not finite; the calibration state is left "
+                   "unchanged"
+                << std::endl;
+      return false;
+    }
+    // WHY: a camera time offset longer than the recording moves every frame
+    // off the spline. The IMU terms alone then converged and the result was
+    // saved as a camera-IMU calibration.
+    if (use_april_corners && num_points == 0) {
+      std::cerr << "ERROR: no corner is used at the camera time offset of "
+                << calib->cam_time_offset_ns
+                << " ns; the calibration state is left unchanged" << std::endl;
+      error = std::numeric_limits<double>::quiet_NaN();
+      return false;
+    }
+
     lopt.accum.setup_solver();
     Eigen::VectorXd Hdiag = lopt.accum.Hdiagonal();
 
@@ -529,6 +553,14 @@ class SplineOptimization {
         Hdiag_lambda[i] = std::max(Hdiag_lambda[i], min_lambda);
 
       VectorX inc_full = -lopt.accum.solve(&Hdiag_lambda);
+      // WHY: a failed factorisation gives a non-finite increment, and applying
+      // one aborts inside Sophus. Retry with more damping.
+      if (!inc_full.allFinite()) {
+        lambda = std::min(max_lambda, lambda_vee * lambda);
+        lambda_vee *= 2;
+        max_iter--;
+        continue;
+      }
       double max_inc = inc_full.array().abs().maxCoeff();
 
       if (max_inc < stop_thresh) converged = true;
@@ -566,7 +598,7 @@ class SplineOptimization {
 
       double step_quality = f_diff / l_diff;
 
-      if (step_quality < 0) {
+      if (!(step_quality >= 0 && std::isfinite(eopt.error))) {
         if (print_info)
           std::cout << "\t[REJECTED] lambda:" << lambda
                     << " step_quality: " << step_quality

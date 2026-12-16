@@ -39,6 +39,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 namespace basalt {
 
 struct AprilGrid {
+  /// @brief Read the grid description.
+  /// @param config_path JSON file with tagCols, tagRows, tagSize, tagSpacing.
+  /// @throws std::exception when the file cannot be read or a value is out
+  /// of range.
   AprilGrid(const std::string &config_path);
 
   Eigen::aligned_vector<Eigen::Vector4d> aprilgrid_corner_pos_3d;

@@ -37,12 +37,16 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <sstream>
 
+#include <basalt/serialization/headers_serialization.h>
 #include <basalt/utils/apriltag.h>
+#include <basalt/utils/filesystem.h>
 
 #include <tbb/parallel_for.h>
 #include <tbb/global_control.h>
 #include <atomic>
+#include <cmath>
 #include <thread>
+#include <unordered_set>
 
 #include <opengv/absolute_pose/CentralAbsoluteAdapter.hpp>
 #include <opengv/absolute_pose/methods.hpp>
@@ -191,7 +195,7 @@ bool estimateTransformation(
   // finite, and on failure leaves the coefficients unset. Building an SE3 from
   // such a matrix aborts inside Sophus, which the caller's try block cannot
   // catch. Reject it here instead. A finite model with too few inliers still
-  // falls through and returns its pose with false, as before.
+  // falls through and returns its pose with false.
   if (!ransac.computeModel() || !ransac.model_coefficients_.allFinite()) {
     num_inliers = 0;
     return false;
@@ -236,6 +240,53 @@ static void warnIfImageMayLoseTags(const ManagedImage<uint16_t> &img,
   std::cerr << os.str() << std::flush;
 }
 
+bool cameraImageSizes(VioDataset &dataset,
+                      Eigen::aligned_vector<Eigen::Vector2i> &sizes) {
+  sizes.assign(dataset.get_num_cams(), Eigen::Vector2i::Zero());
+  for (const int64_t t_ns : dataset.get_image_timestamps()) {
+    const std::vector<ImageData> img = dataset.get_image_data(t_ns);
+    bool full = img.size() == sizes.size();
+    for (size_t i = 0; i < std::min(img.size(), sizes.size()); i++) {
+      full = full && img[i].img != nullptr;
+    }
+    for (size_t i = 0; i < std::min(img.size(), sizes.size()); i++) {
+      if (img[i].img && (full || sizes[i].isZero())) {
+        sizes[i] = Eigen::Vector2i(static_cast<int>(img[i].img->w),
+                                   static_cast<int>(img[i].img->h));
+      }
+    }
+    if (full) return true;
+  }
+  return false;
+}
+
+bool imageSizesMatch(VioDataset &dataset, const Calibration<double> &calib) {
+  Eigen::aligned_vector<Eigen::Vector2i> sizes;
+  (void)cameraImageSizes(dataset, sizes);  // false still gives each size
+  for (size_t i = 0; i < std::min(sizes.size(), calib.resolution.size()); i++) {
+    if (sizes[i].isZero() || sizes[i] == calib.resolution[i]) continue;
+    std::cerr << "ERROR: calibration.json is for images of "
+              << calib.resolution[i][0] << " x " << calib.resolution[i][1]
+              << " px, but camera " << i << " of the dataset has "
+              << sizes[i][0] << " x " << sizes[i][1] << " px" << std::endl;
+    return false;
+  }
+  return true;
+}
+
+/// @brief Say how many images of each camera were skipped for their size.
+static void reportSkippedSizes(
+    const std::vector<std::atomic<size_t>> &skipped,
+    const Eigen::aligned_vector<Eigen::Vector2i> &sizes) {
+  BASALT_ASSERT(skipped.size() == sizes.size());
+  for (size_t i = 0; i < skipped.size(); i++) {
+    if (skipped[i] == 0) continue;
+    std::cerr << "ERROR: skipped " << skipped[i] << " image(s) of camera " << i
+              << " that are not " << sizes[i][0] << " x " << sizes[i][1]
+              << " px; all images of a camera must have one size" << std::endl;
+  }
+}
+
 void CalibHelper::detectCorners(const VioDatasetPtr &vio_data,
                                 const AprilGrid &april_grid,
                                 CalibCornerMap &calib_corners,
@@ -254,8 +305,15 @@ void CalibHelper::detectCorners(const VioDatasetPtr &vio_data,
   // WHY: the tag detector merges edge pixels with a tolerance that shrinks as
   // an edge gets longer (Edge::mergeEdges), so on large images long tag edges
   // break up and tags are missed without any error. Checked on every image as
-  // it is decoded, so no frame is read twice and no camera is skipped.
+  // it is decoded, so no camera is skipped.
   std::atomic<bool> warned_large{false};
+
+  // WHY: the size of the first full frame is taken for the whole camera, so
+  // the corners of an image of another size entered the solve in the wrong
+  // pixel scale and moved the focal length, with exit 0.
+  Eigen::aligned_vector<Eigen::Vector2i> sizes;
+  (void)cameraImageSizes(*vio_data, sizes);  // false still gives each size
+  std::vector<std::atomic<size_t>> skipped(sizes.size());
 
   tbb::parallel_for(
       tbb::blocked_range<size_t>(0, vio_data->get_image_timestamps().size()),
@@ -270,6 +328,11 @@ void CalibHelper::detectCorners(const VioDatasetPtr &vio_data,
 
           for (size_t i = 0; i < img_vec.size(); i++) {
             if (img_vec[i].img.get()) {
+              if (static_cast<int>(img_vec[i].img->w) != sizes[i][0] ||
+                  static_cast<int>(img_vec[i].img->h) != sizes[i][1]) {
+                skipped[i]++;
+                continue;
+              }
               warnIfImageMayLoseTags(*img_vec[i].img, warned_large);
               CalibCornerData ccd_good;
               CalibCornerData ccd_bad;
@@ -294,6 +357,7 @@ void CalibHelper::detectCorners(const VioDatasetPtr &vio_data,
       });
 
   std::cout << std::endl;  // New line after progress
+  reportSkippedSizes(skipped, sizes);
   std::cout << "  Detected corners in " << calib_corners.size() << " images" << std::endl;
 }
 
@@ -657,4 +721,221 @@ size_t CalibHelper::computeReprojectionError(
 
   return num_projected;
 }
+namespace {
+
+/// A loaded quaternion further than this from unit length is not a rotation.
+constexpr double UNIT_NORM_TOL = 1e-3;
+
+/// @brief Finite, with a unit quaternion.
+bool isPose(const Sophus::SE3d &T) {
+  return T.params().allFinite() &&
+         std::abs(T.unit_quaternion().norm() - 1.0) < UNIT_NORM_TOL;
+}
+
+}  // namespace
+
+bool calibIsUsable(const Calibration<double> &calib) {
+  if (calib.intrinsics.empty() ||
+      calib.T_i_c.size() != calib.intrinsics.size()) {
+    return false;
+  }
+  for (const auto &cam : calib.intrinsics) {
+    const auto p = cam.getParam();
+    // WHY: inf passes "> 0", so finite is checked on its own.
+    if (!p.allFinite() || !(p[0] > 0 && p[1] > 0)) return false;
+  }
+  // WHY: cereal stores the four quaternion values as they are in the file, and
+  // Sophus then uses a hand-edited one as a rotation that also scales.
+  return std::all_of(calib.T_i_c.begin(), calib.T_i_c.end(), isPose);
+}
+
+size_t dropForeignCorners(CalibCornerMap &corners,
+                          const std::vector<int64_t> &timestamps,
+                          size_t num_cams, size_t grid_size) {
+  const std::unordered_set<int64_t> known(timestamps.begin(),
+                                          timestamps.end());
+  CalibCornerMap kept;
+  size_t dropped = 0;
+  for (const auto &kv : corners) {
+    const CalibCornerData &cd = kv.second;
+    bool ok = known.count(kv.first.frame_id) > 0 &&
+              kv.first.cam_id < num_cams &&
+              cd.corners.size() == cd.corner_ids.size() &&
+              cd.corners.size() == cd.radii.size();
+    for (size_t i = 0; ok && i < cd.corners.size(); i++) {
+      ok = cd.corners[i].allFinite() && std::isfinite(cd.radii[i]) &&
+           (grid_size == 0 ||
+            (cd.corner_ids[i] >= 0 &&
+             static_cast<size_t>(cd.corner_ids[i]) < grid_size));
+    }
+    if (ok) {
+      kept.emplace(kv.first, cd);
+    } else {
+      dropped++;
+    }
+  }
+  if (dropped > 0) corners.swap(kept);
+  return dropped;
+}
+
+size_t dropForeignPoses(CalibInitPoseMap &poses,
+                        const std::vector<int64_t> &timestamps,
+                        size_t num_cams) {
+  const std::unordered_set<int64_t> known(timestamps.begin(),
+                                          timestamps.end());
+  size_t dropped = 0;
+  for (auto it = poses.begin(); it != poses.end();) {
+    if (known.count(it->first.frame_id) > 0 && it->first.cam_id < num_cams &&
+        isPose(it->second.T_a_c)) {
+      ++it;
+    } else {
+      it = poses.erase(it);
+      dropped++;
+    }
+  }
+  return dropped;
+}
+
+bool rotationFromRates(const Eigen::aligned_vector<Eigen::Vector3d> &from,
+                       const Eigen::aligned_vector<Eigen::Vector3d> &to,
+                       Eigen::Matrix3d &R_to_from) {
+  BASALT_ASSERT(from.size() == to.size());
+  constexpr size_t MIN_PAIRS = 3;  // a 3x3 fit needs three
+  if (from.size() < MIN_PAIRS) {
+    std::cerr << "ERROR: only " << from.size()
+              << " usable rotation rate pair(s); at least " << MIN_PAIRS
+              << " are needed" << std::endl;
+    return false;
+  }
+
+  //  R * from = to
+  //  R * from * from.T = to * from.T
+  //  R = to * from.T * (from * from.T)^-1
+  const auto cols = static_cast<Eigen::Index>(from.size());
+  Eigen::Matrix<double, 3, Eigen::Dynamic> from_m(3, cols);
+  Eigen::Matrix<double, 3, Eigen::Dynamic> to_m(3, cols);
+  for (size_t i = 0; i < from.size(); i++) {
+    from_m.col(static_cast<Eigen::Index>(i)) = from[i];
+    to_m.col(static_cast<Eigen::Index>(i)) = to[i];
+  }
+  if (!from_m.allFinite() || !to_m.allFinite()) {
+    std::cerr << "ERROR: a rotation rate is not finite" << std::endl;
+    return false;
+  }
+
+  // WHY: with rotation about one or two axes the matrix inverted below is
+  // singular. The result was NaN, which aborts in Sophus, or an arbitrary
+  // rotation about the missing axis.
+  constexpr double MIN_AXIS_RATIO = 0.01;  // weakest over strongest axis
+  const auto turns_about_all_axes = [](const Eigen::Matrix3d &cov) {
+    const Eigen::Vector3d power =
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d>(cov).eigenvalues();
+    return power[0] > MIN_AXIS_RATIO * MIN_AXIS_RATIO * power[2];
+  };
+  const Eigen::Matrix3d cov = from_m * from_m.transpose();
+  // WHY: only the first set was checked. A gyro that reads zero throughout
+  // gave a half turn and success.
+  if (!turns_about_all_axes(cov) ||
+      !turns_about_all_axes(to_m * to_m.transpose())) {
+    std::cerr << "ERROR: the recording does not rotate about all three axes, "
+                 "or the gyro did not record it, so the rotation to the IMU "
+                 "cannot be found"
+              << std::endl;
+    return false;
+  }
+  const Eigen::Matrix3d raw = to_m * from_m.transpose() * cov.inverse();
+  R_to_from = Eigen::AngleAxisd(raw).toRotationMatrix();
+  return R_to_from.allFinite();
+}
+
+double imuRateHz(const Eigen::aligned_vector<GyroData> &gyro) {
+  constexpr size_t MAX_GAPS = 100;
+  constexpr double AGREE_RATIO = 1.5;
+  if (gyro.size() < 2) return 0;
+  const auto mean_gap = [&gyro](size_t first, size_t gaps) {
+    return 1e-9 *
+           static_cast<double>(gyro[first + gaps].timestamp_ns -
+                               gyro[first].timestamp_ns) /
+           static_cast<double>(gaps);
+  };
+  const double dt = mean_gap(0, std::min(MAX_GAPS, gyro.size() - 1));
+
+  // WHY: one wrong stamp at either end of the first 101 samples moved the mean
+  // gap by any amount, and the rate scales the IMU noise in the solver. The
+  // median gap is no substitute: an IMU read in bursts has mostly short gaps
+  // and a few long ones. A wrong stamp spoils two of the windows below. Bursts
+  // of up to about 100 samples have a long gap in every window.
+  const size_t window = std::min(MAX_GAPS, std::max<size_t>(1, gyro.size() / 2));
+  std::vector<double> means;
+  means.reserve(gyro.size() - window);
+  for (size_t i = 0; i + window < gyro.size(); i++) {
+    means.emplace_back(mean_gap(i, window));
+  }
+  BASALT_ASSERT(!means.empty());
+  const auto mid =
+      means.begin() + static_cast<std::ptrdiff_t>(means.size() / 2);
+  std::nth_element(means.begin(), mid, means.end());
+  const double typical = *mid;
+  if (!(typical > 0)) return 0;
+  const bool agree = dt < AGREE_RATIO * typical && typical < AGREE_RATIO * dt;
+  return 1.0 / (agree ? dt : typical);
+}
+
+namespace {
+
+/// @brief Rename a file to the first free name of file.old, file.old2, ...
+void moveAside(const std::string &file) {
+  constexpr int MAX_OLD = 1000;
+  std::error_code ec;
+  std::string target = file + ".old";
+  for (int i = 2; i < MAX_OLD && fs::exists(target, ec); i++) {
+    target = file + ".old" + std::to_string(i);
+  }
+  fs::rename(file, target, ec);
+  std::cerr << "WARNING: " << file << " is from an earlier save; "
+            << (ec ? "it could not be renamed: " + ec.message()
+                   : "renamed to " + target)
+            << std::endl;
+}
+
+}  // namespace
+
+bool saveCalibFiles(const std::string &folder, const Calibration<double> &calib,
+                    const std::string &yaml) {
+  PendingFile json_file(folder + "calibration.json");
+  const bool json_written = json_file.write([&calib](std::ofstream &os) {
+    // The archive writes its last bytes when it goes out of scope.
+    cereal::JSONOutputArchive archive(os);
+    archive(calib);
+  });
+  if (!json_written) return false;
+
+  // WHY: a save without YAML left the calibration.yaml of an older save beside
+  // the new JSON, and the node reads the YAML. It is moved aside, not removed.
+  const std::string old_yaml = folder + "calibration.yaml";
+  std::error_code ec;
+  const bool has_old_yaml = yaml.empty() && fs::exists(old_yaml, ec);
+  if (has_old_yaml && ::access(old_yaml.c_str(), W_OK) != 0) {
+    std::cerr << "ERROR: " << old_yaml
+              << " is from an earlier save and read-only; nothing saved"
+              << std::endl;
+    return false;
+  }
+
+  // WHY: calibration.json was emptied before it was rewritten, and replaced
+  // before calibration.yaml was tried. A full disk destroyed the camera
+  // result the IMU stage had started from, and a YAML error left a new JSON
+  // beside an old YAML.
+  if (!yaml.empty()) {
+    PendingFile yaml_file(folder + "calibration.yaml");
+    if (!yaml_file.write([&yaml](std::ofstream &os) { os << yaml; }) ||
+        !yaml_file.commit()) {
+      return false;
+    }
+  }
+  if (!json_file.commit()) return false;
+  if (has_old_yaml) moveAside(old_yaml);
+  return true;
+}
+
 }  // namespace basalt

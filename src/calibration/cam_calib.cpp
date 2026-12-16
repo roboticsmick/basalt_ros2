@@ -48,6 +48,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
 #include <sstream>
 
 namespace basalt {
@@ -91,11 +92,7 @@ CamCalib::CamCalib(const std::string &dataset_path,
   }
 }
 
-CamCalib::~CamCalib() {
-  if (processing_thread) {
-    processing_thread->join();
-  }
-}
+CamCalib::~CamCalib() { waitForDetection(); }
 
 void CamCalib::initGui() {
   pangolin::CreateWindowAndBind("Main", 1600, 1000);
@@ -129,89 +126,139 @@ void CamCalib::initGui() {
       new pangolin::Plotter(nullptr, -180.0, 180.0, 0.0, 1.0, 0.01f, 0.01f));
   azimuthal_plot_display.AddDisplay(*azimuth_plotter);
 
-  const std::vector<std::function<int()>> actions = guiButtons();
-  for (size_t i = 0; i < actions.size(); i++) {
-    const std::function<int()> action = actions[i];
+  for (const auto &button : buttons()) {
+    const ButtonAction action = button.second;
     pangolin::Var<std::function<void(void)>> var(
-        "ui." + buttonNames()[i], [action]() { (void)action(); });
+        "ui." + button.first, [this, action]() { (void)action(*this); });
   }
 
   setNumCameras(1);
 }
 
+const std::vector<std::pair<std::string, CamCalib::ButtonAction>> &
+CamCalib::buttons() {
+  const auto ready = [](const CamCalib &c) {
+    return c.calibIsUsable() && !c.calib_init_poses.empty();
+  };
+  static const std::vector<std::pair<std::string, ButtonAction>> table = {
+      {"run_all", [](CamCalib &c) { return c.runAll(); }},
+      {"load_dataset", [](CamCalib &c) { return c.guiLoadDataset(); }},
+      // NOTE: detection runs on its own thread, so a click reports only
+      // the start; pressButton checks the result after the thread ends.
+      {"detect_corners",
+       [](CamCalib &c) {
+         c.detectCorners();
+         return c.vio_dataset ? 0 : 1;
+       }},
+      {"init_cam_intr", [](CamCalib &c) { return c.guiInitCamIntrinsics(); }},
+      // WHY: a pose cache loaded by load_dataset made this report success when
+      // the press itself had returned early, so what it needs is checked
+      // before it and what it makes after it.
+      {"init_cam_poses",
+       [ready](CamCalib &c) {
+         c.waitForDetection();
+         const bool can_run = c.hasCorners() && c.calibIsUsable();
+         c.initCamPoses();
+         return can_run && ready(c) ? 0 : 1;
+       }},
+      {"init_cam_extr",
+       [](CamCalib &c) { return c.initCamExtrinsics() ? 0 : 1; }},
+      {"init_opt", [](CamCalib &c) { return c.guiInitOptimization(); }},
+      {"optimize",
+       [ready](CamCalib &c) {
+         const bool can_run = c.solver_ready_ && ready(c);
+         c.optimize();
+         return can_run ? 0 : 1;
+       }},
+      {"save_calib", [](CamCalib &c) { return c.guiSaveCalib(); }},
+      {"compute_vign", [](CamCalib &c) { return c.guiComputeVign(); }}};
+  return table;
+}
+
 const std::vector<std::string> &CamCalib::buttonNames() {
-  static const std::vector<std::string> names = {
-      "run_all",        "load_dataset",  "detect_corners", "init_cam_intr",
-      "init_cam_poses", "init_cam_extr", "init_opt",       "optimize",
-      "save_calib",     "compute_vign"};
+  static const std::vector<std::string> names = [] {
+    std::vector<std::string> out;
+    for (const auto &button : buttons()) out.push_back(button.first);
+    return out;
+  }();
   return names;
 }
 
-std::vector<std::function<int()>> CamCalib::guiButtons() {
-  const auto status = [](bool ok) { return ok ? 0 : 1; };
-  const auto ready = [this]() {
-    return calibIsUsable() && !calib_init_poses.empty();
-  };
-  std::vector<std::function<int()>> actions = {
-      [this]() { return runAll(); },
-      [this, status]() {
-        solver_ready_ = false;
-        loadDataset();
-        return status(vio_dataset != nullptr);
-      },
-      // NOTE: detection runs on its own thread, so a click reports only
-      // the start; pressButton checks the result after the thread ends.
-      [this, status]() {
-        detectCorners();
-        return status(vio_dataset != nullptr);
-      },
-      // WHY: a calibration or pose cache loaded by load_dataset made these
-      // two report success when the press itself had returned early, so
-      // what each needs is checked before it and what it makes after it.
-      [this, status]() {
-        const bool can_run = hasCorners();
-        solver_ready_ = false;
-        initCamIntrinsics();
-        return status(can_run && calibIsUsable());
-      },
-      [this, status, ready]() {
-        const bool can_run = hasCorners() && calibIsUsable();
-        initCamPoses();
-        return status(can_run && ready());
-      },
-      [this, status]() { return status(initCamExtrinsics()); },
-      [this]() { return guiInitOptimization(); },
-      [this, status, ready]() {
-        const bool can_run = solver_ready_ && ready();
-        optimize();
-        return status(can_run);
-      },
-      [this]() { return guiSaveCalib(); },
-      [this]() { return guiComputeVign(); },
-  };
-  BASALT_ASSERT(actions.size() == buttonNames().size());
-  return actions;
-}
-
 int CamCalib::pressButton(const std::string &name) {
-  const std::vector<std::string> &names = buttonNames();
-  const auto it = std::find(names.begin(), names.end(), name);
-  if (it == names.end()) {
+  const auto &table = buttons();
+  const auto it =
+      std::find_if(table.begin(), table.end(),
+                   [&name](const auto &button) { return button.first == name; });
+  if (it == table.end()) {
     std::cerr << "ERROR: unknown button '" << name << "'" << std::endl;
     return 1;
   }
-  const int code = guiButtons()[static_cast<size_t>(it - names.begin())]();
+  const int code = it->second(*this);
   // WHY: a click returns while corner detection is still running. A scripted
   // press of the next button then read the corner map half filled, found
   // "No corners detected" and the script went on.
-  if (processing_thread) {
-    processing_thread->join();
-    processing_thread.reset();
-  }
+  waitForDetection();
   if (name == "detect_corners" && code == 0) {
     return (detectedAnyCorner() && !detect_failed_) ? 0 : 1;
   }
   return code;
+}
+
+int CamCalib::guiLoadDataset() {
+  solver_ready_ = false;
+  loadDataset();
+  if (!vio_dataset) return 1;
+  loadSavedCalib();
+  // WHY: stills datasets share their synthetic timestamps, so corners cached
+  // in this folder by another dataset fitted this one and were calibrated
+  // without a word. run_all and --no-gui already refuse such a cache.
+  if ((!calib_corners.empty() || !calib_init_poses.empty()) &&
+      !cacheStampMatches()) {
+    std::cerr << "WARNING: the cached corners and poses in " << cache_path
+              << " are from another dataset or have no dataset stamp; not "
+                 "used. Press detect_corners."
+              << std::endl;
+    calib_corners.clear();
+    calib_corners_rejected.clear();
+    calib_init_poses.clear();
+  }
+  return 0;
+}
+
+int CamCalib::guiInitCamIntrinsics() {
+  waitForDetection();
+  // WHY: a calibration loaded by load_dataset made this report success when
+  // the press itself had returned early, so what it needs is checked first.
+  const bool can_run = hasCorners();
+  solver_ready_ = false;
+  initCamIntrinsics();
+  if (!can_run || !calibIsUsable()) return 1;
+  // WHY: resetCalib puts a default model in place of a name it does not know,
+  // and the buttons then calibrated that one.
+  if (!camTypesAreKnown()) {
+    calib_opt.reset();
+    return 1;
+  }
+  return 0;
+}
+
+bool CamCalib::camTypesAreKnown() const {
+  BASALT_ASSERT(hasCalib());
+  for (size_t i = 0; i < calib_opt->calib->intrinsics.size(); i++) {
+    if (calib_opt->calib->intrinsics[i].getName() != cam_types[i]) {
+      std::cerr << "ERROR: unknown camera model '" << cam_types[i]
+                << "'. Use pinhole, pinhole-radtan8, kb4, ds, eucm or ucm."
+                << std::endl;
+      return false;
+    }
+  }
+  return true;
+}
+
+void CamCalib::waitForDetection() {
+  if (!processing_thread) return;
+  processing_thread->join();
+  processing_thread.reset();
 }
 
 bool CamCalib::detectedAnyCorner() const {
@@ -222,44 +269,18 @@ bool CamCalib::detectedAnyCorner() const {
 }
 
 bool CamCalib::calibIsUsable() const {
-  if (!hasCalib()) return false;
-  for (const auto &cam : calib_opt->calib->intrinsics) {
-    const auto p = cam.getParam();
-    // WHY: inf passes "> 0", so finite is checked on its own.
-    if (!p.allFinite() || !(p[0] > 0 && p[1] > 0)) return false;
-  }
-  for (const auto &T_i_c : calib_opt->calib->T_i_c) {
-    if (!T_i_c.matrix().allFinite()) return false;
-  }
-  return !calib_opt->calib->intrinsics.empty();
+  return hasCalib() && basalt::calibIsUsable(*calib_opt->calib);
 }
 
 int CamCalib::guiSaveCalib() {
-  // WHY: saveCalib checks the solver object only. With no calibration in it
-  // the YAML writer read through a null pointer, and a model with a
-  // non-finite focal length was written as if it were a result.
+  // WHY: with no calibration the YAML writer read through a null pointer, and
+  // a model with a non-finite focal length was written as if it were a
+  // result.
   if (!calibIsUsable()) {
     std::cerr << "ERROR: no finite calibration to save" << std::endl;
     return 1;
   }
-  BASALT_ASSERT(!cache_path.empty());
-  // WHY: saveCalib never checks its stream and the YAML writer throws, so
-  // a result path that cannot be written gave "Saved calibration" with
-  // nothing written, or ended the program from a button.
-  const std::string path = cache_path + "calibration.json";
-  std::ofstream probe(path, std::ios::app);
-  if (!probe) {
-    std::cerr << "ERROR: cannot write " << path << std::endl;
-    return 1;
-  }
-  probe.close();
-  try {
-    saveCalib();
-  } catch (const std::runtime_error &e) {
-    std::cerr << "ERROR: " << e.what() << std::endl;
-    return 1;
-  }
-  return 0;
+  return saveCalib() ? 0 : 1;
 }
 
 bool CamCalib::hasCalib() const {
@@ -274,6 +295,13 @@ bool CamCalib::cacheHasNoStamp() const {
   return has_cache && !fs::exists(prefix + "_dataset_stamp.txt", ec);
 }
 
+bool CamCalib::cacheStampMatches() const {
+  std::ifstream is(cache_path + cache_dataset_name + "_dataset_stamp.txt");
+  const std::string cached((std::istreambuf_iterator<char>(is)),
+                           std::istreambuf_iterator<char>());
+  return cached == datasetStamp();
+}
+
 bool CamCalib::writeDatasetStamp(bool report) const {
   const std::string path =
       cache_path + cache_dataset_name + "_dataset_stamp.txt";
@@ -286,23 +314,17 @@ bool CamCalib::writeDatasetStamp(bool report) const {
 
 int CamCalib::runAll() {
   BASALT_ASSERT(!blocking_detect_);
-  if (processing_thread) {
-    processing_thread->join();
-    processing_thread.reset();
-  }
+  waitForDetection();
 
-  // WHY: runHeadless removes the old result files first and checks the cache
-  // stamp afterwards. In a folder whose cache has no stamp, written by the
-  // buttons of an older version, run_all deleted the saved calibration and
-  // was then refused. Refuse here, before anything is removed.
+  // A cache without a stamp was written by the buttons of an older version.
+  // runHeadless refuses it as well; here the message can name the buttons.
   if (cacheHasNoStamp()) {
     std::cerr << "ERROR: " << cache_path
               << " holds cached corners or poses without a dataset stamp. "
                  "Press load_dataset and detect_corners to detect again, or "
                  "use a fresh --result-path."
               << std::endl;
-    run_all_exit_code_ = 1;
-    return run_all_exit_code_;
+    return 1;
   }
 
   // WHY: run_all is the --no-gui run with a window, and its files are compared
@@ -325,61 +347,61 @@ int CamCalib::runAll() {
   calib_opt.reset();
   solver_ready_ = false;
 
+  int exit_code = 1;
   blocking_detect_ = true;
   try {
-    run_all_exit_code_ = runHeadless(MAX_OPT_ITERATIONS);
+    exit_code = runHeadless(MAX_OPT_ITERATIONS);
   } catch (const std::exception &e) {
-    // WHY: saveCalibToYAML, the cache readers and the pose-cache writer
-    // throw, and a throw out of a button callback ends the program. The
-    // detection thread is not covered here; it catches its own.
+    // WHY: a throw out of a button callback ends the program. The detection
+    // thread is not covered here; it catches its own.
     std::cerr << "ERROR: run_all stopped: " << e.what()
               << ". Result path: " << cache_path << std::endl;
-    run_all_exit_code_ = 1;
-    // WHY: a cache reader that throws part way leaves calib_corners with
-    // frames calib_corners_rejected lacks, which drawImageOverlay reads with
-    // at(). detect_corners fills them again.
+    // A stage that stopped part way may have left these half filled;
+    // detect_corners and init_cam_poses make them again.
     calib_corners.clear();
     calib_corners_rejected.clear();
     calib_init_poses.clear();
   }
   blocking_detect_ = false;
-  BASALT_ASSERT(run_all_exit_code_ >= 0 && run_all_exit_code_ <= 2);
+  BASALT_ASSERT(exit_code >= 0 && exit_code <= 2);
 
-  finishRunAll();
-  std::cout << "run_all finished with exit code " << run_all_exit_code_
+  exit_code = finishRunAll(exit_code);
+  std::cout << "run_all finished with exit code " << exit_code
             << " (0 converged, 1 a stage failed, 2 not converged or "
                "rejection did not settle)"
             << std::endl;
-  return run_all_exit_code_;
+  return exit_code;
 }
 
-void CamCalib::finishRunAll() {
+int CamCalib::finishRunAll(int exit_code) {
   // WHY: the held-out pose fit runs after the save and, with more than one
   // camera, also moves the extrinsics. save_calib then replaced the saved
   // result with extrinsics fitted on the held-out frames. Put the saved
   // calibration back. If that fails the files cannot be trusted either, and
   // run_status.json would still report the run as good, so they are removed.
-  if (run_all_exit_code_ != 1 && holdout_every_ > 0 && !reloadSavedCalib()) {
+  if (exit_code != 1 && holdout_every_ > 0 && !reloadSavedCalib()) {
     std::cerr << "ERROR: cannot read back " << cache_path
               << "calibration.json; the results of this run are removed"
               << std::endl;
     for (const char *name : {"calibration.json", "calibration.yaml",
-                             "per_image_reprojection.csv", "run_status.json"}) {
+                             "per_image_reprojection.csv", "run_status.json",
+                             CALIB_TOPICS_FILE}) {
       std::error_code ec;
       (void)fs::remove(cache_path + name, ec);  // best effort, already failing
     }
-    run_all_exit_code_ = 1;
+    exit_code = 1;
   }
-  if (run_all_exit_code_ == 1) {
+  if (exit_code == 1) {
     // WHY: a failed run saves nothing, but its half-built model stayed in
     // the solver, where save_calib wrote it out and init_opt, with no
     // calibration object yet, crashed. Leave nothing to save or draw.
     calib_opt.reset();
     reprojected_corners.clear();
     reprojected_vignette.clear();
-    return;
+    return exit_code;
   }
   BASALT_ASSERT(hasCalib());
+  return exit_code;
 }
 
 bool CamCalib::reloadSavedCalib() {
@@ -402,7 +424,10 @@ bool CamCalib::reloadSavedCalib() {
 }
 
 bool CamCalib::manualSolveIsLocked() {
-  if (solver_ready_) return false;
+  if (solver_ready_) {
+    BASALT_ASSERT(hasCalib());
+    return false;
+  }
   // WHY: the solver keeps sizes and a pointer to the calibration that only
   // init_opt sets. A step before init_opt, or after load_dataset or
   // init_cam_intr replaced the calibration, read unset sizes or freed
@@ -417,6 +442,7 @@ bool CamCalib::manualSolveIsLocked() {
 }
 
 int CamCalib::guiInitOptimization() {
+  waitForDetection();
   // WHY: initOptimization checks the solver object but not its calibration,
   // and read through a null calibration when init_opt was pressed after
   // load_dataset alone, with poses loaded from the cache.
@@ -434,8 +460,8 @@ int CamCalib::guiInitOptimization() {
   // --radtan8-terms 4 and --reject-px belong to run_all, which scores and
   // reports what they leave out.
   for (size_t i = 0; i < calib_opt->calib->intrinsics.size(); i++) {
-    const bool freed = calib_opt->setFixedIntrinsics(i, {});
-    BASALT_ASSERT(freed);
+    // Cannot fail: i is a camera and the list is empty.
+    (void)calib_opt->setFixedIntrinsics(i, {});
   }
   rejection_ = CornerRejection();
   dropped_poses_.clear();
@@ -444,11 +470,20 @@ int CamCalib::guiInitOptimization() {
   holdout_every_ = 0;
   initOptimization();
   holdout_every_ = holdout_every;
+  // WHY: with no usable frame the solver sees an empty system, reports
+  // converged on the first step and the initial guess could be saved.
+  for (size_t c = 0; c < calib_opt->calib->intrinsics.size(); c++) {
+    if (!hasEnoughFrames(c)) {
+      solver_ready_ = false;
+      return 1;
+    }
+  }
   solver_ready_ = true;
   return 0;
 }
 
 int CamCalib::guiComputeVign() {
+  waitForDetection();
   // WHY: computeVign reads the calibration and the vignette projections
   // without checking either, and crashed or fitted zero samples.
   if (!hasCalib() || !vio_dataset || reprojected_vignette.empty()) {
@@ -457,15 +492,25 @@ int CamCalib::guiComputeVign() {
               << std::endl;
     return 1;
   }
-  computeVign();
-  return 0;
+  return computeVign() ? 0 : 1;
 }
 
-void CamCalib::computeVign() {
+bool CamCalib::computeVign() {
   Eigen::aligned_vector<Eigen::Vector2d> optical_centers;
   for (size_t i = 0; i < calib_opt->calib->intrinsics.size(); i++) {
     optical_centers.emplace_back(
         calib_opt->calib->intrinsics[i].getParam().segment<2>(2));
+    // WHY: the spline reaches from the optical centre to the farthest image
+    // corner, so a centre far outside the image asked for any amount of memory.
+    const Eigen::Vector2d size =
+        calib_opt->calib->resolution[i].cast<double>();
+    const Eigen::Vector2d &c = optical_centers.back();
+    if (!((c + size).minCoeff() > 0 && (2 * size - c).minCoeff() > 0)) {
+      std::cerr << "ERROR: the optical centre of camera " << i << " ("
+                << c.transpose() << ") is more than an image away from the "
+                << "image; vignette not computed" << std::endl;
+      return false;
+    }
   }
 
   std::map<TimeCamId, Eigen::aligned_vector<Eigen::Vector3d>>
@@ -480,7 +525,13 @@ void CamCalib::computeVign() {
 
       auto it = reprojected_vignette.find(tcid);
 
-      if (it != reprojected_vignette.end() && img_vec[j].img.get()) {
+      // WHY: detection leaves out an image of another size, but its corners
+      // are still projected. One outside the calibrated size lies past the end
+      // of the spline, which aborts.
+      const Eigen::Vector2i &size = calib_opt->calib->resolution[j];
+      if (it != reprojected_vignette.end() && img_vec[j].img.get() &&
+          static_cast<int>(img_vec[j].img->w) == size[0] &&
+          static_cast<int>(img_vec[j].img->h) == size[1]) {
         Eigen::aligned_vector<Eigen::Vector3d> rv;
         rv.resize(it->second.corners_proj.size());
 
@@ -535,11 +586,11 @@ void CamCalib::computeVign() {
                                   0.5f);
   }
 
-  ve.save_vign_png(cache_path);
-
   calib_opt->setVignette(ve.get_vign_param());
 
+  if (!ve.save_vign_png(cache_path)) return false;
   std::cout << "Saved vignette png files to " << cache_path << std::endl;
+  return true;
 }
 
 void CamCalib::setNumCameras(size_t n) {
@@ -555,13 +606,25 @@ void CamCalib::setNumCameras(size_t n) {
   }
 }
 
+size_t CamCalib::shownFrame() {
+  BASALT_ASSERT(vio_dataset && !vio_dataset->get_image_timestamps().empty());
+  const int last =
+      static_cast<int>(vio_dataset->get_image_timestamps().size()) - 1;
+  const int frame = show_frame;
+  // WHY: a slider can be dragged past its range, which read past the last
+  // timestamp.
+  const int clamped = std::max(0, std::min(frame, last));
+  if (clamped != frame) show_frame = clamped;
+  return static_cast<size_t>(clamped);
+}
+
 void CamCalib::renderingLoop() {
   while (!pangolin::ShouldQuit()) {
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     if (vio_dataset.get()) {
       if (show_frame.GuiChanged()) {
-        size_t frame_id = static_cast<size_t>(show_frame);
+        const size_t frame_id = shownFrame();
         int64_t timestamp = vio_dataset->get_image_timestamps()[frame_id];
 
         const std::vector<ImageData> &img_vec =
@@ -648,7 +711,8 @@ void CamCalib::computeProjections() {
         for (size_t k = 0; k < it->second.corners.size(); k++) {
           size_t id = it->second.corner_ids[k];
 
-          if (rc.corners_proj_success[id]) {
+          if (id < rc.corners_proj_success.size() &&
+              rc.corners_proj_success[id]) {
             double error = (it->second.corners[k] - rc.corners_proj[id]).norm();
 
             size_t polar_bin =
@@ -726,18 +790,19 @@ void CamCalib::detectCorners() {
     return;
   }
 
-  if (processing_thread) {
-    processing_thread->join();
-    processing_thread.reset();
-  }
+  waitForDetection();
 
-  processing_thread.reset(
-      new std::thread([this]() { detectAndCacheCorners(); }));
+  // WHY: the poses belong to the corners being replaced. Cleared here and not
+  // on the detection thread, because the window draws them meanwhile.
+  calib_init_poses.clear();
 
-  if (!show_gui || blocking_detect_) {
-    processing_thread->join();
-    processing_thread.reset();
-  }
+  detecting_ = true;
+  processing_thread.reset(new std::thread([this]() {
+    detectAndCacheCorners();
+    detecting_ = false;
+  }));
+
+  if (!show_gui || blocking_detect_) waitForDetection();
 }
 
 void CamCalib::detectAndCacheCorners() {
@@ -762,6 +827,10 @@ void CamCalib::detectAndCacheCorners() {
     archive(calib_corners_rejected);
     os.close();
     if (!os) throw std::runtime_error("the file could not be closed");
+    // WHY: the stamp written below covers both caches, so poses made from
+    // the corners of another dataset passed as this one's. They go before the
+    // new corners are put in place.
+    fs::remove(cache_path + cache_dataset_name + "_init_poses.cereal");
     fs::rename(tmp_path, path);
   } catch (const std::exception &e) {
     std::cerr << "ERROR: corners not detected or not cached in " << tmp_path
@@ -794,32 +863,6 @@ void CamCalib::detectAndCacheCorners() {
   std::cout << "Done detecting corners. Saved them here: " << path
             << std::endl;
 }
-
-namespace {
-
-/// @brief Image size of each camera, from the first frame that has an image
-/// for every camera.
-/// @param dataset dataset to read.
-/// @param res receives one width and height per camera.
-/// @return false when no frame has an image for every camera.
-bool firstFullFrameResolution(VioDataset &dataset,
-                              Eigen::aligned_vector<Eigen::Vector2i> &res) {
-  const std::vector<int64_t> &stamps = dataset.get_image_timestamps();
-  for (size_t f = 0; f < stamps.size(); f++) {
-    const std::vector<ImageData> img = dataset.get_image_data(stamps[f]);
-    bool full = img.size() == dataset.get_num_cams();
-    for (size_t i = 0; full && i < img.size(); i++) {
-      full = img[i].img != nullptr;
-    }
-    if (!full) continue;
-    res.clear();
-    for (const ImageData &d : img) res.emplace_back(d.img->w, d.img->h);
-    return true;
-  }
-  return false;
-}
-
-}  // namespace
 
 void CamCalib::initCamIntrinsics() {
   if (calib_corners.empty()) {
@@ -857,11 +900,14 @@ void CamCalib::initCamIntrinsics() {
   // null image when no frame had an image for every camera, as in a bag
   // whose frames of one camera are all skipped as malformed; it segfaulted.
   Eigen::aligned_vector<Eigen::Vector2i> resolution;
-  if (!firstFullFrameResolution(*vio_dataset, resolution)) {
+  if (!cameraImageSizes(*vio_dataset, resolution)) {
     std::cerr << "ERROR: no frame has an image from every camera, so the "
                  "image size is unknown; intrinsics not initialised"
               << std::endl;
+    // Nothing is left to draw from a calibration loaded earlier.
     calib_opt.reset();
+    reprojected_corners.clear();
+    reprojected_vignette.clear();
     return;
   }
 
@@ -988,9 +1034,10 @@ void CamCalib::initCamIntrinsics() {
           }
         }
 
-        w = img_vec[j].img->w;
-        h = img_vec[j].img->h;
       }
+      // The last image may be one of another size, which detection left out.
+      w = resolution[j][0];
+      h = resolution[j][1];
 
       std::cout << "  Pinhole corners collected: " << pinhole_corners.size()
                 << " (image: " << w << "x" << h << ")"
@@ -1057,10 +1104,7 @@ void CamCalib::initCamPoses() {
     return;
   }
 
-  if (processing_thread) {
-    processing_thread->join();
-    processing_thread.reset();
-  }
+  waitForDetection();
 
   std::cout << "\n=== Started initial camera pose computation ===" << std::endl;
 
@@ -1100,10 +1144,15 @@ void CamCalib::initCamPoses() {
   }
 
   std::string path = cache_path + cache_dataset_name + "_init_poses.cereal";
-  std::ofstream os(path, std::ios::binary);
-  cereal::BinaryOutputArchive archive(os);
-
-  archive(this->calib_init_poses);
+  // WHY: cereal throws when a write comes up short, which ended the program.
+  // A run without its pose cache would leave an older one behind, so it fails.
+  if (!replaceFile(path, [this](std::ofstream &os) {
+        cereal::BinaryOutputArchive archive(os);
+        archive(calib_init_poses);
+      })) {
+    calib_init_poses.clear();
+    return;
+  }
 
   std::cout << "Done initial camera pose computation. Saved them here: " << path
             << std::endl;
@@ -1327,58 +1376,28 @@ void CamCalib::initOptimization() {
   std::cout << "Initialized optimization." << std::endl;
 }  // namespace basalt
 
-namespace {
-
-/// @brief Drop cached corner sets that cannot belong to this run.
-/// @param corners map loaded from the corner cache, filtered in place.
-/// @param timestamps image timestamps of the dataset.
-/// @param num_cams cameras in this run.
-/// @param grid_size corners on the AprilGrid; 0 skips the id range check.
-/// @return number of entries dropped.
-size_t dropForeignCorners(CalibCornerMap &corners,
-                          const std::vector<int64_t> &timestamps,
-                          size_t num_cams, size_t grid_size) {
-  const std::unordered_set<int64_t> known(timestamps.begin(),
-                                          timestamps.end());
-  CalibCornerMap kept;
-  size_t dropped = 0;
-  for (const auto &kv : corners) {
-    const CalibCornerData &cd = kv.second;
-    bool ok = known.count(kv.first.frame_id) > 0 &&
-              kv.first.cam_id < num_cams &&
-              cd.corners.size() == cd.corner_ids.size() &&
-              cd.corners.size() == cd.radii.size();
-    for (size_t i = 0; ok && i < cd.corners.size(); i++) {
-      ok = cd.corners[i].allFinite() && std::isfinite(cd.radii[i]) &&
-           (grid_size == 0 ||
-            (cd.corner_ids[i] >= 0 &&
-             static_cast<size_t>(cd.corner_ids[i]) < grid_size));
-    }
-    if (ok) {
-      kept.emplace(kv.first, cd);
-    } else {
-      dropped++;
-    }
-  }
-  if (dropped > 0) corners.swap(kept);
-  return dropped;
-}
-
-}  // namespace
-
 void CamCalib::loadCachedCorners() {
   std::string path =
       cache_path + cache_dataset_name + "_detected_corners.cereal";
 
   std::ifstream is(path, std::ios::binary);
 
+  calib_corners.clear();
+  calib_corners_rejected.clear();
   if (is.good()) {
-    cereal::BinaryInputArchive archive(is);
-
-    calib_corners.clear();
-    calib_corners_rejected.clear();
-    archive(calib_corners);
-    archive(calib_corners_rejected);
+    // WHY: a truncated cache made cereal throw and ended the program at
+    // load_dataset and in --no-gui runs. It counts as no cache.
+    try {
+      cereal::BinaryInputArchive archive(is);
+      archive(calib_corners);
+      archive(calib_corners_rejected);
+    } catch (const std::exception &e) {
+      std::cerr << "WARNING: " << path << " cannot be read (" << e.what()
+                << "); corners have to be detected again" << std::endl;
+      calib_corners.clear();
+      calib_corners_rejected.clear();
+      return;
+    }
 
     // WHY: the cache was trusted as written. An entry for a timestamp or
     // camera this run does not have, with corner ids off the grid, with
@@ -1412,11 +1431,25 @@ void CamCalib::loadCachedInitPoses() {
 
   std::ifstream is(path, std::ios::binary);
 
+  calib_init_poses.clear();
   if (is.good()) {
-    cereal::BinaryInputArchive archive(is);
-
-    calib_init_poses.clear();
-    archive(calib_init_poses);
+    try {
+      cereal::BinaryInputArchive archive(is);
+      archive(calib_init_poses);
+    } catch (const std::exception &e) {
+      std::cerr << "WARNING: " << path << " cannot be read (" << e.what()
+                << "); initial poses have to be computed again" << std::endl;
+      calib_init_poses.clear();
+      return;
+    }
+    const size_t dropped =
+        dropForeignPoses(calib_init_poses, vio_dataset->get_image_timestamps(),
+                         vio_dataset->get_num_cams());
+    if (dropped > 0) {
+      std::cerr << "WARNING: ignored " << dropped
+                << " cached initial pose(s) that do not fit this dataset"
+                << std::endl;
+    }
 
     std::cout << "Loaded initial poses from: " << path << std::endl;
   } else {
@@ -1425,12 +1458,22 @@ void CamCalib::loadCachedInitPoses() {
 }
 
 void CamCalib::loadDataset() {
+  // Detection reads the dataset and fills the corner maps on its own thread.
+  waitForDetection();
+  // WHY: a refused load left the corners, poses and solver of the load before
+  // it, and the next button used them with a null dataset.
+  vio_dataset.reset();
+  calib_opt.reset();
+  calib_corners.clear();
+  calib_corners_rejected.clear();
+  calib_init_poses.clear();
+  reprojected_corners.clear();
+  reprojected_vignette.clear();
+  solver_ready_ = false;
+
   basalt::DatasetIoInterfacePtr dataset_io =
       basalt::DatasetIoFactory::getDatasetIo(dataset_type, false, cam_topics_);
-  if (!dataset_io) {
-    vio_dataset.reset();
-    return;
-  }
+  if (!dataset_io) return;
 
   dataset_io->read(dataset_path);
 
@@ -1443,6 +1486,14 @@ void CamCalib::loadDataset() {
               << (vio_dataset ? vio_dataset->get_num_cams() : 0)
               << " camera(s) but " << cam_types.size()
               << " --cam-types were given" << std::endl;
+    vio_dataset.reset();
+    return;
+  }
+
+  // WHY: the frame slider's range is the frame count less one, which wrapped
+  // around for a dataset without images, and the window then read past it.
+  if (vio_dataset->get_image_timestamps().empty()) {
+    std::cerr << "ERROR: dataset has no images: " << dataset_path << std::endl;
     vio_dataset.reset();
     return;
   }
@@ -1463,16 +1514,6 @@ void CamCalib::loadDataset() {
 
   loadCachedInitPoses();
 
-  // load calibration if exist
-  {
-    if (!calib_opt) calib_opt.reset(new PosesOptimization);
-
-    calib_opt->loadCalib(cache_path);
-  }
-
-  reprojected_corners.clear();
-  reprojected_vignette.clear();
-
   if (show_gui) {
     show_frame = 0;
 
@@ -1481,13 +1522,40 @@ void CamCalib::loadDataset() {
   }
 }
 
+void CamCalib::loadSavedCalib() {
+  BASALT_ASSERT(vio_dataset);
+  calib_opt.reset(new PosesOptimization);
+  calib_opt->loadCalib(cache_path);
+  if (!hasCalib()) return;
+  // WHY: the camera count of the file was never compared with the dataset. A
+  // one-camera file and a stereo bag read and wrote past the extrinsics.
+  const Calibration<double> &calib = *calib_opt->calib;
+  const size_t num_cams = vio_dataset->get_num_cams();
+  if (calib.intrinsics.size() == num_cams && calib.T_i_c.size() == num_cams &&
+      calib.resolution.size() == num_cams && calibIsUsable() &&
+      imageSizesMatch(*vio_dataset, calib)) {
+    return;
+  }
+  std::cerr << "WARNING: " << cache_path << "calibration.json has "
+            << calib.intrinsics.size() << " intrinsics, " << calib.T_i_c.size()
+            << " extrinsics and " << calib.resolution.size()
+            << " image sizes for a dataset of " << num_cams
+            << " camera(s), another image size, or values that cannot be used; "
+               "it is not loaded"
+            << std::endl;
+  calib_opt.reset(new PosesOptimization);
+}
+
 void CamCalib::optimize() {
+  waitForDetection();
   if (manualSolveIsLocked()) return;
   optimizeWithParam(true);
 }
 
 bool CamCalib::optimizeWithParam(bool print_info,
                                  std::map<std::string, double> *stats) {
+  // The render loop calls this too, while the detection thread may be running.
+  waitForDetection();
   if (calib_init_poses.empty()) {
     std::cerr << "No initial camera poses. Press init_cam_poses initialize "
                  "camera poses "
@@ -1515,6 +1583,8 @@ bool CamCalib::optimizeWithParam(bool print_info,
     if (!(huber_thresh > 0)) {
       std::cerr << "ERROR: huber_thresh must be above 0, got " << huber_thresh
                 << "; step skipped" << std::endl;
+      // The render loop would repeat this on every frame.
+      opt_until_convg = false;
       return false;
     }
 
@@ -1524,6 +1594,7 @@ bool CamCalib::optimizeWithParam(bool print_info,
                                     num_points, reprojection_error);
 
     auto finish = std::chrono::high_resolution_clock::now();
+    if (!std::isfinite(error)) opt_until_convg = false;
 
     if (stats) {
       stats->clear();
@@ -1570,19 +1641,41 @@ bool CamCalib::optimizeWithParam(bool print_info,
   return converged;
 }
 
-void CamCalib::saveCalib() {
-  if (calib_opt) {
-    calib_opt->saveCalib(cache_path);
-
-    std::cout << "Saved calibration in " << cache_path << "calibration.json"
-              << std::endl;
-
-    if (save_yaml_) {
-      const std::string yaml_path = cache_path + "calibration.yaml";
-      saveCalibToYAML(yaml_path, *calib_opt->calib);
-      std::cout << "Saved calibration in " << yaml_path << std::endl;
-    }
+bool CamCalib::saveCalib() {
+  if (!hasCalib()) return false;
+  const Calibration<double> &calib = *calib_opt->calib;
+  if (!saveCalibFiles(cache_path, calib, save_yaml_ ? calibToYaml(calib) : "")) {
+    return false;
   }
+  std::cout << "Saved calibration in " << cache_path << "calibration.json"
+            << std::endl;
+  if (save_yaml_) {
+    std::cout << "Saved calibration in " << cache_path << "calibration.yaml"
+              << std::endl;
+  }
+  return recordCamTopics();
+}
+
+bool CamCalib::recordCamTopics() const {
+  // WHY: calibration.json does not say which image topics it was made from,
+  // and the dataset stamp says only who detected corners last. The IMU stage
+  // reads this file to refuse the calibration of another camera.
+  const std::string path = cache_path + CALIB_TOPICS_FILE;
+  if (!cam_topics_.empty() &&
+      replaceFile(path, [this](std::ofstream &os) {
+        for (const std::string &topic : cam_topics_) os << topic << '\n';
+      })) {
+    return true;
+  }
+  // Without topics, or after a failed write, an older record would be wrong.
+  std::error_code ec;
+  (void)fs::remove(path, ec);
+  if (ec) {
+    std::cerr << "ERROR: cannot remove " << path << ": " << ec.message()
+              << std::endl;
+    return false;
+  }
+  return true;
 }
 
 void CamCalib::drawImageOverlay(pangolin::View &v, size_t cam_id) {
@@ -1594,6 +1687,12 @@ void CamCalib::drawImageOverlay(pangolin::View &v, size_t cam_id) {
     int64_t timestamp_ns = vio_dataset->get_image_timestamps()[frame_id];
     TimeCamId tcid(timestamp_ns, cam_id);
 
+    // WHY: the detection thread clears and fills the maps read below.
+    if (detecting_) {
+      pangolin::GlFont::I().Text("Detecting corners").Draw(5, 50);
+      return;
+    }
+
     if (show_corners) {
       glLineWidth(1.0);
       glColor3f(1.0, 0.0, 0.0);
@@ -1602,7 +1701,10 @@ void CamCalib::drawImageOverlay(pangolin::View &v, size_t cam_id) {
 
       if (calib_corners.find(tcid) != calib_corners.end()) {
         const CalibCornerData &cr = calib_corners.at(tcid);
-        const CalibCornerData &cr_rej = calib_corners_rejected.at(tcid);
+        static const CalibCornerData no_corners;
+        const auto rej_it = calib_corners_rejected.find(tcid);
+        const CalibCornerData &cr_rej =
+            rej_it == calib_corners_rejected.end() ? no_corners : rej_it->second;
 
         for (size_t i = 0; i < cr.corners.size(); i++) {
           // the radius is the threshold used for maximum displacement. The
@@ -1774,6 +1876,16 @@ std::string CamCalib::datasetStamp() const {
   return os.str();
 }
 
+bool CamCalib::hasEnoughFrames(size_t cam_id) const {
+  const size_t used = countUsedFrames(cam_id);
+  if (used >= MIN_USED_FRAMES_PER_CAM) return true;
+  std::cerr << "ERROR: camera " << cam_id << " has " << used
+            << " usable frame(s) (at least " << MIN_CORNERS
+            << " corners and an initial pose); at least "
+            << MIN_USED_FRAMES_PER_CAM << " are needed" << std::endl;
+  return false;
+}
+
 size_t CamCalib::countUsedFrames(size_t cam_id) const {
   BASALT_ASSERT(calib_opt);
   BASALT_ASSERT(vio_dataset);
@@ -1818,6 +1930,23 @@ std::string errorStatsJson(std::vector<double> errors) {
   os << std::fixed << "{\"corners\": " << errors.size()
      << ", \"mean_px\": " << sum / n << ", \"rms_px\": " << std::sqrt(sum_sq / n)
      << ", \"median_px\": " << median << ", \"p90_px\": " << p90 << "}";
+  return os.str();
+}
+
+/// @brief Text with the characters a JSON string cannot hold escaped.
+std::string jsonEscaped(const std::string &text) {
+  std::ostringstream os;
+  for (const char c : text) {
+    const auto byte = static_cast<unsigned char>(c);
+    if (c == '"' || c == '\\') {
+      os << '\\' << c;
+    } else if (byte < 0x20) {
+      os << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+         << static_cast<int>(byte) << std::dec;
+    } else {
+      os << c;
+    }
+  }
   return os.str();
 }
 
@@ -1902,6 +2031,7 @@ bool CamCalib::fitHoldoutPoses(int max_iterations) {
 }
 
 bool CamCalib::applyRadtan8Preset() {
+  BASALT_ASSERT(hasCalib());
   // k3, k4, k5, k6 in the pinhole-radtan8 parameter vector
   // [fx, fy, cx, cy, k1, k2, p1, p2, k3, k4, k5, k6].
   const std::vector<int> high_terms = {8, 9, 10, 11};
@@ -1933,9 +2063,6 @@ bool CamCalib::applyRadtan8Preset() {
 }
 
 namespace {
-
-/// A camera needs this many frames in the solve.
-constexpr size_t MIN_USED_FRAMES_PER_CAM = 3;
 
 /// @brief Copy the corners of one frame without the rejected ones.
 /// @param rejected indices into cd.corners, ascending.
@@ -2042,7 +2169,7 @@ void CamCalib::applyRejection() {
     // frame can still be scored and can return.
     if (!in_solve && calib_opt->hasPose(t_ns)) {
       dropped_poses_[t_ns] = calib_opt->getT_w_i(t_ns);
-      calib_opt->erasePose(t_ns);
+      (void)calib_opt->erasePose(t_ns);  // hasPose was checked above
     } else if (in_solve && !calib_opt->hasPose(t_ns)) {
       calib_opt->addPoseMeasurement(t_ns, dropped_poses_.at(t_ns));
       dropped_poses_.erase(t_ns);
@@ -2095,9 +2222,10 @@ bool CamCalib::rejectAndRefit(int max_iterations, bool &converged) {
               << std::endl;
 
     for (size_t c = 0; c < calib_opt->calib->intrinsics.size(); c++) {
-      if (countUsedFrames(c) < MIN_USED_FRAMES_PER_CAM) {
+      const size_t used = countUsedFrames(c);
+      if (used < MIN_USED_FRAMES_PER_CAM) {
         std::cerr << "ERROR: rejection leaves camera " << c << " with "
-                  << countUsedFrames(c) << " frame(s); at least "
+                  << used << " frame(s); at least "
                   << MIN_USED_FRAMES_PER_CAM << " are needed" << std::endl;
         return false;
       }
@@ -2119,6 +2247,25 @@ bool CamCalib::rejectAndRefit(int max_iterations, bool &converged) {
 }
 
 int CamCalib::runHeadless(int max_iterations) {
+  // WHY: run_status.json says how the last run ended, so an older one goes
+  // first. calibration.json used to go with it, so a run refused for its
+  // dataset or cache destroyed the result in the folder. The other files now
+  // stay until this run has a result to replace them with.
+  if (!removeIfExists(cache_path + "run_status.json")) return 1;
+
+  bool saved = false;
+  const int exit_code = runStages(max_iterations, saved);
+  std::error_code ec;
+  if (exit_code == 1 && !saved &&
+      fs::exists(cache_path + "calibration.json", ec)) {
+    std::cerr << "WARNING: this run failed; " << cache_path
+              << "calibration.json is from an earlier run and was kept"
+              << std::endl;
+  }
+  return exit_code;
+}
+
+int CamCalib::runStages(int max_iterations, bool &saved) {
   BASALT_ASSERT(max_iterations > 0);
   BASALT_ASSERT(!show_gui || blocking_detect_);
 
@@ -2129,15 +2276,8 @@ int CamCalib::runHeadless(int max_iterations) {
   const std::string stamp_path =
       cache_path + cache_dataset_name + "_dataset_stamp.txt";
 
-  // WHY: a failed run left the previous run's calibration.json and report in
-  // place, and loadDataset reloaded the old calibration.json as a starting
-  // point. Remove every output first so a failure leaves no stale result.
-  for (const std::string &p :
-       {cache_path + "calibration.json", cache_path + "calibration.yaml",
-        report_path, status_path}) {
-    if (!removeIfExists(p)) return 1;
-  }
-
+  // NOTE: the calibration.json of an earlier run is not read, so it cannot
+  // become the starting point of this one.
   loadDataset();
   if (!vio_dataset) return 1;
   if (vio_dataset->get_image_timestamps().size() < MIN_FRAMES) {
@@ -2151,33 +2291,20 @@ int CamCalib::runHeadless(int max_iterations) {
   // WHY: every stills dataset gets the same synthetic timestamps, so corners
   // or poses cached in --result-path by another dataset matched by timestamp
   // and were reused silently, giving wrong intrinsics with exit 0.
-  const std::string stamp = datasetStamp();
-  if (!calib_corners.empty() || !calib_init_poses.empty()) {
-    std::ifstream is(stamp_path);
-    const std::string cached((std::istreambuf_iterator<char>(is)),
-                             std::istreambuf_iterator<char>());
-    if (cached != stamp) {
-      std::cerr << "ERROR: " << cache_path
-                << " holds cached corners or poses from another dataset, or "
-                   "without "
-                << stamp_path
-                << ". Use a fresh --result-path, or copy the stamp file with "
-                   "the corner cache."
-                << std::endl;
-      return 1;
-    }
+  if ((!calib_corners.empty() || !calib_init_poses.empty()) &&
+      !cacheStampMatches()) {
+    std::cerr << "ERROR: " << cache_path
+              << " holds cached corners or poses from another dataset, or "
+                 "without "
+              << stamp_path
+              << ". Use a fresh --result-path, or copy the stamp file with "
+                 "the corner cache."
+              << std::endl;
+    return 1;
   }
 
   if (calib_corners.empty()) detectCorners();
-  {
-    std::ofstream os(stamp_path);
-    os << stamp;
-    os.close();
-    if (!os) {
-      std::cerr << "ERROR: cannot write " << stamp_path << std::endl;
-      return 1;
-    }
-  }
+  if (!writeDatasetStamp(true)) return 1;
 
   size_t frames_with_corners = 0;
   for (const auto &kv : calib_corners) {
@@ -2194,15 +2321,10 @@ int CamCalib::runHeadless(int max_iterations) {
     std::cerr << "ERROR: intrinsics initialisation failed" << std::endl;
     return 1;
   }
+  // WHY: resetCalib silently substitutes a default model for an unknown
+  // name (fov, typos), which then calibrated and exited 0.
+  if (!camTypesAreKnown()) return 1;
   for (size_t i = 0; i < calib_opt->calib->intrinsics.size(); i++) {
-    // WHY: resetCalib silently substitutes a default model for an unknown
-    // name (fov, typos), which then calibrated and exited 0.
-    if (calib_opt->calib->intrinsics[i].getName() != cam_types[i]) {
-      std::cerr << "ERROR: unknown camera model '" << cam_types[i]
-                << "'. Use pinhole, pinhole-radtan8, kb4, ds, eucm or ucm."
-                << std::endl;
-      return 1;
-    }
     const auto p = calib_opt->calib->intrinsics[i].getParam();
     if (!(p[0] > 0 && p[1] > 0)) {
       std::cerr << "ERROR: camera " << i << " has no initial intrinsics"
@@ -2235,13 +2357,7 @@ int CamCalib::runHeadless(int max_iterations) {
   std::vector<size_t> used_frames(calib_opt->calib->intrinsics.size(), 0);
   for (size_t c = 0; c < used_frames.size(); c++) {
     used_frames[c] = countUsedFrames(c);
-    if (used_frames[c] < MIN_USED_FRAMES_PER_CAM) {
-      std::cerr << "ERROR: camera " << c << " has " << used_frames[c]
-                << " usable frame(s) (at least " << MIN_CORNERS
-                << " corners and an initial pose); at least "
-                << MIN_USED_FRAMES_PER_CAM << " are needed" << std::endl;
-      return 1;
-    }
+    if (!hasEnoughFrames(c)) return 1;
   }
 
   bool converged = false;
@@ -2267,14 +2383,10 @@ int CamCalib::runHeadless(int max_iterations) {
   }
 
   computeProjections();
-  saveCalib();
-  std::error_code ec;
-  if (!fs::is_regular_file(cache_path + "calibration.json", ec) ||
-      fs::file_size(cache_path + "calibration.json", ec) == 0) {
-    std::cerr << "ERROR: calibration.json was not written to " << cache_path
-              << std::endl;
-    return 1;
-  }
+  if (!saveCalib()) return 1;
+  saved = true;
+  // The old report does not describe the calibration just saved.
+  if (!removeIfExists(report_path)) return 1;
 
   // The saved calibration comes from the training frames only. The held-out
   // pose fit below runs after the save, so it cannot change the result.
@@ -2289,11 +2401,12 @@ int CamCalib::runHeadless(int max_iterations) {
   // Exit 2 also covers a rejected set that never settled.
   const bool settled = reject_px_at_800_ <= 0 || reject_stable_;
   const int exit_code = (converged && settled) ? 0 : 2;
+  std::error_code ec;
   std::ofstream os(status_path);
   os << "{\n  \"exit_code\": " << exit_code
      << ",\n  \"converged\": " << (converged ? "true" : "false")
      << ",\n  \"dataset_path\": \""
-     << fs::weakly_canonical(dataset_path, ec).string()
+     << jsonEscaped(fs::weakly_canonical(dataset_path, ec).string())
      << "\",\n  \"frames_used\": [";
   for (size_t c = 0; c < used_frames.size(); c++) {
     os << (c ? ", " : "") << used_frames[c];

@@ -33,7 +33,9 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
+#include <cmath>
 #include <fstream>
+#include <stdexcept>
 
 #include <basalt/calibration/aprilgrid.h>
 
@@ -44,15 +46,31 @@ namespace basalt {
 AprilGrid::AprilGrid(const std::string &config_path) {
   std::ifstream is(config_path);
   if (is.is_open()) {
-    cereal::JSONInputArchive ar(is);
-    ar(cereal::make_nvp("tagCols", tagCols));
-    ar(cereal::make_nvp("tagRows", tagRows));
-    ar(cereal::make_nvp("tagSize", tagSize));
-    ar(cereal::make_nvp("tagSpacing", tagSpacing));
+    // The message of the JSON reader does not say which file it read.
+    try {
+      cereal::JSONInputArchive ar(is);
+      ar(cereal::make_nvp("tagCols", tagCols));
+      ar(cereal::make_nvp("tagRows", tagRows));
+      ar(cereal::make_nvp("tagSize", tagSize));
+      ar(cereal::make_nvp("tagSpacing", tagSpacing));
+    } catch (const std::exception &e) {
+      throw std::runtime_error("cannot read the AprilGrid file " +
+                               config_path + ": " + e.what());
+    }
   } else {
-    std::cerr << "Could not open aprilgrid configuration: " << config_path
-              << std::endl;
-    std::abort();
+    throw std::runtime_error("cannot open the AprilGrid file " + config_path);
+  }
+  // WHY: a grid of zero tags was read as an empty list by the dataset stamp,
+  // and a negative count asked for a huge one.
+  constexpr int MAX_TAGS_PER_SIDE = 100;
+  const bool counts_ok = tagCols > 0 && tagRows > 0 &&
+                         tagCols <= MAX_TAGS_PER_SIDE &&
+                         tagRows <= MAX_TAGS_PER_SIDE;
+  if (!counts_ok || !std::isfinite(tagSize) || !std::isfinite(tagSpacing) ||
+      tagSize <= 0 || tagSpacing < 0) {
+    throw std::runtime_error(
+        "tagCols and tagRows must be 1 to 100, tagSize above 0 and tagSpacing "
+        "0 or more in " + config_path);
   }
 
   double x_corner_offsets[4] = {0, tagSize, tagSize, 0};

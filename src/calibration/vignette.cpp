@@ -58,7 +58,15 @@ VignetteEstimator::VignetteEstimator(
   for (size_t i = 0; i < vio_dataset->get_num_cams(); i++) {
     Eigen::Vector2d oc = optical_centers[i];
 
-    size_t new_size = oc.norm() * 1.1;
+    // WHY: sized from the distance between the optical centre and the first
+    // pixel only. With a centre off to that side, the opposite image corner
+    // lay past the end of the spline, which aborts.
+    const double w = resolutions[i][0];
+    const double h = resolutions[i][1];
+    const double farthest =
+        std::hypot(std::max(std::abs(oc[0]), std::abs(w - oc[0])),
+                   std::max(std::abs(oc[1]), std::abs(h - oc[1])));
+    const size_t new_size = std::max(oc.norm() * 1.1, farthest + 1);
     vign_size = std::max(vign_size, new_size);
   }
 
@@ -282,7 +290,7 @@ void VignetteEstimator::compute_data_log(
   }
 }
 
-void VignetteEstimator::save_vign_png(const std::string &path) {
+bool VignetteEstimator::save_vign_png(const std::string &path) {
   for (size_t k = 0; k < vio_dataset->get_num_cams(); k++) {
     ManagedImage<uint16_t> vign_img(resolutions[k][0], resolutions[k][1]);
     vign_img.Fill(0);
@@ -306,7 +314,12 @@ void VignetteEstimator::save_vign_png(const std::string &path) {
     //                        path + "/vingette_" + std::to_string(k) + ".png");
 
     cv::Mat img(vign_img.h, vign_img.w, CV_16U, vign_img.ptr);
-    cv::imwrite(path + "/vingette_" + std::to_string(k) + ".png", img);
+    const std::string file = path + "/vingette_" + std::to_string(k) + ".png";
+    if (!cv::imwrite(file, img)) {
+      std::cerr << "ERROR: cannot write " << file << std::endl;
+      return false;
+    }
   }
+  return true;
 }
 }  // namespace basalt

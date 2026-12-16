@@ -90,6 +90,20 @@ struct AccelData {
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };
 
+/// @brief Whether a recorded pose can be used: finite, with a quaternion long
+/// enough to normalise.
+/// @param q recorded rotation, of any length.
+/// @param t recorded position.
+/// @return false for a pose that has to be left out.
+// WHY: Sophus aborts on a quaternion of length 0, which a tracker that lost its
+// target may send, and a NaN pose would reach the solver.
+inline bool isRecordedPose(const Eigen::Quaterniond &q,
+                           const Eigen::Vector3d &t) {
+  constexpr double MIN_QUATERNION_NORM = 1e-3;
+  return q.coeffs().allFinite() && t.allFinite() &&
+         q.norm() > MIN_QUATERNION_NORM;
+}
+
 struct PoseData {
   int64_t timestamp_ns;
   Sophus::SE3d data;

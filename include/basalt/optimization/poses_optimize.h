@@ -117,15 +117,6 @@ class PosesOptimization {
     std::cout << "Loaded calibration from: " << path << std::endl;
   }
 
-  void saveCalib(const std::string &path) const {
-    if (calib) {
-      std::ofstream os(path + "calibration.json");
-      cereal::JSONOutputArchive archive(os);
-
-      archive(*calib);
-    }
-  }
-
   /// @brief Hold some intrinsic parameters of one camera fixed in optimize().
   ///
   /// The parameters keep their current value. The list is dropped when the
@@ -205,8 +196,8 @@ class PosesOptimization {
   bool optimize(bool opt_intrinsics, double huber_thresh, double stop_thresh,
                 double &error, int &num_points, double &reprojection_error,
                 double rel_cost_thresh = DEFAULT_REL_COST_THRESH) {
-    // Only the value no caller passes from user input is asserted; the GUI
-    // values are checked by the caller.
+    // Only the value no caller passes from user input is asserted. The callers
+    // check huber_thresh; any stop_thresh is safe, 0 or less never fires.
     BASALT_ASSERT(rel_cost_thresh < 1);
 
     error = 0;
@@ -355,7 +346,7 @@ class PosesOptimization {
   /// init() before the next optimize().
   /// @param t_ns frame timestamp.
   /// @return false, with nothing changed, when the frame had no pose.
-  bool erasePose(int64_t t_ns) { return timestam_to_pose.erase(t_ns) > 0; }
+  [[nodiscard]] bool erasePose(int64_t t_ns) { return timestam_to_pose.erase(t_ns) > 0; }
 
   void setVignette(const std::vector<basalt::RdSpline<1, 4>> &vign) {
     calib->vignette = vign;

@@ -16,6 +16,8 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -25,6 +27,7 @@
 #include <basalt/optimization/poses_optimize.h>
 #include <basalt/optimization/spline_optimize.h>
 #include <basalt/serialization/headers_serialization.h>
+#include <basalt/utils/filesystem.h>
 
 namespace {
 
@@ -205,6 +208,51 @@ bool fixedIntrinsicsStayFixed() {
   return check(ok, "fixed_intrinsics_stay_fixed");
 }
 
+/// H-G2f: with k3 to k6 held at zero the solve finds a four-term camera in a
+/// few steps. If the fixed parameters stay in the normal equations, every step
+/// is solved for twelve terms and cut to eight, which needs many more.
+bool fourTermSolveFindsFourTerms() {
+  constexpr int MAX_FOUR_TERM_STEPS = 12;
+  basalt::PosesOptimization po;
+  po.resetCalib(1, {"pinhole-radtan8"});
+  Eigen::Matrix<double, 12, 1> truth;
+  truth << 600, 590, 400, 300, -0.2, 0.05, 0.002, -0.001, 0, 0, 0, 0;
+  po.calib->intrinsics[0].applyInc(truth);
+  const auto grid = makeGrid();
+  po.setAprilgridCorners3d(grid);
+  for (int f = 0; f < NUM_FRAMES; f++) {
+    const Sophus::SE3d T_w_c = makePose(f);
+    Eigen::aligned_vector<Eigen::Vector2d> corners;
+    std::vector<int> ids;
+    for (size_t i = 0; i < grid.size(); i++) {
+      Eigen::Vector2d px;
+      const Eigen::Vector4d p_c = T_w_c.inverse() * grid[i];
+      if (!po.calib->intrinsics[0].project(p_c, px)) return check(false, "setup");
+      corners.emplace_back(px);
+      ids.emplace_back(static_cast<int>(i));
+    }
+    po.addPoseMeasurement(1000 + f, T_w_c);
+    po.addAprilgridMeasurement(1000 + f, 0, corners, ids);
+  }
+  po.calib->intrinsics[0].setFromInit(Eigen::Vector4d(580, 580, 405, 295));
+  if (!po.setFixedIntrinsics(0, {8, 9, 10, 11})) return check(false, "setup");
+  po.init();
+  bool converged = false;
+  int steps = 0;
+  while (!converged && steps < MAX_FOUR_TERM_STEPS) {
+    double error = 0;
+    double reprojection_error = 0;
+    int num_points = 0;
+    converged =
+        po.optimize(true, 1.0, 1e-8, error, num_points, reprojection_error);
+    steps++;
+  }
+  const double off = (po.calib->intrinsics[0].getParam() - truth).norm();
+  const bool ok = converged && off < 1e-5;
+  if (!ok) std::cout << "  " << steps << " steps, off by " << off << std::endl;
+  return check(ok, "four_term_solve_finds_four_terms");
+}
+
 /// H-G2f: the fixed-parameter mask is dropped with the model it was set
 /// for (resetCalib, a calibration.json that loads) and kept when nothing
 /// replaces the model (no file, a file that cannot be parsed). An empty list
@@ -218,7 +266,7 @@ bool maskFollowsTheModel() {
   const std::vector<int> high = {8, 9, 10, 11};
   basalt::PosesOptimization po;
   po.resetCalib(1, {"pinhole-radtan8"});
-  po.saveCalib(folder);
+  if (!basalt::saveCalibFiles(folder, *po.calib)) return check(false, "setup");
   const auto mask_is = [&po](const std::vector<int> &want) {
     return po.fixedIntrinsics().size() == 1 && po.fixedIntrinsics()[0] == want;
   };
@@ -431,6 +479,13 @@ bool rejectPassesStopRule() {
   r = scriptedPasses({a, b, a, b}, 3, -1, calls);
   ok = ok && r.ok && !r.stable && r.refits == 3 && calls == 4;
 
+  // Only the corner list of a dropped frame changes: the solve is the same.
+  basalt::CornerRejection d = c, e = c;
+  d.frames = e.frames = {TimeCamId(2, 0)};
+  e.corners[TimeCamId(2, 0)] = {0, 1};
+  r = scriptedPasses({d, e}, 3, -1, calls);
+  ok = ok && d == e && d != c && r.stable && r.refits == 1 && calls == 2;
+
   r = scriptedPasses({a, b, c, c}, 3, 1, calls);
   ok = ok && !r.ok && !r.stable && r.refits == 1 && calls == 2;
   return check(ok, "reject_passes_stop_rule");
@@ -511,8 +566,7 @@ bool splineRelativeCostStop() {
   for (int i = 0; i < NUM_POSES; i++) {
     const double t = 0.01 * i;
     // Smooth path plus a fixed jitter large enough that the last small steps
-    // stay well above rounding noise; at 0.002 the second small step was
-    // decided by the sign of rounding noise and 1 run in 30 never stopped.
+    // stay well above rounding noise, whose sign would otherwise decide them.
     const double jitter = 0.1 * std::sin(7.3 * i) * std::cos(3.1 * i);
     const Sophus::SE3d pose(
         Sophus::SO3d::exp(Eigen::Vector3d(0.3 * t + jitter, 0.2 * t * t, 0)),
@@ -556,6 +610,341 @@ bool largeImageRule() {
   return check(ok, "large_image_rule");
 }
 
+/// A folder of this process under the temporary folder, removed at the end.
+class TempFolder {
+ public:
+  explicit TempFolder(const std::string &name)
+      : dir_(std::filesystem::temp_directory_path() /
+             (name + "_" + std::to_string(::getpid()))) {
+    std::filesystem::create_directories(dir_);
+  }
+  ~TempFolder() {
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+  }
+  std::string path(const std::string &name) const { return dir_.string() + "/" + name; }
+
+ private:
+  std::filesystem::path dir_;
+};
+
+std::string readFile(const std::string &path) {
+  std::ifstream is(path);
+  return std::string((std::istreambuf_iterator<char>(is)), std::istreambuf_iterator<char>());
+}
+
+// H-G4j6: a write that fails at any point leaves the older file, a link is
+// followed and not replaced, and nothing unfinished stays behind.
+bool replacedFilesAreWholeOrOld() {
+  namespace fs = std::filesystem;
+  const TempFolder dir("calib_guards_files");
+  const std::string file = dir.path("a.json");
+  const auto put = [](const std::string &text) {
+    return [text](std::ofstream &os) { os << text; };
+  };
+  bool ok = basalt::replaceFile(file, put("old")) && readFile(file) == "old";
+
+  // Stops after part of the content.
+  ok = ok && !basalt::replaceFile(file, [](std::ofstream &os) {
+    os << "half";
+    throw std::runtime_error("stopped");
+  });
+  // Every write refused, as on a full disk.
+  fs::create_symlink("/dev/full", file + ".tmp");
+  ok = ok && !basalt::replaceFile(file, put("new"));
+  ok = ok && readFile(file) == "old" && !fs::is_symlink(file + ".tmp");
+  {
+    basalt::PendingFile never_committed(file);
+    ok = ok && never_committed.write(put("new")) && fs::exists(file + ".tmp");
+  }
+  ok = ok && readFile(file) == "old" && !fs::exists(file + ".tmp");
+
+  const std::string link = dir.path("link.json");
+  fs::create_symlink(file, link);
+  ok = ok && basalt::replaceFile(link, put("new")) && fs::is_symlink(link) &&
+       readFile(file) == "new";
+
+  // A link whose file is not there yet, through a second, relative link.
+  const std::string late = dir.path("late.json");
+  fs::create_symlink("late_target.json", late);
+  fs::create_symlink("late.json", dir.path("outer.json"));
+  ok = ok && basalt::replaceFile(dir.path("outer.json"), put("made")) &&
+       fs::is_symlink(late) && fs::is_symlink(dir.path("outer.json")) &&
+       readFile(dir.path("late_target.json")) == "made";
+  return check(ok, "replaced_files_are_whole_or_old");
+}
+
+// H-G4j6: calibration.json and calibration.yaml change together or not at all.
+bool calibrationFilesAreSavedTogether() {
+  namespace fs = std::filesystem;
+  const TempFolder dir("calib_guards_save");
+  basalt::PosesOptimization po;
+  setPinhole(po);
+  bool ok = basalt::saveCalibFiles(dir.path(""), *po.calib, "first");
+  const std::string json = readFile(dir.path("calibration.json"));
+  po.calib->intrinsics[0].setFromInit(Eigen::Vector4d(700, 700, 400, 300));
+  for (const char *blocked : {"calibration.json.tmp", "calibration.yaml.tmp"}) {
+    fs::create_symlink("/dev/full", dir.path(blocked));
+    ok = ok && !basalt::saveCalibFiles(dir.path(""), *po.calib, "second") &&
+         readFile(dir.path("calibration.json")) == json &&
+         readFile(dir.path("calibration.yaml")) == "first";
+  }
+  ok = ok && !json.empty() &&
+       basalt::saveCalibFiles(dir.path(""), *po.calib, "second") &&
+       readFile(dir.path("calibration.json")) != json &&
+       readFile(dir.path("calibration.yaml")) == "second";
+  // A save without YAML moves the one of the older save away.
+  ok = ok && basalt::saveCalibFiles(dir.path(""), *po.calib) &&
+       !fs::exists(dir.path("calibration.yaml")) &&
+       readFile(dir.path("calibration.yaml.old")) == "second";
+  // The next one does not replace the first, and a read-only one is kept.
+  ok = ok && basalt::saveCalibFiles(dir.path(""), *po.calib, "third") &&
+       basalt::saveCalibFiles(dir.path(""), *po.calib) &&
+       readFile(dir.path("calibration.yaml.old")) == "second" &&
+       readFile(dir.path("calibration.yaml.old2")) == "third" &&
+       basalt::saveCalibFiles(dir.path(""), *po.calib, "fourth");
+  if (::geteuid() != 0) {   // root may write into a read-only file
+    fs::permissions(dir.path("calibration.yaml"), fs::perms::owner_read);
+    ok = ok && !basalt::saveCalibFiles(dir.path(""), *po.calib) &&
+         readFile(dir.path("calibration.yaml")) == "fourth";
+  }
+  return check(ok, "calibration_files_are_saved_together");
+}
+
+bool usableCalibrationRule() {
+  basalt::PosesOptimization po;
+  setPinhole(po);
+  const basalt::Calibration<double> good = *po.calib;
+  const auto refused = [&good](const auto &change) {
+    basalt::Calibration<double> c = good;
+    change(c);
+    return !basalt::calibIsUsable(c);
+  };
+  using Calib = basalt::Calibration<double>;
+  const bool ok =
+      basalt::calibIsUsable(good) && !basalt::calibIsUsable(Calib()) &&
+      refused([](Calib &c) { c.T_i_c.clear(); }) &&
+      refused([](Calib &c) {
+        c.intrinsics[0].setFromInit(Eigen::Vector4d(NAN_D, 600, 400, 300));
+      }) &&
+      refused([](Calib &c) {
+        c.intrinsics[0].setFromInit(Eigen::Vector4d(600, 0, 400, 300));
+      }) &&
+      refused([](Calib &c) { c.T_i_c[0].translation().x() = NAN_D; }) &&
+      // Set as the JSON reader sets it, which does not normalise.
+      refused([](Calib &c) { c.T_i_c[0].so3().data()[3] = 0.5; });
+  return check(ok, "usable_calibration_rule");
+}
+
+// H-G1n: cached corners and poses for another frame, camera or grid.
+bool foreignCacheEntriesAreDropped() {
+  using basalt::TimeCamId;
+  basalt::CalibCornerData corners;
+  corners.corners.emplace_back(1, 1);
+  corners.corner_ids.emplace_back(35);
+  corners.radii.emplace_back(2);
+  basalt::CalibCornerData off_grid = corners;
+  off_grid.corner_ids[0] = 36;
+  basalt::CalibCornerMap corner_map;
+  corner_map.emplace(TimeCamId(100, 0), corners);
+  corner_map.emplace(TimeCamId(100, 1), corners);
+  corner_map.emplace(TimeCamId(999, 0), corners);
+  corner_map.emplace(TimeCamId(200, 0), off_grid);
+  bool ok = basalt::dropForeignCorners(corner_map, {100, 200}, 1, 36) == 3 &&
+            corner_map.size() == 1 && corner_map.count(TimeCamId(100, 0)) == 1;
+
+  basalt::CalibInitPoseMap poses;
+  poses[TimeCamId(100, 0)].num_inliers = 20;
+  poses[TimeCamId(100, 1)].num_inliers = 20;
+  poses[TimeCamId(999, 0)].num_inliers = 20;
+  poses[TimeCamId(200, 0)].T_a_c.translation().x() = NAN_D;
+  poses[TimeCamId(300, 0)].T_a_c.so3().data()[3] = 0.5;
+  ok = ok && basalt::dropForeignPoses(poses, {100, 200, 300}, 1) == 4 &&
+       poses.size() == 1 && poses.count(TimeCamId(100, 0)) == 1;
+  return check(ok, "foreign_cache_entries_are_dropped");
+}
+
+// H-G1j: rotation about one axis made the 3x3 fit singular.
+bool rotationNeedsThreeAxes() {
+  const Eigen::Matrix3d truth =
+      Sophus::SO3d::exp(Eigen::Vector3d(0.4, -1.1, 0.7)).matrix();
+  Eigen::aligned_vector<Eigen::Vector3d> from;
+  Eigen::aligned_vector<Eigen::Vector3d> to;
+  const auto set = [&](double x, double y, double z) {
+    from.clear();
+    to.clear();
+    for (int i = 0; i < 50; i++) {
+      from.emplace_back(x * std::sin(0.3 * i), y * std::sin(0.5 * i + 1),
+                        z * std::sin(0.7 * i + 2));
+      to.emplace_back(truth * from.back());
+    }
+  };
+  Eigen::Matrix3d R = Eigen::Matrix3d::Zero();
+  set(1, 1, 1);
+  bool ok = basalt::rotationFromRates(from, to, R) && R.isApprox(truth, 1e-9);
+  R.setZero();
+  for (const Eigen::Vector3d &axes :
+       {Eigen::Vector3d(1, 0, 0), Eigen::Vector3d(1, 1, 0),
+        Eigen::Vector3d(0, 0, 0), Eigen::Vector3d(1, 1, 0.001)}) {
+    set(axes[0], axes[1], axes[2]);
+    ok = ok && !basalt::rotationFromRates(from, to, R);
+  }
+  // A gyro that recorded nothing, or one axis only.
+  set(1, 1, 1);
+  for (auto &rate : to) rate.setZero();
+  ok = ok && !basalt::rotationFromRates(from, to, R);
+  for (size_t i = 0; i < to.size(); i++) to[i].x() = from[i].x();
+  ok = ok && !basalt::rotationFromRates(from, to, R);
+  set(1, 1, 1);
+  to[7].y() = NAN_D;
+  ok = ok && !basalt::rotationFromRates(from, to, R);
+  from.resize(2);
+  to.resize(2);
+  ok = ok && !basalt::rotationFromRates(from, to, R) && R.isZero();
+  return check(ok, "rotation_needs_three_axes");
+}
+
+// H-G4j9, H-G4j10: the IMU rate with one wrong stamp, one sample, equal stamps
+// and wrong stamps past the first 101.
+bool imuRateSurvivesWrongStamps() {
+  const auto stamps = [](int n, int64_t dt_ns) {
+    Eigen::aligned_vector<basalt::GyroData> gyro(static_cast<size_t>(n));
+    for (int i = 0; i < n; i++) gyro[static_cast<size_t>(i)].timestamp_ns = i * dt_ns;
+    return gyro;
+  };
+  const auto near = [](double a, double b) { return std::abs(a - b) < 1e-9 * b; };
+  auto gyro = stamps(300, 5000000);
+  bool ok = near(basalt::imuRateHz(gyro), 200) &&
+            basalt::imuRateHz(stamps(1, 5000000)) == 0 &&
+            basalt::imuRateHz(stamps(50, 0)) == 0 &&
+            basalt::imuRateHz(stamps(50, -5000000)) == 0 &&
+            near(basalt::imuRateHz(stamps(2, 5000000)), 200);
+  // A wrong stamp later in the recording.
+  gyro[200].timestamp_ns = 0;
+  ok = ok && near(basalt::imuRateHz(gyro), 200);
+  gyro[0].timestamp_ns = -100000000000;
+  ok = ok && near(basalt::imuRateHz(gyro), 200);
+  gyro = stamps(300, 5000000);
+  gyro[100].timestamp_ns = 0;
+  ok = ok && near(basalt::imuRateHz(gyro), 200);
+  // Both ends wrong, the same way and opposite ways.
+  for (const int64_t last : {INT64_C(0), INT64_C(900000000000)}) {
+    gyro = stamps(300, 5000000);
+    gyro[0].timestamp_ns = -100000000000;
+    gyro[100].timestamp_ns = last;
+    ok = ok && near(basalt::imuRateHz(gyro), 200);
+  }
+  // An IMU read in bursts of ten or fifty, one burst every 5 ms per sample.
+  for (const int burst : {10, 50}) {
+    gyro = stamps(600, 0);
+    for (int i = 0; i < 600; i++) {
+      gyro[static_cast<size_t>(i)].timestamp_ns =
+          (i / burst) * (burst * INT64_C(5000000)) + (i % burst) * INT64_C(100000);
+    }
+    ok = ok && near(basalt::imuRateHz(gyro), 200);
+  }
+  // Few samples, with the first or the last one wrong.
+  for (const size_t wrong : {size_t{0}, size_t{11}}) {
+    gyro = stamps(12, 5000000);
+    gyro[wrong].timestamp_ns = wrong == 0 ? -100000000000 : 900000000000;
+    ok = ok && near(basalt::imuRateHz(gyro), 200);
+  }
+  return check(ok, "imu_rate_survives_wrong_stamps");
+}
+
+// H-G4j9: "NaN < 0" is false, so a step with a NaN cost was accepted.
+bool splineRejectsNanCost() {
+  basalt::SplineOptimization<5, double> opt(100000000);
+  opt.resetCalib(1, {"pinhole"});
+  for (int i = 0; i < 20; i++) {
+    opt.addPoseMeasurement(i * 50000000, Sophus::SE3d());
+    opt.addGyroMeasurement(i * 50000000, Eigen::Vector3d(0.1, i == 7 ? NAN_D : 0, 0));
+  }
+  opt.init();
+  const Eigen::VectorXd bias = opt.getGyroBias().getParam();
+  bool ok = true;
+  // The message shows the check on the cost stopped it, not the one on the step.
+  const std::ostringstream captured;
+  std::streambuf *const cerr_buf = std::cerr.rdbuf(captured.rdbuf());
+  for (int call = 0; call < 3 && ok; call++) {
+    double error = 0;
+    double reproj = 0;
+    int num_points = 0;
+    ok = !opt.optimize(false, true, false, false, false, false, 1.0, 1e-8, error,
+                       num_points, reproj, false) &&
+         !std::isfinite(error) && opt.getGyroBias().getParam() == bias &&
+         opt.getT_w_i(500000000).matrix().isIdentity(1e-12);
+  }
+  std::cerr.rdbuf(cerr_buf);
+  ok = ok && captured.str().find("cost is not finite") != std::string::npos;
+  return check(ok, "spline_rejects_nan_cost");
+}
+
+// With every frame moved off the spline the IMU terms alone converged.
+bool splineNeedsACorner() {
+  basalt::SplineOptimization<5, double> opt(100000000);
+  opt.resetCalib(1, {"pinhole"});
+  opt.calib->intrinsics[0].setFromInit(Eigen::Vector4d(600, 600, 400, 300));
+  Eigen::aligned_vector<Eigen::Vector4d> grid;
+  Eigen::aligned_vector<Eigen::Vector2d> corners;
+  std::vector<int> ids;
+  for (int i = 0; i < 16; i++) {
+    grid.emplace_back(0.1 * (i % 4), 0.1 * (i / 4), 1, 1);
+    corners.emplace_back(400 + 60 * (i % 4), 300 + 60 * (i / 4));
+    ids.emplace_back(i);
+  }
+  opt.setAprilgridCorners3d(grid);
+  for (int i = 0; i < 20; i++) {
+    opt.addPoseMeasurement(i * 50000000, Sophus::SE3d());
+    opt.addGyroMeasurement(i * 50000000, Eigen::Vector3d(0.1, 0, 0));
+    opt.addAprilgridMeasurement(i * 50000000, 0, corners, ids);
+  }
+  opt.init();
+  const auto step = [&opt](double &error) {
+    double reproj = 0;
+    int num_points = 0;
+    (void)opt.optimize(false, true, true, false, false, false, 1.0, 1e-8, error,
+                       num_points, reproj, false);
+    return num_points;
+  };
+  double error = 0;
+  const Eigen::VectorXd bias = opt.getGyroBias().getParam();
+  opt.calib->cam_time_offset_ns = 100000000000;
+  bool ok = step(error) == 0 && std::isnan(error) &&
+            opt.getGyroBias().getParam() == bias;
+  opt.calib->cam_time_offset_ns = 0;
+  ok = ok && step(error) > 0 && std::isfinite(error);
+  return check(ok, "spline_needs_a_corner");
+}
+
+bool recordedPoseRule() {
+  const Eigen::Quaterniond unit = Eigen::Quaterniond::Identity();
+  const Eigen::Vector3d origin = Eigen::Vector3d::Zero();
+  const bool ok =
+      basalt::isRecordedPose(unit, origin) &&
+      basalt::isRecordedPose(Eigen::Quaterniond(0.5, 0, 0, 0), origin) &&
+      !basalt::isRecordedPose(Eigen::Quaterniond(0, 0, 0, 0), origin) &&
+      !basalt::isRecordedPose(Eigen::Quaterniond(NAN_D, 0, 0, 1), origin) &&
+      !basalt::isRecordedPose(unit, Eigen::Vector3d(0, NAN_D, 0));
+  return check(ok, "recorded_pose_rule");
+}
+
+// H-G4j10: the knot count at the limit init_opt refuses past.
+bool knotCountAtTheLimit() {
+  const basalt::SplineOptimization<5, double> opt;
+  constexpr int64_t DT_NS = 10000000;
+  const int64_t last_ok = (opt.MAX_KNOTS - 5) * DT_NS - 1;
+  const bool ok = opt.knotsNeeded() == 0 && opt.knotsNeeded(5, 4) == 0 &&
+                  opt.knotsNeeded(7, 7) == 6 &&
+                  opt.knotsNeeded(0, last_ok) == opt.MAX_KNOTS &&
+                  opt.knotsNeeded(0, last_ok + 1) == opt.MAX_KNOTS + 1 &&
+                  // The signed difference of these overflows.
+                  opt.knotsNeeded(std::numeric_limits<int64_t>::min(),
+                                  std::numeric_limits<int64_t>::max()) >
+                      opt.MAX_KNOTS;
+  return check(ok, "knot_count_at_the_limit");
+}
+
 }  // namespace
 
 int main() {
@@ -564,6 +953,7 @@ int main() {
   if (!stepDecisionRejectsNonFinite()) return 1;
   if (!costDropDecision()) return 1;
   if (!fixedIntrinsicsStayFixed()) return 1;
+  if (!fourTermSolveFindsFourTerms()) return 1;
   if (!maskZeroesOnlyFixedBlocks()) return 1;
   if (!maskFollowsTheModel()) return 1;
   if (!measurementsCanBeReplaced()) return 1;
@@ -575,5 +965,15 @@ int main() {
   if (!splineKnotsAcrossPoses()) return 1;
   if (!splineRelativeCostStop()) return 1;
   if (!largeImageRule()) return 1;
+  if (!replacedFilesAreWholeOrOld()) return 1;
+  if (!calibrationFilesAreSavedTogether()) return 1;
+  if (!usableCalibrationRule()) return 1;
+  if (!foreignCacheEntriesAreDropped()) return 1;
+  if (!rotationNeedsThreeAxes()) return 1;
+  if (!imuRateSurvivesWrongStamps()) return 1;
+  if (!splineRejectsNanCost()) return 1;
+  if (!knotCountAtTheLimit()) return 1;
+  if (!splineNeedsACorner()) return 1;
+  if (!recordedPoseRule()) return 1;
   return 0;
 }
