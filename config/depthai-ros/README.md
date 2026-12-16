@@ -25,7 +25,7 @@ These values are the default for underwater imagery and are carried by both file
 | `r_contrast` | 0 | Negative contrast is a gain pivoting on black, not a flattening about mid grey. |
 | `r_saturation` | 0 | A colour cast is a white balance problem. Desaturating only discards colour. |
 | `r_brightness` | 0, flag off | Destroys colour data. Never raise it. |
-| `r_ae_compensation` | 0 | Neutral is the widest histogram the sensor gives. |
+| `r_auto_exposure_compensation` | 0 | Neutral is the widest histogram the sensor gives. |
 | `r_sharpness` | 0 | Overshoot drives bright edges to 255 and amplifies high ISO noise. |
 | `r_luma_denoise` | 2 | Halves the noise for 0.5 percent of the features. |
 | `r_chroma_denoise` | 2 | All of the available benefit at no feature cost. |
@@ -83,7 +83,7 @@ RGB therefore publishes `/oak/rgb/image_raw/compressed` and no raw topic. Record
 ## Traps
 
 - **Every value is gated by its own `r_set_*` flag.** A value written while that flag is false is stored on the node and never reaches the camera. This is the usual reason a setting looks like it does nothing.
-- **`r_set_man_exposure` is a mode switch.** Turning it on disables auto exposure outright, which makes `r_auto_exposure_limit`, `r_ae_compensation` and the metering region inert with no error.
+- **`r_set_man_exposure` is a mode switch.** Turning it on disables auto exposure outright, which makes `r_auto_exposure_limit`, `r_auto_exposure_compensation` and the metering region inert with no error.
 - **`i_` parameters are read once when the pipeline is built.** Resolution, frame rate, MJPEG quality and topic names cannot be changed at runtime; only `r_` parameters can.
 - **The ISP has no HDR, no local tone mapping and no raw output.** Nothing in it adds dynamic range. Clipped 8 bit MJPEG is unrecoverable, so blowout is fixed by angling or diffusing the dive lights, not by a parameter.
 

@@ -64,9 +64,9 @@
       r_saturation: 0
       r_set_brightness: false
       r_brightness: 0                   # Never raise. +3 pins a colour channel on 52% of pixels.
-      r_set_ae_compensation: true
-      r_ae_compensation: 0
-      r_ae_lock: false
+      r_set_auto_exposure_compensation: true
+      r_auto_exposure_compensation: 0
+      r_auto_exposure_lock: false
 
       # === IMAGE QUALITY ===
       # Was sharpness 1, luma denoise 3. Both moved for calibration accuracy:
@@ -95,7 +95,7 @@
       r_auto_exposure_limit: 6000       # AE limit in microseconds
       # Manual mode defaults (activate by setting r_set_man_exposure: true).
       # NOTE: turning r_set_man_exposure on disables auto exposure entirely,
-      # which makes r_auto_exposure_limit and r_ae_compensation inert.
+      # which makes r_auto_exposure_limit and r_auto_exposure_compensation inert.
       r_exposure: 6000                  # Manual exposure time in microseconds
       r_iso: 800                        # Manual ISO (100-1600)
     left:

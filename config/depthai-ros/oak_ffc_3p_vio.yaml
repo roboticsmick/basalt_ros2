@@ -110,11 +110,11 @@
       # Neutral AE target. Go to -1 or -2 only if the dive lights put a hot cone
       # in frame that clips; in genuinely low light a negative bias costs shadow
       # detail there is none to spare of. Measured: +4 clipped 11.6% to white.
-      r_set_ae_compensation: true
-      r_ae_compensation: 0
+      r_set_auto_exposure_compensation: true
+      r_auto_exposure_compensation: 0
       # Set true mid transect once exposure has settled, so frames stay
       # radiometrically comparable for blending. Not a launch default.
-      r_ae_lock: false
+      r_auto_exposure_lock: false
 
       # === IMAGE QUALITY ===
       # Sharpening overshoot drives bright edges to 255 and amplifies the noise
