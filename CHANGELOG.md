@@ -4,6 +4,17 @@ All notable changes to `basalt_ros2`. Format follows Added / Changed / Fixed, ne
 
 This file tracks shipped changes. Planning and review detail lives in `dev/notes/`.
 
+## 2026-12-17
+
+### Changed
+
+- `basalt_calibrate` GUI: `load_dataset` leaves out a `calibration.json` that `calibration_cam_topics.txt` records as made with other `--cam-topics`, with a warning. `calibTopicsMatch` in `basalt/calibration/calibration_helper.h` is the check, shared with `basalt_calibrate_imu`.
+
+### Fixed
+
+- `basalt_calibrate` GUI: `load_dataset` then `save_calib` without a solve saved the calibration of another topic and recorded it as this one, and `basalt_calibrate_imu` then accepted it. A calibration loaded without a record now stays without one until `init_cam_intr` starts a new one.
+- `basalt_calibrate --no-gui` and `run_all`: when `calibration_cam_topics.txt` could not be replaced or removed, the new `calibration.json` was reported as the one of an earlier run and the old report stayed beside it. The run still exits 1.
+
 ## 2026-12-16
 
 ### Added

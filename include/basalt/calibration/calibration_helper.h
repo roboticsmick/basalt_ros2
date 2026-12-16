@@ -166,6 +166,14 @@ class CalibHelper {
 /// line in camera order. Missing when the option was not given.
 inline constexpr const char* CALIB_TOPICS_FILE = "calibration_cam_topics.txt";
 
+/// @brief Compare the --cam-topics of a saved calibration with those in use.
+/// @param folder folder of calibration.json, ending in a separator.
+/// @param topics --cam-topics in use, in camera order; empty when not given.
+/// @return false, after printing an error, when CALIB_TOPICS_FILE lists other
+/// topics or another order. True when there is no record.
+[[nodiscard]] bool calibTopicsMatch(const std::string& folder,
+                                    const std::vector<std::string>& topics);
+
 /// @brief Compare the image sizes of a calibration with a dataset.
 /// @param dataset dataset to read.
 /// @param calib calibration; cameras it has no image size for are not checked.

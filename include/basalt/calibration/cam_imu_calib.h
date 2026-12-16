@@ -172,10 +172,6 @@ class CamImuCalib {
   /// @brief Frame chosen on the slider, put back into its range first.
   size_t shownFrame();
 
-  /// @brief Whether calibration.json was made with these --cam-topics, going
-  /// by CALIB_TOPICS_FILE. True when there is no such file.
-  bool calibIsForTheseTopics() const;
-
   /// @brief Load calibration.json into a new solver for loadDataset.
   /// @param num_cams cameras in the dataset.
   /// @return the solver, or null after an error message when there is no

@@ -829,10 +829,10 @@ def test_reject_px_with_holdout_and_four_terms(tmp_path: Path, frames) -> None:
 
 
 def _run_gui(dataset: Path, result: Path, grid: Path, cam_types: list[str], press: tuple[str, ...],
-             extra: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
+             extra: tuple[str, ...] = (), dataset_type: str = 'euroc') -> subprocess.CompletedProcess[str]:
     """Run basalt_calibrate with its GUI in an offscreen window and scripted button presses."""
     assert BINARY.is_file(), f'build basalt_calibrate first, or set BASALT_CALIBRATE: {BINARY}'
-    cmd = [str(BINARY), '--dataset-path', str(dataset), '--dataset-type', 'euroc', '--aprilgrid', str(grid),
+    cmd = [str(BINARY), '--dataset-path', str(dataset), '--dataset-type', dataset_type, '--aprilgrid', str(grid),
            '--result-path', str(result), '--cam-types', *cam_types, '--gui-quit', *extra]
     if press:
         cmd += ['--gui-press', *press]
@@ -2345,11 +2345,8 @@ def test_imu_stage_refuses_the_calibration_of_another_topic(tmp_path: Path, bag:
     assert f'was made with --cam-topics {BAG_TOPICS[0]}' in proc.stderr, proc.stderr[-2000:]
 
     # Detecting cam_b's corners changes the dataset stamp, not whose calibration this is.
-    cmd = [str(BINARY), '--dataset-path', str(bag), '--dataset-type', 'bag2', '--aprilgrid', str(grid), '--result-path',
-           str(result), '--cam-types', 'pinhole', '--cam-topics', BAG_TOPICS[1], '--gui-quit', '--gui-press',
-           'load_dataset', 'detect_corners']
-    gui = subprocess.run(cmd, capture_output=True, text=True, timeout=600,
-                         env=dict(os.environ, PANGOLIN_WINDOW_URI='headless://'))
+    gui = _run_gui(bag, result, grid, ['pinhole'], ('load_dataset', 'detect_corners'),
+                   ('--cam-topics', BAG_TOPICS[1]), 'bag2')
     assert gui.returncode == 0, gui.stdout[-2000:] + gui.stderr[-2000:]
     for topic, code in ((BAG_TOPICS[1], 1), (BAG_TOPICS[0], 0)):
         proc = _run_imu_gui(bag, result, grid, ('load_dataset',), (topic,))
@@ -2357,6 +2354,66 @@ def test_imu_stage_refuses_the_calibration_of_another_topic(tmp_path: Path, bag:
     # A result made without the option leaves no record behind.
     fresh = _run_bag(bag, tmp_path / 'both', grid, ['pinhole', 'pinhole'])
     assert fresh.returncode == 0 and not (tmp_path / 'both' / 'calibration_cam_topics.txt').exists()
+
+
+def test_gui_save_calib_keeps_the_calibration_of_another_topic(tmp_path: Path, bag: Path) -> None:
+    """H-G4l1: load_dataset then save_calib for cam_b saved cam_a's calibration and recorded it as cam_b's."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1]).returncode == 0
+    files = [result / 'calibration.json', result / 'calibration_cam_topics.txt']
+    before = [f.read_bytes() for f in files]
+    press = ('load_dataset', 'save_calib')
+    for topics in (('--cam-topics', BAG_TOPICS[1]), ('--cam-topics', BAG_TOPICS[0])):
+        gui = _run_gui(bag, result, grid, ['pinhole'], press, topics, 'bag2')
+        wrong = topics[1] != BAG_TOPICS[0]
+        assert gui.returncode == int(wrong), gui.stdout[-2000:] + gui.stderr[-2000:]
+        assert (f'was made with --cam-topics {BAG_TOPICS[0]}' in gui.stderr) == wrong, gui.stderr[-2000:]
+        assert ('no finite calibration to save' in gui.stderr) == wrong, gui.stderr[-2000:]
+        assert [f.read_bytes() for f in files] == before
+
+
+def test_gui_save_calib_records_topics_only_for_new_intrinsics(tmp_path: Path, bag: Path) -> None:
+    """A calibration loaded without a record was saved as made with the topics in use, here in the wrong order."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    record = result / 'calibration_cam_topics.txt'
+    assert _run_bag(bag, result, grid, ['pinhole', 'pinhole']).returncode == 0
+    before = (result / 'calibration.json').read_bytes()
+    swapped = ('--cam-topics', *BAG_TOPICS[::-1])
+    gui = _run_gui(bag, result, grid, ['pinhole'] * 2, ('load_dataset', 'save_calib'), swapped, 'bag2')
+    assert gui.returncode == 0, gui.stdout[-2000:] + gui.stderr[-2000:]
+    assert not record.exists() and (result / 'calibration.json').read_bytes() == before
+
+    solve = ('init_cam_poses', 'init_cam_extr', 'init_opt', 'optimize', 'save_calib')
+    for start, recorded in ((('load_dataset', 'detect_corners'), False),
+                            (('load_dataset', 'detect_corners', 'init_cam_intr'), True)):
+        gui = _run_gui(bag, result, grid, ['pinhole'] * 2, (*start, *solve), swapped, 'bag2')
+        assert gui.returncode == 0, gui.stdout[-2000:] + gui.stderr[-2000:]
+        assert record.exists() == recorded, start
+    assert record.read_text().split() == list(BAG_TOPICS[::-1])
+
+
+@pytest.mark.parametrize('gui', [False, True])
+def test_topic_record_that_cannot_be_replaced_is_not_called_an_earlier_run(tmp_path: Path, bag: Path,
+                                                                           gui: bool) -> None:
+    """H-G4l2: the new calibration.json was in place, but the run said that it was from an earlier run."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1]).returncode == 0
+    record = result / 'calibration_cam_topics.txt'
+    record.unlink()
+    (record / 'in_the_way').mkdir(parents=True)   # a folder that is not empty can be neither replaced nor removed
+    (result / 'calibration.json').write_text('from the earlier run')
+    if gui:
+        proc = _run_gui(bag, result, grid, ['pinhole'], ('run_all',), ('--cam-topics', BAG_TOPICS[0]), 'bag2')
+    else:
+        proc = _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1])
+    assert proc.returncode == 1 and f'cannot remove {record}' in proc.stderr, proc.stderr[-2000:]
+    assert _intrinsics(result)[0]['fx'] == pytest.approx(K_TRUE[0, 0], rel=0.005)
+    assert 'is from an earlier run' not in proc.stderr, proc.stderr[-2000:]
+    # The report of the earlier run does not describe the new calibration.
+    assert not (result / 'per_image_reprojection.csv').exists()
 
 
 def test_calibration_for_another_image_size_is_refused(tmp_path: Path, bag: Path, frames) -> None:

@@ -150,11 +150,6 @@ class CamCalib {
   bool optimizeWithParam(bool print_info,
                          std::map<std::string, double> *stats = nullptr);
 
-  /// @brief Write calibration.json, and calibration.yaml when asked, into the
-  /// result folder. A failed write leaves the files that were there.
-  /// @return false, after printing an error, when nothing was saved.
-  [[nodiscard]] bool saveCalib();
-
   void drawImageOverlay(pangolin::View &v, size_t cam_id);
 
   bool hasCorners() const;
@@ -266,13 +261,20 @@ class CamCalib {
   /// @return the runHeadless exit code.
   int runStages(int max_iterations, bool &saved);
 
+  /// @brief Write calibration.json, and calibration.yaml when asked, into the
+  /// result folder. A failed write leaves the files that were there. The topic
+  /// record is written by recordCamTopics.
+  /// @return false, after printing an error, when nothing was saved.
+  [[nodiscard]] bool saveCalib();
+
   /// @brief Write the --cam-topics of a saved calibration to
   /// CALIB_TOPICS_FILE, or remove an older one when there are none.
   /// @return false, after printing an error, when a wrong record is left.
-  bool recordCamTopics() const;
+  [[nodiscard]] bool recordCamTopics() const;
 
   /// @brief Load calibration.json of the result path into a new solver. A file
-  /// that does not fit the dataset is left out with a warning.
+  /// that does not fit the dataset, or was made with other --cam-topics, is
+  /// left out with a warning.
   void loadSavedCalib();
 
   /// @brief Frame chosen on the slider, put back into its range first.
@@ -402,7 +404,8 @@ class CamCalib {
   bool detectedAnyCorner() const;
 
   /// @brief The save_calib button. @return 1 when the calibration is not
-  /// usable (calibIsUsable) or could not be written.
+  /// usable (calibIsUsable) or could not be written, or when a wrong topic
+  /// record is left beside it.
   int guiSaveCalib();
 
   /// @brief True when the result path has a corner or pose cache but no
@@ -486,6 +489,9 @@ class CamCalib {
   std::atomic<bool> detect_failed_{false};
   /// init_opt has run since the calibration was last replaced.
   bool solver_ready_ = false;
+  /// The intrinsics started from a calibration.json without a topic record, so
+  /// nobody knows its topics. Solving does not clear this: opt_intr may be off.
+  bool topics_unknown_ = false;
   /// The detection thread owns the corner maps while this is true.
   std::atomic<bool> detecting_{false};
 

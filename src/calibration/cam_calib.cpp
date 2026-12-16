@@ -280,7 +280,18 @@ int CamCalib::guiSaveCalib() {
     std::cerr << "ERROR: no finite calibration to save" << std::endl;
     return 1;
   }
-  return saveCalib() ? 0 : 1;
+  if (!saveCalib()) return 1;
+  // WHY: a calibration without a record was recorded as made with the topics
+  // in use. One made as left, right was then labelled right, left, and the IMU
+  // stage refused the correct order.
+  if (topics_unknown_) {
+    std::cout << "No " << CALIB_TOPICS_FILE
+              << " written: the calibration was loaded without one. Press "
+                 "init_cam_intr to start one from these images."
+              << std::endl;
+    return 0;
+  }
+  return recordCamTopics() ? 0 : 1;
 }
 
 bool CamCalib::hasCalib() const {
@@ -392,9 +403,9 @@ int CamCalib::finishRunAll(int exit_code) {
     exit_code = 1;
   }
   if (exit_code == 1) {
-    // WHY: a failed run saves nothing, but its half-built model stayed in
-    // the solver, where save_calib wrote it out and init_opt, with no
-    // calibration object yet, crashed. Leave nothing to save or draw.
+    // WHY: the half-built model of a failed run stayed in the solver, where
+    // save_calib wrote it out and init_opt, with no calibration object yet,
+    // crashed. Leave nothing to save or draw.
     calib_opt.reset();
     reprojected_corners.clear();
     reprojected_vignette.clear();
@@ -915,6 +926,7 @@ void CamCalib::initCamIntrinsics() {
 
   std::cout << "Calling resetCalib..." << std::endl;
   calib_opt->resetCalib(vio_dataset->get_num_cams(), cam_types);
+  topics_unknown_ = false;
   std::cout << "resetCalib completed successfully" << std::endl;
 
   std::vector<bool> cam_initialized(vio_dataset->get_num_cams(), false);
@@ -1524,6 +1536,7 @@ void CamCalib::loadDataset() {
 
 void CamCalib::loadSavedCalib() {
   BASALT_ASSERT(vio_dataset);
+  topics_unknown_ = false;
   calib_opt.reset(new PosesOptimization);
   calib_opt->loadCalib(cache_path);
   if (!hasCalib()) return;
@@ -1531,17 +1544,24 @@ void CamCalib::loadSavedCalib() {
   // one-camera file and a stereo bag read and wrote past the extrinsics.
   const Calibration<double> &calib = *calib_opt->calib;
   const size_t num_cams = vio_dataset->get_num_cams();
+  // WHY: the topics were not compared either. save_calib without a solve then
+  // recorded the calibration of one camera as that of another, and the IMU
+  // stage accepted it.
   if (calib.intrinsics.size() == num_cams && calib.T_i_c.size() == num_cams &&
       calib.resolution.size() == num_cams && calibIsUsable() &&
-      imageSizesMatch(*vio_dataset, calib)) {
+      imageSizesMatch(*vio_dataset, calib) &&
+      calibTopicsMatch(cache_path, cam_topics_)) {
+    std::error_code ec;
+    topics_unknown_ =
+        !cam_topics_.empty() && !fs::exists(cache_path + CALIB_TOPICS_FILE, ec);
     return;
   }
   std::cerr << "WARNING: " << cache_path << "calibration.json has "
             << calib.intrinsics.size() << " intrinsics, " << calib.T_i_c.size()
             << " extrinsics and " << calib.resolution.size()
             << " image sizes for a dataset of " << num_cams
-            << " camera(s), another image size, or values that cannot be used; "
-               "it is not loaded"
+            << " camera(s), other --cam-topics, another image size, or values "
+               "that cannot be used; it is not loaded"
             << std::endl;
   calib_opt.reset(new PosesOptimization);
 }
@@ -1653,7 +1673,7 @@ bool CamCalib::saveCalib() {
     std::cout << "Saved calibration in " << cache_path << "calibration.yaml"
               << std::endl;
   }
-  return recordCamTopics();
+  return true;
 }
 
 bool CamCalib::recordCamTopics() const {
@@ -1672,6 +1692,8 @@ bool CamCalib::recordCamTopics() const {
   (void)fs::remove(path, ec);
   if (ec) {
     std::cerr << "ERROR: cannot remove " << path << ": " << ec.message()
+              << ". It may list other topics than the calibration.json just "
+                 "saved; delete it."
               << std::endl;
     return false;
   }
@@ -2384,9 +2406,12 @@ int CamCalib::runStages(int max_iterations, bool &saved) {
 
   computeProjections();
   if (!saveCalib()) return 1;
+  // WHY: a topic record that could not be removed counted as a failed save, so
+  // the new calibration.json was reported as the one of an earlier run.
   saved = true;
+  const bool recorded = recordCamTopics();
   // The old report does not describe the calibration just saved.
-  if (!removeIfExists(report_path)) return 1;
+  if (!removeIfExists(report_path) || !recorded) return 1;
 
   // The saved calibration comes from the training frames only. The held-out
   // pose fit below runs after the save, so it cannot change the result.

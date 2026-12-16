@@ -260,6 +260,29 @@ bool cameraImageSizes(VioDataset &dataset,
   return false;
 }
 
+bool calibTopicsMatch(const std::string &folder,
+                      const std::vector<std::string> &topics) {
+  // WHY: basalt_calibrate keeps an earlier calibration.json when it fails. A
+  // failed run for the right camera then left the left camera's intrinsics
+  // there, and they were solved against the right camera's images.
+  std::ifstream is(folder + CALIB_TOPICS_FILE);
+  std::vector<std::string> made_from;
+  std::string line;
+  while (std::getline(is, line)) {
+    if (!line.empty()) made_from.push_back(line);
+  }
+  // No record: made without --cam-topics, or calibration.json was copied here.
+  if (made_from.empty() || made_from == topics) return true;
+  std::cerr << "ERROR: the calibration.json in " << folder
+            << " was made with --cam-topics";
+  for (const std::string &topic : made_from) std::cerr << ' ' << topic;
+  std::cerr << " (from " << CALIB_TOPICS_FILE
+            << "). Give the same list, or make a new camera calibration with "
+               "the list in use."
+            << std::endl;
+  return false;
+}
+
 bool imageSizesMatch(VioDataset &dataset, const Calibration<double> &calib) {
   Eigen::aligned_vector<Eigen::Vector2i> sizes;
   (void)cameraImageSizes(dataset, sizes);  // false still gives each size

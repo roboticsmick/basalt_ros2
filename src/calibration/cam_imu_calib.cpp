@@ -827,28 +827,6 @@ std::shared_ptr<SplineOptimization<5, double>> CamImuCalib::loadCalibFor(
   return opt;
 }
 
-bool CamImuCalib::calibIsForTheseTopics() const {
-  // WHY: basalt_calibrate keeps an earlier calibration.json when it fails. A
-  // failed run for the right camera then left the left camera's intrinsics
-  // here, and they were solved against the right camera's images.
-  const std::string path = cache_path + CALIB_TOPICS_FILE;
-  std::ifstream is(path);
-  std::vector<std::string> made_from;
-  std::string line;
-  while (std::getline(is, line)) {
-    if (!line.empty()) made_from.push_back(line);
-  }
-  // No record: made without --cam-topics, or calibration.json was copied here.
-  if (made_from.empty() || made_from == cam_topics_) return true;
-  std::cerr << "ERROR: the calibration.json in " << cache_path
-            << " was made with --cam-topics";
-  for (const std::string &topic : made_from) std::cerr << ' ' << topic;
-  std::cerr << " (from " << CALIB_TOPICS_FILE
-            << "). Give the same list here, or calibrate this camera first."
-            << std::endl;
-  return false;
-}
-
 std::string CamImuCalib::datasetStamp() const {
   BASALT_ASSERT(vio_dataset);
   BASALT_ASSERT(!vio_dataset->get_image_timestamps().empty());
@@ -951,7 +929,8 @@ void CamImuCalib::loadDataset() {
   if (!dataset) return;
   const std::shared_ptr<SplineOptimization<5, double>> opt =
       loadCalibFor(dataset->get_num_cams());
-  if (!opt || !calibIsForTheseTopics() || !imageSizesMatch(*dataset, *opt->calib)) {
+  if (!opt || !calibTopicsMatch(cache_path, cam_topics_) ||
+      !imageSizesMatch(*dataset, *opt->calib)) {
     return;
   }
 
