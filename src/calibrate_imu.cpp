@@ -48,9 +48,11 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 /// @brief Check the IMU noise values and the scripted button names.
 /// @param noise accel noise, gyro noise, accel bias and gyro bias std.
 /// @param gui_press button names given to --gui-press.
+/// @param time_offset_asked whether --opt-cam-time-offset was given.
 /// @return false, after an error message, when a value cannot be used.
 static bool optionsAreValid(const std::vector<double> &noise,
-                            const std::vector<std::string> &gui_press) {
+                            const std::vector<std::string> &gui_press,
+                            bool time_offset_asked) {
   for (const double v : noise) {
     // WHY: CLI11 parses "nan" and "inf". Zero and inf switch the IMU terms
     // off or make them infinite without a word, and a NaN weight gets a
@@ -70,6 +72,13 @@ static bool optionsAreValid(const std::vector<double> &noise,
       return false;
     }
   }
+  if (time_offset_asked && std::find(gui_press.begin(), gui_press.end(),
+                                       "optimize") == gui_press.end()) {
+    std::cerr << "ERROR: --opt-cam-time-offset needs optimize in --gui-press; "
+                 "in the window, tick opt_cam_time_offset instead"
+              << std::endl;
+    return false;
+  }
   return true;
 }
 
@@ -78,10 +87,11 @@ static bool optionsAreValid(const std::vector<double> &noise,
 /// @param[out] cam_topics target of --cam-topics.
 /// @param[out] gui_press target of --gui-press.
 /// @param[out] gui_quit target of --gui-quit.
+/// @param[out] opt_cam_time_offset target of --opt-cam-time-offset.
 static void addScriptOptions(CLI::App &app,
                              std::vector<std::string> &cam_topics,
                              std::vector<std::string> &gui_press,
-                             bool &gui_quit) {
+                             bool &gui_quit, bool &opt_cam_time_offset) {
   app.add_option("--cam-topics", cam_topics,
                  "ROS 2 bag only: image topics to use, camera ids in this "
                  "order; give the list the camera calibration was made with "
@@ -94,6 +104,12 @@ static void addScriptOptions(CLI::App &app,
                "Exit after --gui-press instead of showing the window. The "
                "presses stop at the first that fails: exit 1 if a button "
                "failed, 2 if optimize did not converge, else 0.");
+  app.add_flag("--opt-cam-time-offset,!--no-opt-cam-time-offset",
+               opt_cam_time_offset,
+               "Whether the optimize of --gui-press also estimates the "
+               "camera-IMU time offset, on by default: it solves with the "
+               "offset fixed until converged, then again with it free. No "
+               "effect on the window.");
 }
 
 int main(int argc, char **argv) {
@@ -107,6 +123,7 @@ int main(int argc, char **argv) {
   std::vector<std::string> cam_topics;
   std::vector<std::string> gui_press;
   bool gui_quit = false;
+  bool opt_cam_time_offset = true;
 
   double accel_noise_std = 0.02;
   double gyro_noise_std = 0.0005;
@@ -144,7 +161,7 @@ int main(int argc, char **argv) {
                  "When yaml is chosen both calibration.json and calibration.yaml "
                  "are written — JSON is kept so the result is readable by other tools.");
 
-  addScriptOptions(app, cam_topics, gui_press, gui_quit);
+  addScriptOptions(app, cam_topics, gui_press, gui_quit, opt_cam_time_offset);
 
   try {
     app.parse(argc, argv);
@@ -154,7 +171,9 @@ int main(int argc, char **argv) {
 
   const std::vector<double> noise = {accel_noise_std, gyro_noise_std,
                                      accel_bias_std, gyro_bias_std};
-  if (!optionsAreValid(noise, gui_press)) return 1;
+  const bool time_offset_asked =
+      opt_cam_time_offset && app.count("--opt-cam-time-offset") > 0;
+  if (!optionsAreValid(noise, gui_press, time_offset_asked)) return 1;
 
   // WHY: an exception from a stage, for example a file it cannot read, ended
   // the program with an abort instead of exit 1.
@@ -166,6 +185,7 @@ int main(int argc, char **argv) {
         /*show_gui=*/true, save_yaml);
 
     cv.setCamTopics(cam_topics);
+    cv.setOptCamTimeOffset(opt_cam_time_offset);
 
     // WHY: the presses carried on after a failure, so save_calib after a
     // failed or unconverged optimize overwrote the camera calibration.

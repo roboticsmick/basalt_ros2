@@ -46,6 +46,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <atomic>
 #include <iostream>
 #include <limits>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -73,8 +74,12 @@ class CamImuCalib {
 
   void initGui();
 
-  /// Upper bound on optimiser iterations of one scripted optimize press.
+  /// Upper bound on optimiser iterations of one pass of a scripted optimize
+  /// press; setOptCamTimeOffset() adds a second pass.
   static constexpr int MAX_OPT_ITERATIONS = 200;
+
+  /// Frames closer than this to the first or last IMU sample are not solved.
+  static constexpr int64_t IMU_COVER_MARGIN_NS = 100000000;
 
   /// @brief Names of the panel buttons, in display order, without "ui.".
   static const std::vector<std::string> &buttonNames();
@@ -85,7 +90,8 @@ class CamImuCalib {
    * Used by --gui-press. Every button except load_dataset is refused until
    * a dataset is loaded. optimize is repeated until the solver reports
    * convergence, at most MAX_OPT_ITERATIONS times, with the panel's
-   * default options.
+   * default options. After setOptCamTimeOffset(true) it is then repeated in
+   * the same way with the camera time offset free.
    *
    * @param name one of buttonNames().
    * @return 0 when the action did its work, 1 when it could not or the name
@@ -112,8 +118,10 @@ class CamImuCalib {
   /// rotate about all three axes or has fewer than three usable frame pairs.
   void initCamImuTransform();
 
-  /// @brief Give the solver the corners, poses and IMU samples. Prints an
-  /// error and changes nothing when an input is missing or not usable.
+  /// @brief Give the solver the corners, poses and IMU samples. Frames the
+  /// IMU data does not cover are left out, and their number is printed.
+  /// Prints an error and changes nothing when an input is missing or not
+  /// usable, or when no frame is left.
   void initOptimization();
 
   /// @brief Initialise the motion capture frames. Needs init_opt first;
@@ -144,6 +152,12 @@ class CamImuCalib {
   bool hasCorners() const;
 
   void setOptIntrinsics(bool opt) { opt_intr = opt; }
+
+  /// @brief Make a scripted optimize press solve twice: with the camera time
+  /// offset fixed until converged, then with it free. Off until called;
+  /// basalt_calibrate_imu turns it on. No effect on the optimize button and
+  /// opt_until_converge of the window.
+  void setOptCamTimeOffset(bool opt) { free_time_offset_ = opt; }
 
   /**
    * @brief Choose the image topics of a ROS 2 bag to calibrate.
@@ -195,12 +209,21 @@ class CamImuCalib {
   /// @param prefix path of the cache files up to "_detected_corners.cereal".
   void detectAndCacheCorners(const std::string &prefix);
 
+  /// @brief Image times the IMU data covers, before and after the camera time
+  /// offset, with IMU_COVER_MARGIN_NS to spare at both ends.
+  /// @param first_imu_ns time of the first IMU sample.
+  /// @param last_imu_ns time of the last IMU sample.
+  std::set<int64_t> framesInsideImuTime(int64_t first_imu_ns,
+                                        int64_t last_imu_ns) const;
+
   /// @brief IMU poses of the frames with a good initial pose, and gravity.
+  /// @param frames image times to use.
   /// @param[out] poses in frame order.
   /// @param[out] g_a_init gravity in the grid frame, from the accelerometer
   /// sample nearest the first pose that has one within 3 ms.
   /// @return false when no pose has such a sample.
-  bool initialPoses(Eigen::aligned_vector<PoseData> &poses,
+  bool initialPoses(const std::set<int64_t> &frames,
+                    Eigen::aligned_vector<PoseData> &poses,
                     Eigen::Vector3d &g_a_init) const;
 
   /// Action of a panel button. pressButton runs optimizeToConvergence for
@@ -211,9 +234,17 @@ class CamImuCalib {
   /// list behind initGui(), buttonNames() and pressButton().
   static const std::vector<std::pair<std::string, ButtonAction>> &buttons();
 
-  /// @brief optimize for pressButton: iterate until converged.
+  /// @brief optimize for pressButton: iterate until converged, and once more
+  /// with the time offset free after setOptCamTimeOffset(true). The second
+  /// pass also ends when the answer stops moving, see SettledAnswer.
   /// @return 0 converged, 1 optimisation not set up, 2 not converged.
   int optimizeToConvergence();
+
+  /// @brief Iterate with the options as ticked, at most MAX_OPT_ITERATIONS
+  /// times.
+  /// @param stop_when_settled also end, as converged, by SettledAnswer.
+  /// @return 0 converged, 1 cost not finite, 2 not converged.
+  int iterateUntilConverged(bool stop_when_settled);
 
   /// Set by an action when it reaches its end; pressButton reads it. Atomic
   /// because corner detection sets it from its own thread.
@@ -247,6 +278,7 @@ class CamImuCalib {
 
   bool show_gui;
   bool save_yaml_;
+  bool free_time_offset_ = false;  //!< set by setOptCamTimeOffset()
 
   const size_t MIN_CORNERS = 15;
 

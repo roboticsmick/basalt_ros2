@@ -6,12 +6,20 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ## 2026-12-17
 
+### Added
+
+- `basalt_calibrate_imu --opt-cam-time-offset` and `--no-opt-cam-time-offset`, on by default. The scripted `optimize` solves with the camera-IMU time offset fixed until converged, then again with it free, and writes `cam_time_offset_ns`.
+- `SettledAnswer` in `basalt/calibration/calibration_helper.h`, the second stop rule of that free solve: over 10 accepted steps the cost falls by under 1e-5 of it, the offset moves under 0.001 ms and the camera positions under 0.01 mm. Steps that the solver rejects (`SplineOptimization::lastStepAccepted`) do not count, so a solve that stalls by rejecting them still exits 2.
+
 ### Changed
 
+- `basalt_calibrate_imu`: a scripted `optimize` now changes `cam_time_offset_ns`. It kept the value in `calibration.json` before; `--no-opt-cam-time-offset` still does.
+- `basalt_calibrate_imu`: `init_opt` leaves out frames less than 100 ms inside the time range of the IMU data, with or without the camera time offset, prints how many, and fails when none is left.
 - `basalt_calibrate` GUI: `load_dataset` leaves out a `calibration.json` that `calibration_cam_topics.txt` records as made with other `--cam-topics`, with a warning. `calibTopicsMatch` in `basalt/calibration/calibration_helper.h` is the check, shared with `basalt_calibrate_imu`.
 
 ### Fixed
 
+- `basalt_calibrate_imu`: with images that start before the IMU data and a negative time offset, `optimize` rejected every step and ended after 200 iterations with exit 2. The trajectory had knots there that no IMU sample held; it now covers the IMU time range only.
 - `basalt_calibrate` GUI: `load_dataset` then `save_calib` without a solve saved the calibration of another topic and recorded it as this one, and `basalt_calibrate_imu` then accepted it. A calibration loaded without a record now stays without one until `init_cam_intr` starts a new one.
 - `basalt_calibrate --no-gui` and `run_all`: when `calibration_cam_topics.txt` could not be replaced or removed, the new `calibration.json` was reported as the one of an earlier run and the old report stayed beside it. The run still exits 1.
 

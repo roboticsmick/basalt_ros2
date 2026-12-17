@@ -580,19 +580,75 @@ bool splineRelativeCostStop() {
   int num_points = 0;
   int calls = 0;
   bool converged = false;
+  bool accepted = !opt.lastStepAccepted();
   while (!converged && calls < MAX_CALLS) {
     converged = opt.optimize(false, true, false, false, false, false, 1.0, 0.0,
                              error, num_points, reproj, false);
+    accepted = accepted && opt.lastStepAccepted();
     calls++;
   }
   // The first call must do work: an uninitialised spline also returns true.
   // Two small accepted steps are needed, so it cannot stop before call 3.
-  const bool ok = converged && calls >= 3 && error > 0;
+  const bool ok = converged && accepted && calls >= 3 && error > 0;
   if (!ok) {
     std::cout << "  converged " << converged << " after " << calls
               << " calls, error " << error << std::endl;
   }
   return check(ok, "spline_relative_cost_stop");
+}
+
+/// Feeds a rule steps that each move the offset and the second camera, and
+/// lower the cost by a fraction of its first value.
+/// @return the step that settled it, or 0 when none of them did.
+int settledAt(basalt::SettledAnswer &rule, int steps, bool accepted,
+              int64_t offset_step_ns, double position_step_m,
+              double cost_step = 0) {
+  Eigen::aligned_vector<Sophus::SE3d> T_i_c(2);
+  int64_t offset_ns = -2270000;
+  for (int i = 1; i <= steps; i++) {
+    offset_ns += offset_step_ns;
+    T_i_c[1].translation().x() += position_step_m;
+    const double cost = 400000 * (1 - cost_step * i);
+    if (rule.add(accepted, cost, offset_ns, T_i_c)) return i;
+  }
+  return 0;
+}
+
+// A real recording with the offset free ended "not converged" although its
+// answer had settled. A stall does not move either, and must not count.
+bool settledAnswerRule() {
+  using basalt::SettledAnswer;
+  constexpr int LIMIT = 200;
+  // Ten steps need eleven states. 99 ns and 0.99 um a step stay under both
+  // limits over ten steps, 100 ns and 1.01 um do not.
+  constexpr int FIRST = static_cast<int>(SettledAnswer::STEPS) + 1;
+  SettledAnswer still, slow, offset_moves, position_moves, stalled;
+  bool ok = settledAt(still, LIMIT, true, 0, 0) == FIRST &&
+            settledAt(slow, LIMIT, true, 99, 0.99e-6) == FIRST &&
+            settledAt(offset_moves, LIMIT, true, 100, 0) == 0 &&
+            settledAt(position_moves, LIMIT, true, 0, 1.01e-6) == 0 &&
+            settledAt(stalled, LIMIT, false, 0, 0) == 0;
+
+  // Stalled, but with steps accepted: only the cost still moves, by under and
+  // by over the limit of 1e-5 in ten steps. A cost that is no number is not
+  // settled.
+  SettledAnswer cost_still, cost_falls, cost_nan;
+  ok = ok && settledAt(cost_still, LIMIT, true, 0, 0, 0.9e-6) == FIRST &&
+       settledAt(cost_falls, LIMIT, true, 0, 0, 1.1e-6) == 0 &&
+       settledAt(cost_nan, LIMIT, true, 0, 0, NAN_D) == 0;
+
+  // Rejected steps do not fill the count, and do not clear it.
+  SettledAnswer mixed;
+  ok = ok && settledAt(mixed, FIRST - 1, true, 0, 0) == 0 &&
+       settledAt(mixed, LIMIT, false, 0, 0) == 0 &&
+       settledAt(mixed, 1, true, 0, 0) == 1;
+
+  // One large step starts the count again.
+  SettledAnswer jump;
+  ok = ok && settledAt(jump, FIRST - 1, true, 0, 0) == 0 &&
+       settledAt(jump, 1, true, 5000, 0) == 0 &&
+       settledAt(jump, LIMIT, true, 0, 0) == FIRST;
+  return check(ok, "settled_answer_rule");
 }
 
 // Regression for H-G8: 5568 x 4872 stills lost tags with no message.
@@ -872,7 +928,8 @@ bool splineRejectsNanCost() {
     int num_points = 0;
     ok = !opt.optimize(false, true, false, false, false, false, 1.0, 1e-8, error,
                        num_points, reproj, false) &&
-         !std::isfinite(error) && opt.getGyroBias().getParam() == bias &&
+         !std::isfinite(error) && !opt.lastStepAccepted() &&
+         opt.getGyroBias().getParam() == bias &&
          opt.getT_w_i(500000000).matrix().isIdentity(1e-12);
   }
   std::cerr.rdbuf(cerr_buf);
@@ -964,6 +1021,7 @@ int main() {
   if (!splineKnotsFollowPoses()) return 1;
   if (!splineKnotsAcrossPoses()) return 1;
   if (!splineRelativeCostStop()) return 1;
+  if (!settledAnswerRule()) return 1;
   if (!largeImageRule()) return 1;
   if (!replacedFilesAreWholeOrOld()) return 1;
   if (!calibrationFilesAreSavedTogether()) return 1;

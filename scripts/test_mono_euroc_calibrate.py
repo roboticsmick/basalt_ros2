@@ -2201,31 +2201,41 @@ def _camera_in_board(t: float) -> tuple[np.ndarray, np.ndarray]:
     return R.T, -R.T @ t_vec
 
 
-def _imu_sample(t: float) -> tuple[np.ndarray, np.ndarray]:
-    """Gyro and accelerometer readings of an IMU that sits in the camera frame, by central differences."""
-    h = 1e-3
+def _imu_in_board(t: float, imu_in_camera: tuple[np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
     R, p = _camera_in_board(t)
-    R_next, p_next = _camera_in_board(t + h)
-    R_prev, p_prev = _camera_in_board(t - h)
+    return R @ imu_in_camera[0], p + R @ imu_in_camera[1]
+
+
+def _imu_sample(t: float, imu_in_camera: tuple[np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """Gyro and accelerometer readings of an IMU at a pose fixed in the camera frame, by central differences."""
+    h = 1e-3
+    R, p = _imu_in_board(t, imu_in_camera)
+    R_next, p_next = _imu_in_board(t + h, imu_in_camera)
+    R_prev, p_prev = _imu_in_board(t - h, imu_in_camera)
     skew = R.T @ (R_next - R_prev) / (2 * h)
     gyro = np.array([skew[2, 1], skew[0, 2], skew[1, 0]])
     accel = R.T @ ((p_next - 2 * p + p_prev) / h**2 + MOTION_GRAVITY)
     return gyro, accel
 
 
-@pytest.fixture(scope='module')
-def motion_bag(tmp_path_factory) -> Path:
+IMU_AT_CAMERA = (np.eye(3), np.zeros(3))
+
+
+def _write_motion_bag(path: Path, imu_in_camera: tuple[np.ndarray, np.ndarray] = IMU_AT_CAMERA,
+                      image_late_ns: int = 0, imu_skip: int = 0, frame_hz: int = MOTION_FRAME_HZ,
+                      imu_noise: float = 1.0, imu_gap: range = range(0)) -> Path:
     """One camera moving smoothly in front of the board, with the IMU readings that motion gives.
 
     The motion capture topic holds the camera's own pose in the board frame at every fifth IMU stamp, one of
-    them with a quaternion of zeros.
+    them with a quaternion of zeros. image_late_ns is added to every image stamp, so the time offset to find is
+    its negative. The first imu_skip IMU samples are left out, so the images start before the IMU, and so are
+    the samples whose index is in imu_gap. imu_noise scales the noise of the readings.
     """
     rosbag2_py = pytest.importorskip('rosbag2_py')
     from rclpy.serialization import serialize_message
     from geometry_msgs.msg import TransformStamped
     from sensor_msgs.msg import Image, Imu
 
-    path = tmp_path_factory.mktemp('motion') / 'cam_imu'
     writer = rosbag2_py.SequentialWriter()
     writer.open(rosbag2_py.StorageOptions(uri=str(path), storage_id='mcap'), rosbag2_py.ConverterOptions('', ''))
     for i, (name, msg_type) in enumerate(((BAG_TOPICS[0], 'sensor_msgs/msg/Image'),
@@ -2235,19 +2245,21 @@ def motion_bag(tmp_path_factory) -> Path:
     tex = _board_texture()
     noise = np.random.default_rng(3)
     start_ns = s2e.FIRST_TIMESTAMP_NS
-    frame_every = MOTION_IMU_HZ // MOTION_FRAME_HZ
+    frame_every = MOTION_IMU_HZ // frame_hz
     frames_written = 0
     for k in range(int(MOTION_SECONDS * MOTION_IMU_HZ)):
         t = k / MOTION_IMU_HZ
         t_ns = start_ns + k * (10**9 // MOTION_IMU_HZ)
-        gyro, accel = _imu_sample(t)
+        gyro, accel = _imu_sample(t, imu_in_camera)
         # Sensor noise: without it the solver's increment test fires and the cost test is never needed.
-        gyro, accel = gyro + noise.normal(0, 0.003, 3), accel + noise.normal(0, 0.05, 3)
+        gyro = gyro + noise.normal(0, 0.003 * imu_noise, 3)
+        accel = accel + noise.normal(0, 0.05 * imu_noise, 3)
         imu = Imu()
         imu.header.stamp.sec, imu.header.stamp.nanosec = divmod(t_ns, 10**9)
         imu.angular_velocity.x, imu.angular_velocity.y, imu.angular_velocity.z = (float(v) for v in gyro)
         imu.linear_acceleration.x, imu.linear_acceleration.y, imu.linear_acceleration.z = (float(v) for v in accel)
-        writer.write(BAG_IMU_TOPIC, serialize_message(imu), t_ns)
+        if k >= imu_skip and k not in imu_gap:
+            writer.write(BAG_IMU_TOPIC, serialize_message(imu), t_ns)
         if k % 5 == 0:
             R, p = _camera_in_board(t)
             rvec = cv2.Rodrigues(R)[0].ravel()
@@ -2266,15 +2278,33 @@ def motion_bag(tmp_path_factory) -> Path:
         img = _render(tex, *_motion_pose(t)) if k % frame_every == 0 else None
         if img is not None:
             msg = Image()
-            msg.header.stamp = imu.header.stamp
+            msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(t_ns + image_late_ns, 10**9)
             msg.height, msg.width = img.shape
             msg.encoding, msg.step = 'mono8', img.shape[1]
             msg.data = img.tobytes()
-            writer.write(BAG_TOPICS[0], serialize_message(msg), t_ns)
+            writer.write(BAG_TOPICS[0], serialize_message(msg), t_ns + image_late_ns)
             frames_written += 1
     del writer
     assert frames_written >= 100, f'only {frames_written} frames fit in the image'
     return path
+
+
+@pytest.fixture(scope='module')
+def motion_bag(tmp_path_factory) -> Path:
+    return _write_motion_bag(tmp_path_factory.mktemp('motion') / 'cam_imu')
+
+
+# As on the OAK rig: the IMU sits 4 to 5 cm from the camera, the images come at 20 Hz and the first one more than
+# 50 ms before the first IMU sample. The second image then falls before the IMU too, which is what stalled the
+# solve; at 10 Hz none does. 3.3 ms is off the 10 ms spline knots.
+IMAGE_LATE_NS = 3_300_000
+IMU_IN_CAMERA = (_rot(0.05, -0.04, 1.5), np.array([0.052, 0.011, -0.042]))
+
+
+def _late_image_bag(path: Path, imu_noise: float, imu_gap: range = range(0)) -> Path:
+    """The images start 56.7 ms before the IMU, and each is stamped 3.3 ms late."""
+    return _write_motion_bag(path, IMU_IN_CAMERA, IMAGE_LATE_NS, imu_skip=12, frame_hz=20, imu_noise=imu_noise,
+                             imu_gap=imu_gap)
 
 
 IMU_SOLVE = ('load_dataset', 'detect_corners', 'init_cam_poses', 'init_cam_imu', 'init_opt', 'optimize', 'save_calib')
@@ -2292,6 +2322,99 @@ def test_imu_stage_solves_a_moving_camera_and_reports_convergence(tmp_path: Path
     pose = json.loads((result / 'calibration.json').read_text())['value0']['T_imu_cam'][0]
     assert max(abs(pose[k]) for k in ('px', 'py', 'pz')) < 0.01, pose
     assert max(abs(pose[k]) for k in ('qx', 'qy', 'qz')) < 0.01, pose
+
+
+def _corner_counts(proc: subprocess.CompletedProcess[str]) -> set[str]:
+    return set(re.findall(r'num[ _]points (\d+)', proc.stdout))
+
+
+def _camera_stage(bag_path: Path, tmp_path: Path, offset_ns: int) -> tuple[Path, Path]:
+    """Camera stage of a one-camera bag, then offset_ns written into its calibration.json."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(bag_path, result, grid, ['pinhole']).returncode == 0
+    calib = json.loads((result / 'calibration.json').read_text())
+    calib['value0']['cam_time_offset_ns'] = offset_ns
+    (result / 'calibration.json').write_text(json.dumps(calib))
+    return grid, result
+
+
+def test_imu_stage_converges_when_images_start_before_the_imu(tmp_path: Path) -> None:
+    """The first spline knots had no IMU data, and the true offset moved the first frame off the spline."""
+    late = _late_image_bag(tmp_path / 'late', imu_noise=1.0)   # at a tenth of the noise it did not stall
+    grid, result = _camera_stage(late, tmp_path, -IMAGE_LATE_NS)
+    proc = _run_imu_gui(late, result, grid, IMU_SOLVE, extra=('--no-opt-cam-time-offset',))
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert len(_corner_counts(proc)) == 1, f'frames left the spline during the solve: {_corner_counts(proc)}'
+    assert 'Solving again' not in proc.stdout
+    assert json.loads((result / 'calibration.json').read_text())['value0']['cam_time_offset_ns'] == -IMAGE_LATE_NS
+
+
+def test_imu_stage_recovers_the_time_offset_and_the_extrinsic(tmp_path: Path) -> None:
+    """H-I2: from an offset of 0 and a translation of zero, to 0.5 ms, 2 mm and 0.1 deg, with the default options.
+
+    At the full IMU noise 12 s of this motion cannot place the IMU to 2 mm, whatever the solver: three seeds gave 3 to
+    18 mm, against 0.9 to 1.9 mm at a tenth of it.
+    """
+    late = _late_image_bag(tmp_path / 'late', imu_noise=0.1)
+    grid, result = _camera_stage(late, tmp_path, 0)
+    proc = _run_imu_gui(late, result, grid, IMU_SOLVE)
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert proc.stdout.count('Optimization Converged !!') == 2
+    assert proc.stdout.count('Solving again with the camera time offset free') == 1
+    assert len(_corner_counts(proc)) == 1, f'frames left the spline during the solve: {_corner_counts(proc)}'
+    value = json.loads((result / 'calibration.json').read_text())['value0']
+    assert abs(value['cam_time_offset_ns'] + IMAGE_LATE_NS) < 500_000, value['cam_time_offset_ns']
+
+    pose = value['T_imu_cam'][0]
+    axis = np.array([pose['qx'], pose['qy'], pose['qz']])
+    half = np.arctan2(np.linalg.norm(axis), pose['qw'])
+    R_imu_cam = cv2.Rodrigues(axis / np.linalg.norm(axis) * 2 * half)[0]
+    imu_in_camera = -R_imu_cam.T @ np.array([pose['px'], pose['py'], pose['pz']])
+    error_mm = np.linalg.norm(imu_in_camera - IMU_IN_CAMERA[1]) * 1e3
+    error_deg = np.degrees(np.linalg.norm(cv2.Rodrigues(R_imu_cam @ IMU_IN_CAMERA[0])[0]))
+    assert error_mm < 2 and error_deg < 0.1, (error_mm, error_deg)
+
+
+def test_imu_stage_stall_with_the_offset_free_is_not_saved(tmp_path: Path) -> None:
+    """The stop rule for a settled answer must not take a stall for one: there the answer does not move either.
+
+    An IMU gap of 0.3 s in the middle leaves spline knots without IMU data. The first pass converges, and with the
+    offset free the solver then rejects its steps.
+    """
+    gap = range(5 * MOTION_IMU_HZ, 5 * MOTION_IMU_HZ + 60)
+    late = _late_image_bag(tmp_path / 'late', imu_noise=1.0, imu_gap=gap)
+    grid, result = _camera_stage(late, tmp_path, 0)
+    before = (result / 'calibration.json').read_bytes()
+    proc = _run_imu_gui(late, result, grid, IMU_SOLVE)
+    assert proc.returncode == 2, proc.stdout[-3000:] + proc.stderr[-3000:]
+    fixed, free = proc.stdout.split('Solving again with the camera time offset free')
+    assert fixed.count('Optimization Converged !!') == 1
+    assert free.count('[REJECTED]') > 1000, 'the solve no longer stalls, so this test proves nothing'
+    assert 'Optimization settled' not in free and 'Saved calibration' not in free
+    assert (result / 'calibration.json').read_bytes() == before
+
+
+def test_imu_stage_refuses_a_recording_without_frames_in_the_imu_time(tmp_path: Path, bag: Path, frames) -> None:
+    """Frames the IMU data does not cover are left out, and a solve without any frame is refused."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1]).returncode == 0
+    later = s2e.FIRST_TIMESTAMP_NS + 60 * 10**9
+    apart = _write_bag(tmp_path / 'apart', frames, imu=False, extra_imu_ns=tuple(later + k * 10**7 for k in range(50)))
+    press = ('load_dataset', 'detect_corners', 'init_cam_poses', 'init_opt')
+    proc = _run_imu_gui(apart, result, grid, press, BAG_TOPICS[:1])
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert f'none of the {len(frames)} frames lies inside' in proc.stderr, proc.stderr[-2000:]
+    assert 'Initialized optimization' not in proc.stdout
+
+
+def test_imu_stage_time_offset_option_needs_optimize(tmp_path: Path) -> None:
+    """Without a scripted optimize the option would do nothing and say nothing."""
+    grid = _aprilgrid(tmp_path)
+    proc = _run_imu_gui(tmp_path / 'absent', tmp_path / 'result', grid, ('load_dataset',),
+                        extra=('--opt-cam-time-offset',))
+    assert proc.returncode == 1 and '--opt-cam-time-offset needs optimize' in proc.stderr, proc.stderr[-2000:]
 
 
 def test_imu_stage_mocap_calibration_is_found_and_saved(tmp_path: Path, motion_bag: Path) -> None:

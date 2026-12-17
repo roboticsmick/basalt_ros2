@@ -80,6 +80,20 @@ double usableImuRateHz(VioDataset &dataset, const char *action) {
   return rate;
 }
 
+/// @brief Times of the first and last IMU sample.
+/// @param dataset a dataset usableImuRateHz() accepts.
+std::pair<int64_t, int64_t> imuTimeRange(VioDataset &dataset) {
+  int64_t first_ns = std::numeric_limits<int64_t>::max();
+  int64_t last_ns = std::numeric_limits<int64_t>::min();
+  const auto cover = [&first_ns, &last_ns](int64_t t_ns) {
+    first_ns = std::min(first_ns, t_ns);
+    last_ns = std::max(last_ns, t_ns);
+  };
+  for (const auto &a : dataset.get_accel_data()) cover(a.timestamp_ns);
+  for (const auto &g : dataset.get_gyro_data()) cover(g.timestamp_ns);
+  return {first_ns, last_ns};
+}
+
 /// @brief Gyro reading nearest in time, the first sample left out.
 /// @param gyro at least two samples.
 /// @param t_ns time to look up.
@@ -247,11 +261,43 @@ int CamImuCalib::optimizeToConvergence() {
               << std::endl;
     return 1;
   }
+  if (!free_time_offset_) return iterateUntilConverged(false);
+
+  // The box of the window is put back as it was once both passes are done.
+  const bool ticked = opt_cam_time_offset;
+  opt_cam_time_offset = false;
+  int code = iterateUntilConverged(false);
+  if (code == 0) {
+    std::cout << "Solving again with the camera time offset free" << std::endl;
+    opt_cam_time_offset = true;
+    code = iterateUntilConverged(true);
+  }
+  opt_cam_time_offset = ticked;
+  return code;
+}
+
+int CamImuCalib::iterateUntilConverged(bool stop_when_settled) {
+  SettledAnswer settled;
   for (int i = 0; i < MAX_OPT_ITERATIONS; i++) {
     std::map<std::string, double> stats;
     if (optimizeWithParam(true, &stats)) return 0;
     const auto cost = stats.find("energy_error");
     if (cost == stats.end() || !std::isfinite(cost->second)) return 1;
+    // WHY: with the offset free the cost of a real recording kept falling by
+    // about 1e-7 of it a step, over the solver's limit of 1e-9, long after
+    // the answer had settled, so optimize ended "not converged".
+    if (stop_when_settled &&
+        settled.add(calib_opt->lastStepAccepted(), cost->second,
+                    calib_opt->getCamTimeOffsetNs(), calib_opt->calib->T_i_c)) {
+      std::cout << "Optimization settled: over " << SettledAnswer::STEPS
+                << " accepted steps the cost fell by under "
+                << SettledAnswer::COST_DROP_LIMIT
+                << " of it, the time offset moved under "
+                << 1e-6 * SettledAnswer::OFFSET_LIMIT_NS
+                << " ms and the camera positions under "
+                << 1e3 * SettledAnswer::POSITION_LIMIT_M << " mm" << std::endl;
+      return 0;
+    }
   }
   std::cerr << "WARNING: optimize did not converge in " << MAX_OPT_ITERATIONS
             << " iterations" << std::endl;
@@ -552,13 +598,30 @@ void CamImuCalib::initCamImuTransform() {
   action_ok_ = true;
 }
 
-bool CamImuCalib::initialPoses(Eigen::aligned_vector<PoseData> &poses,
+std::set<int64_t> CamImuCalib::framesInsideImuTime(int64_t first_imu_ns,
+                                                   int64_t last_imu_ns) const {
+  const int64_t offset_ns = calib_opt->getCamTimeOffsetNs();
+  std::set<int64_t> frames;
+  for (const int64_t t_ns : vio_dataset->get_image_timestamps()) {
+    const int64_t after_first = t_ns - first_imu_ns - IMU_COVER_MARGIN_NS;
+    const int64_t before_last = last_imu_ns - t_ns - IMU_COVER_MARGIN_NS;
+    // The pose residuals use the image time without the offset.
+    if (after_first >= 0 && before_last >= 0 && offset_ns >= -after_first &&
+        offset_ns <= before_last) {
+      frames.insert(t_ns);
+    }
+  }
+  return frames;
+}
+
+bool CamImuCalib::initialPoses(const std::set<int64_t> &frames,
+                               Eigen::aligned_vector<PoseData> &poses,
                                Eigen::Vector3d &g_a_init) const {
   constexpr int64_t MAX_ACCEL_DT_NS = 3000000;
   poses.clear();
   bool g_initialized = false;
 
-  for (const int64_t timestamp_ns : vio_dataset->get_image_timestamps()) {
+  for (const int64_t timestamp_ns : frames) {
     const auto cp_it = calib_init_poses.find(TimeCamId(timestamp_ns, 0));
     // WHY: a failed or weak pose init is stored with a low num_inliers and
     // an identity or poor pose. Only presence was checked, so it entered the
@@ -607,9 +670,39 @@ void CamImuCalib::initOptimization() {
   // span were checked. A refused second init_opt left the spline of the first
   // beside the new measurements, and optimize and save_calib went on with
   // the mix. Everything that can fail comes first.
+  const auto [first_imu_ns, last_imu_ns] = imuTimeRange(*vio_dataset);
+  if (calib_opt->knotsNeeded(first_imu_ns, last_imu_ns) >
+      calib_opt->MAX_KNOTS) {
+    std::cerr << "ERROR: the IMU timestamps span "
+              << 1e-9 * static_cast<double>(last_imu_ns - first_imu_ns)
+              << " s, too long for the spline; a message may have a wrong "
+                 "timestamp. Optimisation not set up"
+              << std::endl;
+    return;
+  }
+
+  // WHY: the spline also spanned images taken before the first IMU sample,
+  // where its knots had no IMU data. Once a negative time offset moved the
+  // first image off the spline, the last of those knots was held by one image
+  // with a weight near zero. Steps threw that knot far away and were rejected,
+  // so optimize stalled until its iteration limit.
+  const std::set<int64_t> frames =
+      framesInsideImuTime(first_imu_ns, last_imu_ns);
+  const size_t num_frames = vio_dataset->get_image_timestamps().size();
+  if (frames.empty()) {
+    std::cerr << "ERROR: none of the " << num_frames
+              << " frames lies inside the time range of the IMU data; "
+                 "optimisation not set up"
+              << std::endl;
+    return;
+  }
+  std::cout << "Left out " << num_frames - frames.size() << " of " << num_frames
+            << " frames: less than " << 1e-6 * IMU_COVER_MARGIN_NS
+            << " ms inside the time range of the IMU data" << std::endl;
+
   Eigen::aligned_vector<PoseData> poses;
   Eigen::Vector3d g_a_init;
-  if (!initialPoses(poses, g_a_init)) {
+  if (!initialPoses(frames, poses, g_a_init)) {
     std::cerr << "ERROR: no frame has a usable initial pose, or gravity could "
                  "not be initialised; optimisation not set up"
               << std::endl;
@@ -618,30 +711,9 @@ void CamImuCalib::initOptimization() {
 
   std::set<uint64_t> invalid_timestamps;
   for (const auto &kv : calib_corners) {
-    if (kv.second.corner_ids.size() < MIN_CORNERS)
+    if (kv.second.corner_ids.size() < MIN_CORNERS ||
+        frames.count(kv.first.frame_id) == 0)
       invalid_timestamps.insert(kv.first.frame_id);
-  }
-
-  int64_t min_ns = std::numeric_limits<int64_t>::max();
-  int64_t max_ns = std::numeric_limits<int64_t>::min();
-  const auto cover = [&min_ns, &max_ns](int64_t t_ns) {
-    min_ns = std::min(min_ns, t_ns);
-    max_ns = std::max(max_ns, t_ns);
-  };
-  for (const auto &a : vio_dataset->get_accel_data()) cover(a.timestamp_ns);
-  for (const auto &g : vio_dataset->get_gyro_data()) cover(g.timestamp_ns);
-  for (const auto &pose : poses) cover(pose.timestamp_ns);
-  for (const auto &kv : calib_corners) {
-    if (invalid_timestamps.count(kv.first.frame_id) == 0)
-      cover(kv.first.frame_id);
-  }
-  if (calib_opt->knotsNeeded(min_ns, max_ns) > calib_opt->MAX_KNOTS) {
-    std::cerr << "ERROR: the image and IMU timestamps span "
-              << 1e-9 * static_cast<double>(max_ns - min_ns)
-              << " s, too long for the spline; a message may have a wrong "
-                 "timestamp. Optimisation not set up"
-              << std::endl;
-    return;
   }
 
   solved_ = false;
@@ -717,7 +789,7 @@ void CamImuCalib::initMocap() {
   }
   if (anchor == stamps.size()) {
     std::cerr << "ERROR: no Mocap pose in the second half of the recording "
-                 "lies inside the camera and IMU time range"
+                 "lies inside the time range of the IMU data"
               << std::endl;
     return;
   }

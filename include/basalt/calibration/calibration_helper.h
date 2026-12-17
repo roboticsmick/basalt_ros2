@@ -41,6 +41,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <tbb/concurrent_unordered_map.h>
 #include <algorithm>
+#include <cstdlib>
+#include <deque>
 #include <map>
 #include <set>
 #include <string>
@@ -334,6 +336,64 @@ inline CornerRejection selectRejectedCorners(
   }
   return out;
 }
+
+/// @brief Stop rule for a camera-IMU solve with the time offset free: the
+/// time offset and the camera positions have stopped moving, and the cost has
+/// almost stopped falling.
+class SettledAnswer {
+ public:
+  /// Last accepted steps that must stay within the limits. Rejected steps
+  /// between them are passed over.
+  static constexpr size_t STEPS = 10;
+  /// Time offset move that is too large, 0.001 ms.
+  static constexpr int64_t OFFSET_LIMIT_NS = 1000;
+  /// Camera position move that is too large, 0.01 mm.
+  static constexpr double POSITION_LIMIT_M = 1e-5;
+  /// Cost drop over the STEPS steps that is too large, as a fraction of it.
+  static constexpr double COST_DROP_LIMIT = 1e-5;
+
+  /// @brief Record the state after one solver step.
+  /// @param step_accepted false when the solver rejected the step.
+  /// @param cost cost after the step.
+  /// @param offset_ns camera time offset.
+  /// @param T_i_c camera poses in the IMU frame, as many on every call.
+  /// @return true when the last STEPS accepted steps stayed within the limits.
+  [[nodiscard]] bool add(bool step_accepted, double cost, int64_t offset_ns,
+                         const Eigen::aligned_vector<Sophus::SE3d>& T_i_c) {
+    // WHY: the answer of a stalled solve does not move either. Most of its
+    // steps are rejected, and while it accepts some its cost still falls, so
+    // without both tests a stall would be reported as converged.
+    if (!step_accepted) return false;
+
+    State now;
+    now.cost = cost;
+    now.offset_ns = offset_ns;
+    for (const auto& T : T_i_c) now.positions.push_back(T.translation());
+    states_.push_back(now);
+    if (states_.size() > STEPS + 1) states_.pop_front();
+    if (states_.size() <= STEPS) return false;
+    if (!(states_.front().cost - cost < COST_DROP_LIMIT * cost)) return false;
+
+    return std::all_of(
+        states_.begin(), states_.end(), [&now](const State& past) {
+          BASALT_ASSERT(past.positions.size() == now.positions.size());
+          bool near = std::abs(past.offset_ns - now.offset_ns) < OFFSET_LIMIT_NS;
+          for (size_t i = 0; near && i < now.positions.size(); i++) {
+            near = (past.positions[i] - now.positions[i]).norm() <
+                   POSITION_LIMIT_M;
+          }
+          return near;
+        });
+  }
+
+ private:
+  struct State {
+    double cost = 0;
+    int64_t offset_ns = 0;
+    std::vector<Eigen::Vector3d> positions;
+  };
+  std::deque<State> states_;  //!< at most STEPS + 1, oldest first
+};
 
 /// @brief Outcome of runRejectPasses.
 struct RejectPassResult {
