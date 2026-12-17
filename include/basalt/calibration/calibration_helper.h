@@ -37,11 +37,13 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/calibration/aprilgrid.h>
 #include <basalt/io/dataset_io.h>
 #include <basalt/utils/common_types.h>
+#include <basalt/utils/filesystem.h>
 #include <basalt/calibration/calibration.hpp>
 
 #include <tbb/concurrent_unordered_map.h>
 #include <algorithm>
 #include <cstdlib>
+#include <ctime>
 #include <deque>
 #include <map>
 #include <set>
@@ -185,13 +187,15 @@ inline constexpr const char* CALIB_TOPICS_FILE = "calibration_cam_topics.txt";
 [[nodiscard]] bool imageSizesMatch(VioDataset& dataset,
                                    const Calibration<double>& calib);
 
+/// File beside calibration.json that says how the camera step ended.
+inline constexpr const char* CAMERA_STATUS_FILE = "run_status.json";
+/// File beside calibration.json with the errors of each image, camera step.
+inline constexpr const char* REPORT_FILE = "per_image_reprojection.csv";
+/// File beside calibration.json that says how the camera-IMU step ended.
+inline constexpr const char* IMU_STATUS_FILE = "run_status_imu.json";
+
 /// @brief Write calibration.json, and calibration.yaml when given, into a
 /// folder.
-///
-/// Both files are complete before either is put in place, calibration.yaml
-/// first, so a failed write leaves the files of an earlier save. Without yaml,
-/// an older calibration.yaml is renamed to calibration.yaml.old, or .old2 and
-/// so on, and a read-only one refuses the save.
 /// @param folder folder path ending in a separator.
 /// @param calib calibration to save.
 /// @param yaml text of calibration.yaml (see calibToYaml); empty writes none.
@@ -200,10 +204,112 @@ inline constexpr const char* CALIB_TOPICS_FILE = "calibration_cam_topics.txt";
                                   const Calibration<double>& calib,
                                   const std::string& yaml = "");
 
+/// @brief Text with the characters a JSON string cannot hold escaped.
+[[nodiscard]] std::string jsonEscaped(const std::string& text);
+
+/// @brief Whether a finished step could be saved, before it is solved.
+/// @param result_folder the --result-path, ending in a separator.
+/// @return false, after printing an error, when a run folder cannot be made in
+/// it, or the folder or a result file that is already there cannot be written.
+[[nodiscard]] bool resultFolderIsWritable(const std::string& result_folder);
+
+/// @brief The folder that keeps one finished calibration step,
+/// runs/yyyymmddhhmmss_step/ in the result folder.
+///
+/// Use: create(), write the files of the step into path(), then finish(), or
+/// keep() to leave the result folder as it is. The folder has ".tmp" added to
+/// its name until every file is written and every copy can be made, so one
+/// without it is complete. It is removed with the object when it was not kept.
+/// Not for two programs that save into one result folder at the same time.
+class RunFolder {
+ public:
+  /// @brief Name a step; makes nothing until create().
+  /// @param result_folder the --result-path, ending in a separator.
+  /// @param step "camera" or "imu".
+  RunFolder(const std::string& result_folder, const std::string& step);
+  ~RunFolder();
+  RunFolder(const RunFolder&) = delete;
+  RunFolder& operator=(const RunFolder&) = delete;
+
+  /// @brief Make the unfinished folder.
+  /// @param now time for the name. When a run of that second or a later one
+  /// exists, the name is the number after the newest one, so names always
+  /// sort in the order the runs finished.
+  /// @return false after printing an error.
+  [[nodiscard]] bool create(std::time_t now);
+
+  /// @brief Folder to write the files into, ending in a separator. keep() and
+  /// finish() change it to the final name.
+  const std::string& path() const { return path_; }
+
+  /// @brief Keep the folder, without a copy in the result folder.
+  /// @return false after printing an error.
+  [[nodiscard]] bool keep();
+
+  /// @brief Keep the folder and copy its files into the result folder.
+  ///
+  /// Every copy is written in full before any older file is replaced. A
+  /// calibration.yaml of an older save is renamed to calibration.yaml.old, or
+  /// .old2 and so on, when this step has none; a read-only one refuses the
+  /// save.
+  /// @param replaced names to remove from the result folder, because they
+  /// describe the older calibration.json. They go even when this step has no
+  /// file of that name.
+  /// @return false after printing an error. Unless isKept(), the result folder
+  /// is then as it was.
+  [[nodiscard]] bool finish(const std::vector<std::string>& replaced);
+
+  /// @brief Whether the folder is complete and stays, also when a copy then
+  /// failed.
+  bool isKept() const { return kept_; }
+
+ private:
+  /// @brief Names of the files in path(), sorted. Empty after printing an
+  /// error when there is no calibration.json or the folder cannot be read.
+  std::vector<std::string> fileNames() const;
+
+  /// @brief Write every copy in full beside its target.
+  /// @return false after printing an error.
+  bool prepareCopies(const std::vector<std::string>& names,
+                     std::deque<PendingFile>& copies) const;
+
+  /// @brief Remove the files of finish()'s parameter.
+  /// @param names files of this step.
+  /// @return false after printing an error.
+  bool removeReplaced(const std::vector<std::string>& replaced,
+                      const std::vector<std::string>& names) const;
+
+  std::string result_folder_;
+  std::string step_;
+  std::string final_path_;  //!< path_ without ".tmp"
+  std::string path_;        //!< empty until create()
+  bool kept_ = false;
+};
+
+/// @brief Find the camera calibration a step should start from.
+///
+/// The calibration.json in the result folder decides. The result of a kept
+/// camera run gives that run, and the result of a camera-IMU run gives the
+/// camera run it started from. One that was edited, copied in, or saved by an
+/// older version is used itself.
+/// @param result_folder the --result-path, ending in a separator.
+/// @param[out] folder folder of the camera calibration, ending in a separator;
+/// the result folder when there is none.
+/// @return false, after printing an error, when runs/ cannot be read, or the
+/// file is a camera-IMU result whose camera run is gone.
+[[nodiscard]] bool cameraResultFolder(const std::string& result_folder,
+                                      std::string& folder);
+
 /// @brief Whether a calibration can be solved from or saved: at least one
 /// camera, one T_i_c per camera, finite intrinsics with fx and fy above 0, and
 /// finite extrinsics with unit quaternions.
 [[nodiscard]] bool calibIsUsable(const Calibration<double>& calib);
+
+/// @brief Whether a calibration is the result of a camera-IMU step.
+/// @param calib calibration that calibIsUsable.
+/// @return true when the first camera is not at the origin of the IMU frame,
+/// where the camera step puts it.
+[[nodiscard]] bool isCameraImuResult(const Calibration<double>& calib);
 
 /// @brief Drop cached corner sets that cannot belong to a dataset.
 /// @param[in,out] corners map loaded from a corner cache.

@@ -41,6 +41,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 #include <sstream>
 #include <system_error>
 
@@ -261,6 +262,9 @@ int CamImuCalib::optimizeToConvergence() {
               << std::endl;
     return 1;
   }
+  // Checked here as well as by save_calib: a scripted run that cannot save
+  // would lose the solve.
+  if (!resultFolderIsWritable(cache_path)) return 1;
   if (!free_time_offset_) return iterateUntilConverged(false);
 
   // The box of the window is put back as it was once both passes are done.
@@ -296,6 +300,7 @@ int CamImuCalib::iterateUntilConverged(bool stop_when_settled) {
                 << 1e-6 * SettledAnswer::OFFSET_LIMIT_NS
                 << " ms and the camera positions under "
                 << 1e3 * SettledAnswer::POSITION_LIMIT_M << " mm" << std::endl;
+      last_step_.converged = true;
       return 0;
     }
   }
@@ -861,10 +866,10 @@ VioDatasetPtr CamImuCalib::readDataset() const {
 }
 
 std::shared_ptr<SplineOptimization<5, double>> CamImuCalib::loadCalibFor(
-    size_t num_cams) const {
+    size_t num_cams, const std::string &folder) const {
   std::shared_ptr<SplineOptimization<5, double>> opt(
       new SplineOptimization<5, double>);
-  opt->loadCalib(cache_path);
+  opt->loadCalib(folder);
   // WHY: without calibration.json the noise values were written through a
   // null calibration.
   if (!opt->calibInitialized()) return nullptr;
@@ -874,7 +879,7 @@ std::shared_ptr<SplineOptimization<5, double>> CamImuCalib::loadCalibFor(
   if (opt->calib->intrinsics.size() != num_cams ||
       opt->calib->T_i_c.size() != num_cams) {
     std::cerr << "ERROR: dataset has " << num_cams << " camera(s) but "
-              << cache_path << "calibration.json has "
+              << folder << "calibration.json has "
               << opt->calib->intrinsics.size() << " intrinsics and "
               << opt->calib->T_i_c.size()
               << " extrinsics. Use --cam-topics to choose the cameras of a "
@@ -885,10 +890,21 @@ std::shared_ptr<SplineOptimization<5, double>> CamImuCalib::loadCalibFor(
   // WHY: a hand-edited or merged file with a NaN or a quaternion that is not a
   // unit one was used as it was.
   if (!calibIsUsable(*opt->calib)) {
-    std::cerr << "ERROR: " << cache_path
+    std::cerr << "ERROR: " << folder
               << "calibration.json has intrinsics or extrinsics that are not "
                  "finite, a focal length of 0 or less, or a quaternion that is "
                  "not a unit one"
+              << std::endl;
+    return nullptr;
+  }
+  // WHY: a result folder from before runs/ holds the camera-IMU result in
+  // place of the camera one. Solving again started from that answer and its
+  // time offset, and would now keep it under the name of a camera run.
+  if (isCameraImuResult(*opt->calib)) {
+    std::cerr << "ERROR: " << folder
+              << "calibration.json is already a camera-IMU result. To keep "
+                 "it, run the camera calibration and then this step in a new "
+                 "--result-path."
               << std::endl;
     return nullptr;
   }
@@ -999,12 +1015,15 @@ void CamImuCalib::loadDataset() {
 
   const VioDatasetPtr dataset = readDataset();
   if (!dataset) return;
+  if (!cameraResultFolder(cache_path, camera_folder_)) return;
   const std::shared_ptr<SplineOptimization<5, double>> opt =
-      loadCalibFor(dataset->get_num_cams());
-  if (!opt || !calibTopicsMatch(cache_path, cam_topics_) ||
+      loadCalibFor(dataset->get_num_cams(), camera_folder_);
+  if (!opt || !calibTopicsMatch(camera_folder_, cam_topics_) ||
       !imageSizesMatch(*dataset, *opt->calib)) {
     return;
   }
+
+  if (!rememberStartFiles()) return;
 
   vio_dataset = dataset;
   // WHY: an offset as long as the recording moves every frame off the spline,
@@ -1013,7 +1032,7 @@ void CamImuCalib::loadDataset() {
   const int64_t offset_ns = opt->getCamTimeOffsetNs();
   const int64_t length_ns = stamps.back() - stamps.front();
   if (offset_ns != 0 && (offset_ns <= -length_ns || offset_ns >= length_ns)) {
-    std::cerr << "ERROR: " << cache_path
+    std::cerr << "ERROR: " << camera_folder_
               << "calibration.json has a camera time offset of " << offset_ns
               << " ns, longer than the recording (" << length_ns << " ns)"
               << std::endl;
@@ -1075,6 +1094,8 @@ bool CamImuCalib::optimizeWithParam(bool print_info,
 
     auto finish = std::chrono::high_resolution_clock::now();
     solved_ = std::isfinite(error);
+    last_step_ = {converged, num_points,
+                  num_points > 0 ? reprojection_error / num_points : 0};
     if (!solved_) opt_until_convg = false;
 
     if (stats) {
@@ -1185,17 +1206,81 @@ void CamImuCalib::saveCalib() {
               << std::endl;
     return;
   }
-  if (!saveCalibFiles(cache_path, *calib_opt->calib,
-                      save_yaml_ ? calibToYaml(*calib_opt->calib) : "")) {
+  if (!keepStartCalibration()) return;
+  RunFolder run(cache_path, "imu");
+  if (!run.create(std::time(nullptr)) ||
+      !saveCalibFiles(run.path(), *calib_opt->calib,
+                      save_yaml_ ? calibToYaml(*calib_opt->calib) : "") ||
+      !replaceFile(run.path() + IMU_STATUS_FILE, [this](std::ofstream &os) {
+        os << runStatusJson();
+      })) {
     return;
   }
-  std::cout << "Saved calibration in " << cache_path << "calibration.json"
-            << std::endl;
-  if (save_yaml_) {
-    std::cout << "Saved calibration in " << cache_path << "calibration.yaml"
-              << std::endl;
+  // NOTE: run_status.json stays in the result folder; it describes the camera
+  // step, which this one does not replace.
+  action_ok_ = run.finish({IMU_STATUS_FILE});
+}
+
+bool CamImuCalib::rememberStartFiles() {
+  start_files_.clear();
+  if (camera_folder_ != cache_path) return true;
+  for (const char *name : {"calibration.json", CALIB_TOPICS_FILE}) {
+    const std::string path = cache_path + name;
+    std::error_code ec;
+    // An empty topic record counts as none, as in calibTopicsMatch.
+    if (!fs::exists(path, ec) || fs::file_size(path, ec) == 0) continue;
+    if (!readWholeFile(path, start_files_[name])) {
+      std::cerr << "ERROR: cannot read " << path << std::endl;
+      return false;
+    }
   }
-  action_ok_ = true;
+  return true;
+}
+
+bool CamImuCalib::keepStartCalibration() {
+  if (camera_folder_ != cache_path) return true;
+  // WHY: a calibration.json that was edited or copied in by hand was replaced
+  // by the first save, and the next load went back to an older camera run
+  // without an error.
+  RunFolder run(cache_path, "camera");
+  if (!run.create(std::time(nullptr))) return false;
+  for (const auto &file : start_files_) {
+    if (!replaceFile(run.path() + file.first, [&file](std::ofstream &os) {
+          os << file.second;
+        })) {
+      return false;
+    }
+  }
+  if (!run.keep()) return false;
+  camera_folder_ = run.path();
+  std::cout << "The camera calibration this step started from is kept in "
+            << camera_folder_ << std::endl;
+  return true;
+}
+
+std::string CamImuCalib::runStatusJson() const {
+  BASALT_ASSERT(calib_opt && calib_opt->initialized());
+  BASALT_ASSERT(!camera_folder_.empty());
+  const auto absolute = [](const std::string &path) {
+    std::error_code ec;
+    return jsonEscaped(fs::weakly_canonical(path, ec).string());
+  };
+  // JSON has no NaN. std::to_string writes 6 decimals.
+  const auto number = [](double value) {
+    return std::isfinite(value) ? std::to_string(value) : "null";
+  };
+  std::ostringstream os;
+  os << "{\n  \"converged\": "
+     << (last_step_.converged ? "true" : "false")
+     << ",\n  \"dataset_path\": \"" << absolute(dataset_path)
+     << "\",\n  \"camera_calibration\": \""
+     << absolute(camera_folder_ + "calibration.json")
+     << "\",\n  \"corners\": " << last_step_.num_points
+     << ",\n  \"mean_px\": " << number(last_step_.mean_px)
+     << ",\n  \"gravity_m_s2\": " << number(calib_opt->getG().norm())
+     << ",\n  \"cam_time_offset_ns\": " << calib_opt->getCamTimeOffsetNs()
+     << "\n}\n";
+  return os.str();
 }
 
 void CamImuCalib::saveMocapCalib() {

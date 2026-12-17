@@ -91,8 +91,7 @@ class CamCalib {
    * cache has no dataset stamp is refused.
    *
    * @return the runHeadless exit code, 0, 1 or 2; also 1 when the cache has
-   * no stamp, when a stage throws, or when the saved calibration cannot be
-   * read back after a held-out fit. When a stage throws, the corners and
+   * no stamp or when a stage throws. When a stage throws, the corners and
    * initial poses are dropped; detect_corners and init_cam_poses make them
    * again.
    */
@@ -230,9 +229,8 @@ class CamCalib {
    * Loads the dataset, detects corners (unless cached), initialises
    * intrinsics, poses and extrinsics, optimises until converged or
    * max_iterations is reached, saves the calibration and writes
-   * per_image_reprojection.csv to the result path. run_status.json of an
-   * earlier run is removed first; its other files stay until this run has a
-   * calibration to save.
+   * per_image_reprojection.csv and run_status.json, in a RunFolder and as
+   * copies in the result path. The files of an earlier run stay until then.
    *
    * @param max_iterations Upper bound on optimiser iterations, > 0.
    * @return 0 on a converged calibration, 1 on a failed stage,
@@ -255,26 +253,40 @@ class CamCalib {
   bool writeReprojectionReport(const std::string &path);
 
  private:
-  /// @brief Every stage of runHeadless, without its handling of old files.
+  /// @brief Every stage of runHeadless, without its message about old files.
   /// @param max_iterations as for runHeadless.
-  /// @param[out] saved set to true once calibration.json is written.
+  /// @param[out] saved set to true once the result is kept.
   /// @return the runHeadless exit code.
   int runStages(int max_iterations, bool &saved);
 
-  /// @brief Write calibration.json, and calibration.yaml when asked, into the
-  /// result folder. A failed write leaves the files that were there. The topic
-  /// record is written by recordCamTopics.
+  /// @brief Last stage of runStages: score the held-out frames and save.
+  /// @param max_iterations as for runHeadless.
+  /// @param converged whether the solve converged.
+  /// @param used_frames frames in the solve, per camera.
+  /// @param[out] saved as for runStages.
+  /// @return the runHeadless exit code.
+  int saveRun(int max_iterations, bool converged,
+              const std::vector<size_t> &used_frames, bool &saved);
+
+  /// @brief Content of run_status.json; the parameters are members of it.
+  std::string runStatusJson(int exit_code, bool converged,
+                            bool holdout_converged,
+                            const std::vector<size_t> &used_frames) const;
+
+  /// @brief Write calibration.json, and calibration.yaml when asked.
+  /// @param folder folder of an unfinished run, ending in a separator.
   /// @return false, after printing an error, when nothing was saved.
-  [[nodiscard]] bool saveCalib();
+  [[nodiscard]] bool saveCalib(const std::string &folder) const;
 
-  /// @brief Write the --cam-topics of a saved calibration to
-  /// CALIB_TOPICS_FILE, or remove an older one when there are none.
-  /// @return false, after printing an error, when a wrong record is left.
-  [[nodiscard]] bool recordCamTopics() const;
+  /// @brief Write the --cam-topics in use to CALIB_TOPICS_FILE; nothing when
+  /// there are none.
+  /// @param folder folder of an unfinished run, ending in a separator.
+  /// @return false after printing an error.
+  [[nodiscard]] bool recordCamTopics(const std::string &folder) const;
 
-  /// @brief Load calibration.json of the result path into a new solver. A file
-  /// that does not fit the dataset, or was made with other --cam-topics, is
-  /// left out with a warning.
+  /// @brief Load the calibration of cameraResultFolder into a new solver. A
+  /// file that does not fit the dataset, or was made with other --cam-topics,
+  /// is left out with a warning.
   void loadSavedCalib();
 
   /// @brief Frame chosen on the slider, put back into its range first.
@@ -374,16 +386,11 @@ class CamCalib {
   int guiComputeVign();
 
   /// @brief Leave the GUI consistent with the files after runHeadless.
-  /// After exit code 1 the solver and the projections are dropped. When
-  /// reloadSavedCalib fails, the output files of the run are removed.
+  /// After exit code 1 the solver and the projections are dropped. After a
+  /// held-out fit the solver gets the saved calibration back.
   /// @param exit_code what runHeadless returned.
-  /// @return exit_code, or 1 when reloadSavedCalib fails.
+  /// @return exit_code.
   int finishRunAll(int exit_code);
-
-  /// @brief Replace the solver's calibration with the saved calibration.json
-  /// and recompute the projections. @return false when the file cannot be
-  /// opened or parsed, or its calibration is not usable.
-  bool reloadSavedCalib();
 
   /// @brief Body of the detection thread: detect, write the corner cache
   /// and the dataset stamp. Sets detect_failed_ instead of throwing; when
@@ -404,8 +411,7 @@ class CamCalib {
   bool detectedAnyCorner() const;
 
   /// @brief The save_calib button. @return 1 when the calibration is not
-  /// usable (calibIsUsable) or could not be written, or when a wrong topic
-  /// record is left beside it.
+  /// usable (calibIsUsable) or could not be written.
   int guiSaveCalib();
 
   /// @brief True when the result path has a corner or pose cache but no
@@ -447,6 +453,8 @@ class CamCalib {
   std::shared_ptr<std::thread> processing_thread;
 
   std::shared_ptr<PosesOptimization> calib_opt;
+  /// What saveRun saved, kept while the held-out fit changes the solver's own.
+  std::shared_ptr<Calibration<double>> saved_calib_;
 
   std::map<TimeCamId, ProjectedCornerData> reprojected_corners;
   std::map<TimeCamId, ProjectedCornerData> reprojected_vignette;

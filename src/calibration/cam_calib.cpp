@@ -48,7 +48,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <algorithm>
 #include <cmath>
-#include <iomanip>
+#include <ctime>
 #include <sstream>
 
 namespace basalt {
@@ -280,18 +280,33 @@ int CamCalib::guiSaveCalib() {
     std::cerr << "ERROR: no finite calibration to save" << std::endl;
     return 1;
   }
-  if (!saveCalib()) return 1;
+  RunFolder run(cache_path, "camera");
+  if (!run.create(std::time(nullptr)) || !saveCalib(run.path())) return 1;
   // WHY: a calibration without a record was recorded as made with the topics
   // in use. One made as left, right was then labelled right, left, and the IMU
   // stage refused the correct order.
+  if (!topics_unknown_ && !recordCamTopics(run.path())) return 1;
+  std::vector<std::string> replaced = {CALIB_TOPICS_FILE, IMU_STATUS_FILE};
+  // WHY: the status and report of a run_all stayed beside the calibration of a
+  // later solve, and export_mono_intrinsics.py took them for its own.
+  // After a camera-IMU step they belong to the camera run it started from.
+  std::string folder;
+  std::string saved;
+  std::string current;
+  if (!cameraResultFolder(cache_path, folder) ||
+      !readWholeFile(run.path() + "calibration.json", saved) ||
+      !readWholeFile(folder + "calibration.json", current) ||
+      saved != current) {
+    replaced.insert(replaced.end(), {REPORT_FILE, CAMERA_STATUS_FILE});
+  }
+  if (!run.finish(replaced)) return 1;
   if (topics_unknown_) {
     std::cout << "No " << CALIB_TOPICS_FILE
               << " written: the calibration was loaded without one. Press "
                  "init_cam_intr to start one from these images."
               << std::endl;
-    return 0;
   }
-  return recordCamTopics() ? 0 : 1;
+  return 0;
 }
 
 bool CamCalib::hasCalib() const {
@@ -385,23 +400,6 @@ int CamCalib::runAll() {
 }
 
 int CamCalib::finishRunAll(int exit_code) {
-  // WHY: the held-out pose fit runs after the save and, with more than one
-  // camera, also moves the extrinsics. save_calib then replaced the saved
-  // result with extrinsics fitted on the held-out frames. Put the saved
-  // calibration back. If that fails the files cannot be trusted either, and
-  // run_status.json would still report the run as good, so they are removed.
-  if (exit_code != 1 && holdout_every_ > 0 && !reloadSavedCalib()) {
-    std::cerr << "ERROR: cannot read back " << cache_path
-              << "calibration.json; the results of this run are removed"
-              << std::endl;
-    for (const char *name : {"calibration.json", "calibration.yaml",
-                             "per_image_reprojection.csv", "run_status.json",
-                             CALIB_TOPICS_FILE}) {
-      std::error_code ec;
-      (void)fs::remove(cache_path + name, ec);  // best effort, already failing
-    }
-    exit_code = 1;
-  }
   if (exit_code == 1) {
     // WHY: the half-built model of a failed run stayed in the solver, where
     // save_calib wrote it out and init_opt, with no calibration object yet,
@@ -411,27 +409,22 @@ int CamCalib::finishRunAll(int exit_code) {
     reprojected_vignette.clear();
     return exit_code;
   }
+  // WHY: the held-out pose fit runs after the result is written and, with
+  // more than one camera, also moves the extrinsics. save_calib then replaced
+  // the saved result with extrinsics fitted on the held-out frames.
+  if (holdout_every_ > 0) {
+    BASALT_ASSERT(calib_opt && saved_calib_);
+    calib_opt->calib = saved_calib_;
+    for (size_t i = 0; i < saved_calib_->intrinsics.size(); i++) {
+      // Cannot fail: i is a camera and the list is empty.
+      (void)calib_opt->setFixedIntrinsics(i, {});
+    }
+    calib_opt->init();
+    computeProjections();
+  }
+  saved_calib_.reset();
   BASALT_ASSERT(hasCalib());
   return exit_code;
-}
-
-bool CamCalib::reloadSavedCalib() {
-  BASALT_ASSERT(calib_opt);
-  // WHY: loadCalib keeps the model it has when the file cannot be opened or
-  // parsed, and that may not pass as a reload. A new calibration object is
-  // the only sign that the file was read.
-  const auto before = calib_opt->calib;
-  try {
-    calib_opt->loadCalib(cache_path);
-    if (calib_opt->calib == before) return false;
-    calib_opt->init();
-  } catch (const std::exception &e) {
-    std::cerr << "ERROR: " << e.what() << std::endl;
-    return false;
-  }
-  if (!calibIsUsable()) return false;
-  computeProjections();
-  return true;
 }
 
 bool CamCalib::manualSolveIsLocked() {
@@ -1538,25 +1531,40 @@ void CamCalib::loadSavedCalib() {
   BASALT_ASSERT(vio_dataset);
   topics_unknown_ = false;
   calib_opt.reset(new PosesOptimization);
-  calib_opt->loadCalib(cache_path);
+  std::string folder;
+  if (!cameraResultFolder(cache_path, folder)) {
+    std::cerr << "WARNING: no calibration is loaded; init_cam_intr starts one"
+              << std::endl;
+    return;
+  }
+  calib_opt->loadCalib(folder);
   if (!hasCalib()) return;
   // WHY: the camera count of the file was never compared with the dataset. A
   // one-camera file and a stereo bag read and wrote past the extrinsics.
   const Calibration<double> &calib = *calib_opt->calib;
   const size_t num_cams = vio_dataset->get_num_cams();
+  if (calibIsUsable() && isCameraImuResult(calib)) {
+    std::cerr << "WARNING: " << folder
+              << "calibration.json is a camera-IMU result; it is not loaded. "
+                 "To keep it, make the new camera calibration in another "
+                 "--result-path"
+              << std::endl;
+    calib_opt.reset(new PosesOptimization);
+    return;
+  }
   // WHY: the topics were not compared either. save_calib without a solve then
   // recorded the calibration of one camera as that of another, and the IMU
   // stage accepted it.
   if (calib.intrinsics.size() == num_cams && calib.T_i_c.size() == num_cams &&
       calib.resolution.size() == num_cams && calibIsUsable() &&
       imageSizesMatch(*vio_dataset, calib) &&
-      calibTopicsMatch(cache_path, cam_topics_)) {
+      calibTopicsMatch(folder, cam_topics_)) {
     std::error_code ec;
     topics_unknown_ =
-        !cam_topics_.empty() && !fs::exists(cache_path + CALIB_TOPICS_FILE, ec);
+        !cam_topics_.empty() && !fs::exists(folder + CALIB_TOPICS_FILE, ec);
     return;
   }
-  std::cerr << "WARNING: " << cache_path << "calibration.json has "
+  std::cerr << "WARNING: " << folder << "calibration.json has "
             << calib.intrinsics.size() << " intrinsics, " << calib.T_i_c.size()
             << " extrinsics and " << calib.resolution.size()
             << " image sizes for a dataset of " << num_cams
@@ -1661,43 +1669,20 @@ bool CamCalib::optimizeWithParam(bool print_info,
   return converged;
 }
 
-bool CamCalib::saveCalib() {
+bool CamCalib::saveCalib(const std::string &folder) const {
   if (!hasCalib()) return false;
   const Calibration<double> &calib = *calib_opt->calib;
-  if (!saveCalibFiles(cache_path, calib, save_yaml_ ? calibToYaml(calib) : "")) {
-    return false;
-  }
-  std::cout << "Saved calibration in " << cache_path << "calibration.json"
-            << std::endl;
-  if (save_yaml_) {
-    std::cout << "Saved calibration in " << cache_path << "calibration.yaml"
-              << std::endl;
-  }
-  return true;
+  return saveCalibFiles(folder, calib, save_yaml_ ? calibToYaml(calib) : "");
 }
 
-bool CamCalib::recordCamTopics() const {
+bool CamCalib::recordCamTopics(const std::string &folder) const {
   // WHY: calibration.json does not say which image topics it was made from,
   // and the dataset stamp says only who detected corners last. The IMU stage
   // reads this file to refuse the calibration of another camera.
-  const std::string path = cache_path + CALIB_TOPICS_FILE;
-  if (!cam_topics_.empty() &&
-      replaceFile(path, [this](std::ofstream &os) {
-        for (const std::string &topic : cam_topics_) os << topic << '\n';
-      })) {
-    return true;
-  }
-  // Without topics, or after a failed write, an older record would be wrong.
-  std::error_code ec;
-  (void)fs::remove(path, ec);
-  if (ec) {
-    std::cerr << "ERROR: cannot remove " << path << ": " << ec.message()
-              << ". It may list other topics than the calibration.json just "
-                 "saved; delete it."
-              << std::endl;
-    return false;
-  }
-  return true;
+  if (cam_topics_.empty()) return true;
+  return replaceFile(folder + CALIB_TOPICS_FILE, [this](std::ofstream &os) {
+    for (const std::string &topic : cam_topics_) os << topic << '\n';
+  });
 }
 
 void CamCalib::drawImageOverlay(pangolin::View &v, size_t cam_id) {
@@ -1953,34 +1938,6 @@ std::string errorStatsJson(std::vector<double> errors) {
      << ", \"mean_px\": " << sum / n << ", \"rms_px\": " << std::sqrt(sum_sq / n)
      << ", \"median_px\": " << median << ", \"p90_px\": " << p90 << "}";
   return os.str();
-}
-
-/// @brief Text with the characters a JSON string cannot hold escaped.
-std::string jsonEscaped(const std::string &text) {
-  std::ostringstream os;
-  for (const char c : text) {
-    const auto byte = static_cast<unsigned char>(c);
-    if (c == '"' || c == '\\') {
-      os << '\\' << c;
-    } else if (byte < 0x20) {
-      os << "\\u" << std::hex << std::setw(4) << std::setfill('0')
-         << static_cast<int>(byte) << std::dec;
-    } else {
-      os << c;
-    }
-  }
-  return os.str();
-}
-
-bool removeIfExists(const std::string &path) {
-  std::error_code ec;
-  fs::remove(path, ec);
-  if (ec) {
-    std::cerr << "ERROR: cannot remove " << path << ": " << ec.message()
-              << std::endl;
-    return false;
-  }
-  return true;
 }
 
 }  // namespace
@@ -2269,20 +2226,16 @@ bool CamCalib::rejectAndRefit(int max_iterations, bool &converged) {
 }
 
 int CamCalib::runHeadless(int max_iterations) {
-  // WHY: run_status.json says how the last run ended, so an older one goes
-  // first. calibration.json used to go with it, so a run refused for its
-  // dataset or cache destroyed the result in the folder. The other files now
-  // stay until this run has a result to replace them with.
-  if (!removeIfExists(cache_path + "run_status.json")) return 1;
-
   bool saved = false;
   const int exit_code = runStages(max_iterations, saved);
   std::error_code ec;
   if (exit_code == 1 && !saved &&
       fs::exists(cache_path + "calibration.json", ec)) {
-    std::cerr << "WARNING: this run failed; " << cache_path
-              << "calibration.json is from an earlier run and was kept"
-              << std::endl;
+    // WHY: run_status.json of the earlier run stays as well and still reads as
+    // a good run, so this has to be said.
+    std::cerr << "WARNING: this run failed; the calibration.json and "
+              << CAMERA_STATUS_FILE << " in " << cache_path
+              << " are from an earlier run and were kept" << std::endl;
   }
   return exit_code;
 }
@@ -2293,10 +2246,11 @@ int CamCalib::runStages(int max_iterations, bool &saved) {
 
   constexpr size_t MIN_FRAMES = 2;
 
-  const std::string report_path = cache_path + "per_image_reprojection.csv";
-  const std::string status_path = cache_path + "run_status.json";
   const std::string stamp_path =
       cache_path + cache_dataset_name + "_dataset_stamp.txt";
+
+  // Checked here as well as by the save, which comes after the whole solve.
+  if (!resultFolderIsWritable(cache_path)) return 1;
 
   // NOTE: the calibration.json of an earlier run is not read, so it cannot
   // become the starting point of this one.
@@ -2404,30 +2358,53 @@ int CamCalib::runStages(int max_iterations, bool &saved) {
     }
   }
 
+  return saveRun(max_iterations, converged, used_frames, saved);
+}
+
+int CamCalib::saveRun(int max_iterations, bool converged,
+                      const std::vector<size_t> &used_frames, bool &saved) {
+  BASALT_ASSERT(hasCalib());
+  BASALT_ASSERT(used_frames.size() == calib_opt->calib->intrinsics.size());
+  RunFolder run(cache_path, "camera");
+  if (!run.create(std::time(nullptr))) return 1;
+
   computeProjections();
-  if (!saveCalib()) return 1;
-  // WHY: a topic record that could not be removed counted as a failed save, so
-  // the new calibration.json was reported as the one of an earlier run.
-  saved = true;
-  const bool recorded = recordCamTopics();
-  // The old report does not describe the calibration just saved.
-  if (!removeIfExists(report_path) || !recorded) return 1;
+  if (!saveCalib(run.path()) || !recordCamTopics(run.path())) return 1;
 
   // The saved calibration comes from the training frames only. The held-out
-  // pose fit below runs after the save, so it cannot change the result.
+  // pose fit below runs after it is written, so it cannot change the result.
   bool holdout_converged = true;
   if (holdout_every_ > 0) {
+    saved_calib_.reset(new Calibration<double>(*calib_opt->calib));
     holdout_converged = fitHoldoutPoses(max_iterations);
     computeProjections();
   }
-
-  if (!writeReprojectionReport(report_path)) return 1;
+  if (!writeReprojectionReport(run.path() + REPORT_FILE)) return 1;
 
   // Exit 2 also covers a rejected set that never settled.
   const bool settled = reject_px_at_800_ <= 0 || reject_stable_;
   const int exit_code = (converged && settled) ? 0 : 2;
+  const bool status_written = replaceFile(
+      run.path() + CAMERA_STATUS_FILE, [&](std::ofstream &os) {
+        os << runStatusJson(exit_code, converged, holdout_converged,
+                            used_frames);
+      });
+  if (!status_written) return 1;
+
+  const bool copied =
+      run.finish({CALIB_TOPICS_FILE, CAMERA_STATUS_FILE, IMU_STATUS_FILE});
+  saved = run.isKept();
+  if (!copied) return 1;
+  std::cout << "Per-image reprojection report: " << cache_path << REPORT_FILE
+            << std::endl;
+  return exit_code;
+}
+
+std::string CamCalib::runStatusJson(
+    int exit_code, bool converged, bool holdout_converged,
+    const std::vector<size_t> &used_frames) const {
   std::error_code ec;
-  std::ofstream os(status_path);
+  std::ostringstream os;
   os << "{\n  \"exit_code\": " << exit_code
      << ",\n  \"converged\": " << (converged ? "true" : "false")
      << ",\n  \"dataset_path\": \""
@@ -2448,12 +2425,7 @@ int CamCalib::runStages(int max_iterations, bool &saved) {
        << ",\n  \"holdout\": " << errorStatsJson(holdout_errors_px_);
   }
   os << "\n}\n";
-  os.close();
-  if (!os) {
-    std::cerr << "ERROR: cannot write " << status_path << std::endl;
-    return 1;
-  }
-  return exit_code;
+  return os.str();
 }
 
 std::string CamCalib::rejectStatusJson() const {
@@ -2627,7 +2599,6 @@ bool CamCalib::writeReprojectionReport(const std::string &path) {
     return false;
   }
 
-  std::cout << "Per-image reprojection report: " << path << std::endl;
   printCamTotals(cam_total, cam_frames);
   return true;
 }

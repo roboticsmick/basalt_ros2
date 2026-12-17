@@ -4,6 +4,25 @@ All notable changes to `basalt_ros2`. Format follows Added / Changed / Fixed, ne
 
 This file tracks shipped changes. Planning and review detail lives in `dev/notes/`.
 
+## 2026-12-18
+
+### Added
+
+- `basalt_calibrate` and `basalt_calibrate_imu` keep every finished step in `runs/<yyyymmddhhmmss>_camera/` or `runs/<yyyymmddhhmmss>_imu/` in the result folder and never overwrite it. The files directly in the result folder are copies of the newest finished step, under the same names as before. `RunFolder` in `basalt/calibration/calibration_helper.h` does this for both programs.
+- `basalt_calibrate_imu` writes `run_status_imu.json`: convergence, corners, mean error, gravity, camera time offset and the camera calibration it started from. A new camera result removes the copy in the result folder.
+
+### Changed
+
+- `basalt_calibrate_imu`: run again, `load_dataset` starts from the camera run the first camera-IMU step started from, not from its result, and refuses when that run was deleted. A `calibration.json` that was edited or copied into the result folder is still used, and `save_calib` keeps it as a camera run before it replaces it. One that is already a camera-IMU result, as in a result folder made before this change, is refused. `load_dataset` in the `basalt_calibrate` GUI does the same, so `save_calib` there puts the camera result back.
+- `basalt_calibrate --no-gui`, `run_all` and the scripted `optimize` of `basalt_calibrate_imu`: a result folder or file that cannot be written is refused before the solve, not after it.
+- `basalt_calibrate` and `basalt_calibrate_imu`: a result file that is a link into `runs/` is refused.
+- `basalt_calibrate --no-gui` and `run_all`: a run that fails leaves every file of the earlier result, `run_status.json` included, which was removed before. A failure after the solve, such as a topic record or report that cannot be written, now also keeps the earlier `calibration.json`.
+- `saveCalibFiles` writes into a folder only; the older `calibration.yaml` is moved aside by `RunFolder::finish`. `readWholeFile` in `basalt/utils/filesystem.h` reads a file and reports a read that stopped part way.
+
+### Fixed
+
+- `basalt_calibrate` GUI: `save_calib` after a new solve left the `run_status.json` and `per_image_reprojection.csv` of the earlier `run_all` in place, and `export_mono_intrinsics.py` accepted them for the new calibration. They are removed when the calibration differs.
+
 ## 2026-12-17
 
 ### Added

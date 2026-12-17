@@ -8,8 +8,10 @@
  * failure. Run by scripts/test_mono_euroc_calibrate.py.
  */
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -730,41 +732,211 @@ bool replacedFilesAreWholeOrOld() {
   return check(ok, "replaced_files_are_whole_or_old");
 }
 
+/// Save a calibration as a camera run. @return what finish() returned.
+bool saveRun(const std::string &folder, const basalt::Calibration<double> &calib,
+             const std::string &yaml = "") {
+  basalt::RunFolder run(folder, "camera");
+  return run.create(1000000000) && basalt::saveCalibFiles(run.path(), calib, yaml) &&
+         run.finish({});
+}
+
+/// Names in runs/ of a result folder, in order.
+std::vector<std::string> runNames(const std::string &folder) {
+  std::vector<std::string> names;
+  std::error_code ec;
+  for (const auto &entry : std::filesystem::directory_iterator(folder + "runs", ec)) {
+    names.push_back(entry.path().filename().string());
+  }
+  std::sort(names.begin(), names.end());
+  return names;
+}
+
 // H-G4j6: calibration.json and calibration.yaml change together or not at all.
 bool calibrationFilesAreSavedTogether() {
   namespace fs = std::filesystem;
   const TempFolder dir("calib_guards_save");
   basalt::PosesOptimization po;
   setPinhole(po);
-  bool ok = basalt::saveCalibFiles(dir.path(""), *po.calib, "first");
+  bool ok = saveRun(dir.path(""), *po.calib, "first");
   const std::string json = readFile(dir.path("calibration.json"));
   po.calib->intrinsics[0].setFromInit(Eigen::Vector4d(700, 700, 400, 300));
   for (const char *blocked : {"calibration.json.tmp", "calibration.yaml.tmp"}) {
     fs::create_symlink("/dev/full", dir.path(blocked));
-    ok = ok && !basalt::saveCalibFiles(dir.path(""), *po.calib, "second") &&
+    ok = ok && !saveRun(dir.path(""), *po.calib, "second") &&
          readFile(dir.path("calibration.json")) == json &&
          readFile(dir.path("calibration.yaml")) == "first";
   }
-  ok = ok && !json.empty() &&
-       basalt::saveCalibFiles(dir.path(""), *po.calib, "second") &&
+  // A refused save leaves no run folder, finished or not.
+  ok = ok && runNames(dir.path("")).size() == 1;
+  ok = ok && !json.empty() && saveRun(dir.path(""), *po.calib, "second") &&
        readFile(dir.path("calibration.json")) != json &&
        readFile(dir.path("calibration.yaml")) == "second";
   // A save without YAML moves the one of the older save away.
-  ok = ok && basalt::saveCalibFiles(dir.path(""), *po.calib) &&
+  ok = ok && saveRun(dir.path(""), *po.calib) &&
        !fs::exists(dir.path("calibration.yaml")) &&
        readFile(dir.path("calibration.yaml.old")) == "second";
   // The next one does not replace the first, and a read-only one is kept.
-  ok = ok && basalt::saveCalibFiles(dir.path(""), *po.calib, "third") &&
-       basalt::saveCalibFiles(dir.path(""), *po.calib) &&
+  ok = ok && saveRun(dir.path(""), *po.calib, "third") && saveRun(dir.path(""), *po.calib) &&
        readFile(dir.path("calibration.yaml.old")) == "second" &&
        readFile(dir.path("calibration.yaml.old2")) == "third" &&
-       basalt::saveCalibFiles(dir.path(""), *po.calib, "fourth");
+       saveRun(dir.path(""), *po.calib, "fourth");
   if (::geteuid() != 0) {   // root may write into a read-only file
     fs::permissions(dir.path("calibration.yaml"), fs::perms::owner_read);
-    ok = ok && !basalt::saveCalibFiles(dir.path(""), *po.calib) &&
+    ok = ok && !saveRun(dir.path(""), *po.calib) &&
          readFile(dir.path("calibration.yaml")) == "fourth";
   }
   return check(ok, "calibration_files_are_saved_together");
+}
+
+// H-G7o: run folders never share a name, sort in the order they finished, and
+// are only there when complete.
+bool runFoldersAreCompleteAndInOrder() {
+  namespace fs = std::filesystem;
+  const TempFolder dir("calib_guards_runs");
+  basalt::PosesOptimization po;
+  setPinhole(po);
+  constexpr std::time_t NOW = 1000000000;
+  const auto save = [&](const std::string &step, std::time_t now) {
+    basalt::RunFolder run(dir.path(""), step);
+    return run.create(now) && basalt::saveCalibFiles(run.path(), *po.calib) && run.finish({});
+  };
+  // Twice in one second, then with the clock set back an hour.
+  bool ok = save("camera", NOW) && save("imu", NOW) && save("camera", NOW - 3600);
+  const std::vector<std::string> names = runNames(dir.path(""));
+  ok = ok && names.size() == 3 && names[0].substr(14) == "_camera" &&
+       names[1].substr(14) == "_imu" && names[2].substr(14) == "_camera";
+  {
+    basalt::RunFolder unfinished(dir.path(""), "camera");
+    ok = ok && unfinished.create(NOW) && !unfinished.finish({}) && !unfinished.isKept() &&
+         unfinished.path().find("_camera.tmp/") != std::string::npos;
+  }
+  const std::string json = readFile(dir.path("calibration.json"));
+  {
+    basalt::RunFolder empty(dir.path(""), "camera");   // a file that could not be written in full
+    ok = ok && empty.create(NOW);
+    std::ofstream(empty.path() + "calibration.json");
+    ok = ok && !empty.finish({}) && !empty.isKept();
+  }
+  {
+    // A record that cannot be removed is found before anything changes.
+    fs::create_directories(dir.path("record/in_the_way"));
+    basalt::RunFolder blocked(dir.path(""), "camera");
+    std::ofstream(dir.path("topics.txt")) << "old";
+    ok = ok && blocked.create(NOW) && basalt::saveCalibFiles(blocked.path(), *po.calib) &&
+         !blocked.finish({"topics.txt", "record"}) && !blocked.isKept() &&
+         readFile(dir.path("topics.txt")) == "old";
+  }
+  ok = ok && runNames(dir.path("")) == names && readFile(dir.path("calibration.json")) == json;
+
+  // What describes the older calibration goes; a link is followed, not removed.
+  std::ofstream(dir.path("old_record.txt")) << "old";
+  std::ofstream(dir.path("shared.json")) << "old";
+  fs::create_symlink("shared.json", dir.path("status.json"));
+  basalt::RunFolder run(dir.path(""), "camera");
+  ok = ok && run.create(NOW) && basalt::saveCalibFiles(run.path(), *po.calib) &&
+       basalt::replaceFile(run.path() + "status.json", [](std::ofstream &os) { os << "new"; }) &&
+       run.finish({"old_record.txt", "status.json"}) && run.isKept() &&
+       !fs::exists(dir.path("old_record.txt")) && fs::is_symlink(dir.path("status.json")) &&
+       readFile(dir.path("shared.json")) == "new" &&
+       readFile(run.path() + "calibration.json") == readFile(dir.path("calibration.json"));
+
+  // A kept result is not changed through a link to it.
+  fs::remove(dir.path("calibration.json"));
+  fs::create_symlink(run.path() + "calibration.json", dir.path("calibration.json"));
+  ok = ok && !save("camera", NOW) && !basalt::resultFolderIsWritable(dir.path(""));
+  fs::remove(dir.path("calibration.json"));
+  fs::create_symlink(run.path() + "calibration.yaml", dir.path("calibration.yaml"));   // not there yet
+  ok = ok && !basalt::resultFolderIsWritable(dir.path(""));
+  fs::remove(dir.path("calibration.yaml"));
+  const std::vector<std::string> kept = runNames(dir.path(""));
+  ok = ok && basalt::resultFolderIsWritable(dir.path("")) && runNames(dir.path("")) == kept;
+
+  // A folder left by a killed program holds its number; one at the limit leaves none.
+  fs::create_directories(dir.path("runs/20990101000000_camera.tmp"));
+  ok = ok && save("imu", NOW) && fs::exists(dir.path("runs/20990101000001_imu"));
+  fs::create_directories(dir.path("runs/99999999999999_x"));
+  ok = ok && !save("imu", NOW) && !basalt::resultFolderIsWritable(dir.path(""));
+  return check(ok, "run_folders_are_complete_and_in_order");
+}
+
+// H-G7o: when a copy fails after the folder was kept, finish() says so and the folder stays.
+bool keptRunSurvivesAFailedCopy() {
+  namespace fs = std::filesystem;
+  const TempFolder dir("calib_guards_copy");
+  basalt::PosesOptimization po;
+  setPinhole(po);
+  bool ok = saveRun(dir.path(""), *po.calib, "first");
+  for (int i = 1; i < 1000; i++) {   // no name is left to move the older YAML to
+    std::ofstream(dir.path("calibration.yaml.old" + (i == 1 ? "" : std::to_string(i)))) << i;
+  }
+  basalt::RunFolder run(dir.path(""), "camera");
+  ok = ok && run.create(1000000000) && basalt::saveCalibFiles(run.path(), *po.calib) &&
+       !run.finish({}) && run.isKept() && fs::exists(run.path() + "calibration.json") &&
+       run.path().find(".tmp") == std::string::npos &&
+       readFile(dir.path("calibration.yaml.old999")) == "999" &&
+       readFile(dir.path("calibration.yaml")) == "first";
+  return check(ok, "kept_run_survives_a_failed_copy");
+}
+
+bool jsonTextIsEscaped() {
+  const bool ok = basalt::jsonEscaped("a\"b\\c\x1f\n/") == "a\\\"b\\\\c\\u001f\\u000a/" &&
+                  basalt::jsonEscaped("").empty();
+  return check(ok, "json_text_is_escaped");
+}
+
+// H-G7o: the camera-IMU step starts from the camera run, not from an earlier
+// camera-IMU result, and from a file that was put in the result folder by hand.
+bool cameraRunIsFound() {
+  namespace fs = std::filesystem;
+  const TempFolder dir("calib_guards_find");
+  const std::string root = dir.path("");
+  const auto save = [&root](const std::string &step, const std::string &text,
+                            const std::string &from = "") {
+    basalt::RunFolder run(root, step);
+    const auto put = [](const std::string &content) {
+      return [content](std::ofstream &os) { os << content; };
+    };
+    (void)(run.create(1000000000) && basalt::replaceFile(run.path() + "calibration.json", put(text)) &&
+           (from.empty() || basalt::replaceFile(run.path() + basalt::IMU_STATUS_FILE,
+                                                put("\"" + from + "calibration.json\""))) &&
+           run.finish({}));
+    return run.path();
+  };
+  const auto finds = [&root](const std::string &folder) {
+    std::string found;
+    return basalt::cameraResultFolder(root, found) && found == folder;
+  };
+  std::string ignored;
+
+  bool ok = finds(root);   // nothing there
+  std::ofstream(root + "calibration.json") << "older version";
+  ok = ok && finds(root);
+  const std::string first = save("camera", "camera 1");
+  const std::string second = save("camera", "camera 2");
+  ok = ok && finds(second);
+  (void)save("imu", "imu 1", second);
+  const std::string imu = save("imu", "imu 2", second);
+  ok = ok && finds(second);
+  std::ofstream(root + "calibration.json") << "edited by hand";
+  ok = ok && finds(root);
+  // An older result that was copied back is that run, also as the start of a camera-IMU run.
+  std::ofstream(root + "calibration.json") << "camera 1";
+  ok = ok && finds(first);
+  (void)save("imu", "imu 3", first);
+  ok = ok && finds(first);
+  // Unfinished and stray folders are no camera run.
+  for (const char *name : {"runs/99990101000000_camera.tmp", "runs/not_a_stamp_camera"}) {
+    fs::create_directories(root + name);
+    std::ofstream(root + name + "/calibration.json") << "stray";
+  }
+  std::ofstream(root + "calibration.json") << "stray";
+  ok = ok && finds(root);
+  // Never from a camera-IMU result, also when its camera run was deleted.
+  std::ofstream(root + "calibration.json") << "imu 2";
+  ok = ok && finds(second);
+  fs::remove_all(second);
+  ok = ok && fs::exists(imu) && !basalt::cameraResultFolder(root, ignored);
+  return check(ok, "camera_run_is_found");
 }
 
 bool usableCalibrationRule() {
@@ -1025,6 +1197,10 @@ int main() {
   if (!largeImageRule()) return 1;
   if (!replacedFilesAreWholeOrOld()) return 1;
   if (!calibrationFilesAreSavedTogether()) return 1;
+  if (!runFoldersAreCompleteAndInOrder()) return 1;
+  if (!keptRunSurvivesAFailedCopy()) return 1;
+  if (!jsonTextIsEscaped()) return 1;
+  if (!cameraRunIsFound()) return 1;
   if (!usableCalibrationRule()) return 1;
   if (!foreignCacheEntriesAreDropped()) return 1;
   if (!rotationNeedsThreeAxes()) return 1;

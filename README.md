@@ -129,6 +129,8 @@ Recording: Stereo + IMU (30 fps, oak_ffc_3p_stereo_imu_calibration.yaml)
 
 Both steps use the same recording and the same `--result-path`. The `--output-format yaml` flag writes both JSON (needed internally by Step 2) and YAML (recommended for editing, since it supports comments).
 
+Each finished step is also kept in its own folder in the result folder, `runs/<yyyymmddhhmmss>_camera/` or `runs/<yyyymmddhhmmss>_imu/`, and never overwritten. The files directly in the result folder are copies of the newest finished step; after the IMU step, `run_status.json` and `per_image_reprojection.csv` there still describe the camera step. A folder ending in `.tmp` is left by a program that was stopped and can be deleted. Names always sort in the order the steps finished, so when two finish in one second, or the clock was set back, the later one takes the next free number.
+
 ### 2.2 AprilGrid Config
 
 Create the AprilGrid configuration file (measure your own grid):
@@ -289,7 +291,7 @@ cd $DEV_HOME/ros2_ws/build/basalt_ros2
 ```
 
 - The window does not respond while `run_all` runs. Progress is in the terminal.
-- `run_all` and `--no-gui` first remove the `run_status.json` of an earlier run. The other files of that run stay until the new calibration is ready to replace them, so a run that fails leaves them. Check the exit code before using `calibration.json`.
+- The files of an earlier run, `run_status.json` included, stay until the new result is complete, so a run that fails (exit code 1) leaves them as they were. Check the exit code: `run_status.json` describes the last camera run that was saved, not the one that failed. A result folder or file that cannot be written is refused before the images are loaded.
 - `run_all` sets `huber_thresh`, `stop_thresh` and `opt_intr` back to their defaults.
 - A `--result-path` whose corner or pose cache has no `calib-cam_dataset_stamp.txt` is refused. `detect_corners` writes the stamp, so pressing `load_dataset` and `detect_corners` again clears the refusal.
 - `optimize` and `opt_until_converge` are refused until `init_opt` has been pressed since the calibration was last loaded, reset or saved by `run_all`. After `run_all` this keeps the model on screen the one in the files. `save_calib` writes the calibration `run_all` saved.
@@ -297,7 +299,7 @@ cd $DEV_HOME/ros2_ws/build/basalt_ros2
 - The other buttons run the plain solve: `init_opt` ignores `--holdout-every`, `--radtan8-terms 4` and `--reject-px`, and writes no report. It needs 3 usable frames per camera, as `run_all` does.
 - `load_dataset` leaves out corners and poses cached by another dataset or without a stamp, and says so; press `detect_corners`. It also leaves out a `calibration.json` made for another number of cameras or another image size.
 - All images of a camera must have one size. Images of another size are left out, with an error that gives their number. A corner cache made from such images before 2026-12-16 is not checked; detect again in a fresh `--result-path`.
-- `save_calib` writes `calibration.json`, and `calibration.yaml` with `--output-format yaml`, in full before it replaces either. If a file is read-only or the disk is full, it reports the error and the earlier files stay.
+- `save_calib` writes `calibration.json`, and `calibration.yaml` with `--output-format yaml`, in full before it replaces either. When the calibration differs from the one that was there, it removes `run_status.json` and `per_image_reprojection.csv`, which describe the older one. If a file is read-only or the disk is full, it reports the error and the earlier files stay.
 - A save without `--output-format yaml` renames an older `calibration.yaml` to `calibration.yaml.old` (then `.old2`, and so on), so it cannot be taken for the new result. A read-only one refuses the save.
 - A button that uses the corners waits while they are being detected.
 - The image overlay does not mark held-out frames or rejected corners, and draws a frame that has no pose with the board in the wrong place.
@@ -342,7 +344,7 @@ cd $DEV_HOME/ros2_ws/build/basalt_ros2
 
 To use the GUI, leave out `--no-gui` and press `run_all`.
 
-**2. Calibrate the camera to the IMU.** Reads `calibration.json` from the result folder and writes the camera-to-IMU transform back into it.
+**2. Calibrate the camera to the IMU.** Reads the camera calibration from the result folder, writes `calibration.json` with the camera-to-IMU transform added, and writes `run_status_imu.json`: whether the last `optimize` step converged, the number of corners, the mean error in pixels, the length of the gravity vector, the camera time offset, and the camera calibration it started from.
 
 ```bash
 cd $DEV_HOME/ros2_ws/build/basalt_ros2
@@ -367,7 +369,11 @@ PANGOLIN_WINDOW_URI=headless:// ./basalt_calibrate_imu --dataset-path <bag folde
 - `basalt_calibrate --cam-topics` writes the list to `calibration_cam_topics.txt` beside `calibration.json`. Delete that file if you replace `calibration.json` by hand.
 - `init_opt` leaves out every frame that is less than 100 ms inside the time range of the IMU data, with or without the camera time offset added to its time, and prints how many. It refuses a recording with no frame left.
 - `save_calib` needs an `optimize` that worked since the last `init_opt` or `init_cam_imu`.
-- `save_calib` replaces `calibration.json` only when the new one is complete, so a failed save keeps the camera result of step 1.
+- `save_calib` replaces `calibration.json` only when the new one is complete, so a failed save keeps the camera result of step 1. `run_status.json` is not changed; it describes the camera step.
+- Running this step again starts from the camera calibration the first one started from, not from its result. The `calibration.json` in the result folder decides: a kept camera result gives that run in `runs/`, and a camera-IMU result gives the camera run it started from. If that run was deleted, `load_dataset` refuses.
+- A camera `calibration.json` that was edited, copied in, or saved by an older version is used as it is. `save_calib` first keeps it in `runs/` as a camera run.
+- A `calibration.json` that is already a camera-IMU result, as in a result folder made before `runs/` existed, is refused. Run the camera step again in a new result folder.
+- To go back to an older camera result, delete `run_status.json`, `per_image_reprojection.csv` and `calibration_cam_topics.txt` in the result folder, then copy the files of that run from `runs/` there. A link to a file in `runs/` is refused, because the next save would change the kept result.
 - `opt_intr` estimates every distortion term again, also after a camera calibration with `--radtan8-terms 4`. Leave it off to keep k3 to k6 at 0.
 - If the terminal says the bag lists more messages than could be read, or that a `.mcap` file is cut short, the bag is damaged or was not closed, and the result rests on the part that is left.
 - Image encodings read from a bag: `mono8`, `mono16`, `bgr8`, `rgb8`, `bgra8`, `rgba8`. Frames in another encoding are reported and skipped.

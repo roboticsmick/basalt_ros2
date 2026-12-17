@@ -336,14 +336,14 @@ def test_stale_cache_from_another_dataset_refused(tmp_path, frames):
     result = tmp_path / 'result'
     first = _mono_dataset(tmp_path, [f[0] for f in frames], 'first')
     assert _run(first, result, grid, ['pinhole']).returncode == 0
-    saved = (result / 'calibration.json').read_bytes()
+    saved = _result_files(result)
     second = _mono_dataset(tmp_path, [f[1] for f in frames], 'second')
     proc = _run(second, result, grid, ['pinhole'])
     assert proc.returncode == 1
     assert 'another dataset' in proc.stderr
     # The refused run used to delete the result of the first one.
-    assert (result / 'calibration.json').read_bytes() == saved
-    assert 'is from an earlier run and was kept' in proc.stderr and not (result / 'run_status.json').exists()
+    assert _result_files(result) == saved and 'run_status.json' in saved
+    assert 'are from an earlier run and were kept' in proc.stderr
 
 
 def test_corner_cache_reused_with_its_stamp(tmp_path, frames):
@@ -930,6 +930,8 @@ def test_gui_init_opt_frees_the_four_term_preset(tmp_path: Path, frames) -> None
     assert gui.returncode == 0, gui.stdout[-3000:] + gui.stderr[-3000:]
     (intr,) = _intrinsics(tmp_path / 'gui')
     assert all(intr[k] != 0.0 for k in ('k3', 'k4', 'k5', 'k6')), intr
+    # The status and report of run_all were left beside this calibration and said that it has four terms.
+    assert set(_result_files(tmp_path / 'gui')) == {'calibration.json'}
 
 
 def test_gui_quit_returns_the_run_all_exit_code(tmp_path: Path, frames) -> None:
@@ -1258,6 +1260,15 @@ def test_run_status_stays_json_with_a_quote_in_the_path(tmp_path: Path, frames) 
     assert status['dataset_path'] == str(dataset)
 
 
+def _result_files(folder: Path) -> dict[str, bytes]:
+    """Every file directly in a folder that a solve writes, by name; caches and stamps are left out."""
+    return {f.name: f.read_bytes() for f in folder.iterdir() if f.is_file() and not f.name.startswith('calib-cam')}
+
+
+def _runs(result: Path) -> list[Path]:
+    return sorted((result / 'runs').iterdir())
+
+
 def test_failed_run_keeps_every_file_of_the_earlier_result(tmp_path: Path, frames) -> None:
     """A run that could not read its dataset had already deleted calibration.json, the YAML and the report."""
     grid = _aprilgrid(tmp_path)
@@ -1265,13 +1276,51 @@ def test_failed_run_keeps_every_file_of_the_earlier_result(tmp_path: Path, frame
     dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
     first = _run(dataset, out, grid, ['pinhole'], ('--output-format', 'yaml'))
     assert first.returncode == 0, first.stdout[-3000:] + first.stderr[-3000:]
-    names = ('calibration.json', 'calibration.yaml', 'per_image_reprojection.csv')
-    before = {name: (out / name).read_bytes() for name in names}
+    before = _result_files(out)
+    assert {'calibration.json', 'calibration.yaml', 'per_image_reprojection.csv', 'run_status.json'} <= set(before)
     for run in (_run(tmp_path / 'missing', out, grid, ['pinhole']),
                 _run_gui(tmp_path / 'missing', out, grid, ['pinhole'], ('run_all',))):
-        assert run.returncode == 1 and 'was kept' in run.stderr, run.stderr[-2000:]
-        assert {name: (out / name).read_bytes() for name in names} == before
-        assert not (out / 'run_status.json').exists()
+        assert run.returncode == 1 and 'were kept' in run.stderr, run.stderr[-2000:]
+        assert _result_files(out) == before
+
+
+def test_every_run_is_kept_in_its_own_folder(tmp_path: Path, frames) -> None:
+    """H-G7o: a second run replaced the first. Each is kept, and the result folder holds a copy of the newest."""
+    grid = _aprilgrid(tmp_path)
+    out = tmp_path / 'out'
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    assert _run(dataset, out, grid, ['pinhole'], ('--output-format', 'yaml')).returncode == 0
+    first = _runs(out)
+    assert [run.name[14:] for run in first] == ['_camera']
+    kept = _result_files(first[0])
+    assert kept == {name: (out / name).read_bytes() for name in (
+        'calibration.json', 'calibration.yaml', 'per_image_reprojection.csv', 'run_status.json')}
+
+    # A run that fails after the solve, here at a file it cannot replace, changes nothing and leaves no folder.
+    before = _result_files(out)
+    with _in_the_way(out / 'run_status.json.tmp', 'full'):
+        failed = _run(dataset, out, grid, ['pinhole'], ('--radtan8-terms', '8', '--holdout-every', '4'))
+    assert failed.returncode == 1 and 'were kept' in failed.stderr, failed.stderr[-2000:]
+    assert _result_files(out) == before and _runs(out) == first
+
+    if os.geteuid() != 0:   # root may write into a read-only file
+        with _in_the_way(out / 'calibration.json', 'read-only'):
+            failed = _run(dataset, out, grid, ['pinhole'])
+        assert failed.returncode == 1 and 'calibration.json: it is read-only' in failed.stderr, failed.stderr[-2000:]
+        assert 'num_points' not in failed.stdout, 'found only after the solve'
+        assert _result_files(out) == before and _runs(out) == first
+
+    # Two results of one program, most likely in the same second. Holding frames out makes them differ from the first.
+    gui = _run_gui(dataset, out, grid, ['pinhole'], ('run_all', 'save_calib'), ('--holdout-every', '4'))
+    assert gui.returncode == 0, gui.stdout[-2000:] + gui.stderr[-2000:]
+    runs = _runs(out)
+    assert [run.name[14:] for run in runs] == ['_camera'] * 3 and runs[0] == first[0]
+    assert _result_files(runs[0]) == kept
+    # The button saved what run_all saved, so the status and the report of run_all still belong to it.
+    newest = {name: content for name, content in _result_files(out).items() if not name.endswith('.old')}
+    assert newest == _result_files(runs[1]) and newest['calibration.json'] != kept['calibration.json']
+    assert _result_files(runs[2]) == {'calibration.json': newest['calibration.json']}
+    assert 'tmp' not in gui.stdout.split('Per-image reprojection report: ')[1].splitlines()[0].replace(str(out), '')
 
 
 def test_save_without_yaml_moves_the_older_yaml_away(tmp_path: Path, frames) -> None:
@@ -1476,7 +1525,9 @@ def test_corner_cache_that_cannot_be_written_is_an_error(tmp_path: Path, frames,
     finally:
         out.chmod(0o755)
     assert run.returncode == 1, run.stdout[-2000:] + run.stderr[-2000:]
-    assert 'corners not detected or not cached in' in run.stderr, run.stderr[-2000:]
+    # A whole run is refused before it detects anything; the button finds out when it writes the cache.
+    message = 'corners not detected or not cached in' if press and len(press) > 1 else 'the folder cannot be written'
+    assert message in run.stderr, run.stderr[-2000:]
     assert not list(out.iterdir())
 
 
@@ -2078,6 +2129,7 @@ def test_imu_stage_save_calib_reports_failure(tmp_path: Path, bag: Path) -> None
     (result / 'calibration.yaml').unlink()
 
     before = (result / 'calibration.json').read_bytes()
+    status, runs = (result / 'run_status_imu.json').read_bytes(), _runs(result)
     for block, extra, message in _blocked_saves(result):
         with block:
             proc = _run_imu_gui(bag, result, grid, press, BAG_TOPICS[:1], extra)
@@ -2086,6 +2138,9 @@ def test_imu_stage_save_calib_reports_failure(tmp_path: Path, bag: Path) -> None
             # What was there is the result the solve started from; losing it means calibrating again.
             assert (result / 'calibration.json').read_bytes() == before, message
             assert not (result / 'calibration.json.tmp').exists(), message
+            assert (result / 'run_status_imu.json').read_bytes() == status and _runs(result) == runs, message
+            if not message.endswith('stopped short'):
+                assert 'Current error' not in proc.stdout, message + ' was found only after the solve'
 
 
 def test_imu_stage_refuses_a_stray_timestamp(tmp_path: Path, bag: Path, frames) -> None:
@@ -2386,8 +2441,13 @@ def test_imu_stage_stall_with_the_offset_free_is_not_saved(tmp_path: Path) -> No
     late = _late_image_bag(tmp_path / 'late', imu_noise=1.0, imu_gap=gap)
     grid, result = _camera_stage(late, tmp_path, 0)
     before = (result / 'calibration.json').read_bytes()
-    proc = _run_imu_gui(late, result, grid, IMU_SOLVE)
-    assert proc.returncode == 2, proc.stdout[-3000:] + proc.stderr[-3000:]
+    # Runs of this solve are not identical: in 2 of 7 the first pass stalled as well, which is not the case wanted here.
+    for _ in range(4):
+        proc = _run_imu_gui(late, result, grid, IMU_SOLVE)
+        assert proc.returncode == 2, proc.stdout[-3000:] + proc.stderr[-3000:]
+        assert 'Saved calibration' not in proc.stdout and (result / 'calibration.json').read_bytes() == before
+        if 'Solving again with the camera time offset free' in proc.stdout:
+            break
     fixed, free = proc.stdout.split('Solving again with the camera time offset free')
     assert fixed.count('Optimization Converged !!') == 1
     assert free.count('[REJECTED]') > 1000, 'the solve no longer stalls, so this test proves nothing'
@@ -2518,9 +2578,8 @@ def test_gui_save_calib_records_topics_only_for_new_intrinsics(tmp_path: Path, b
 
 
 @pytest.mark.parametrize('gui', [False, True])
-def test_topic_record_that_cannot_be_replaced_is_not_called_an_earlier_run(tmp_path: Path, bag: Path,
-                                                                           gui: bool) -> None:
-    """H-G4l2: the new calibration.json was in place, but the run said that it was from an earlier run."""
+def test_topic_record_that_cannot_be_replaced_keeps_the_earlier_result(tmp_path: Path, bag: Path, gui: bool) -> None:
+    """H-G4l2: the new calibration.json was in place before its topic record failed. Now neither is."""
     grid = _aprilgrid(tmp_path)
     result = tmp_path / 'result'
     assert _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1]).returncode == 0
@@ -2528,15 +2587,108 @@ def test_topic_record_that_cannot_be_replaced_is_not_called_an_earlier_run(tmp_p
     record.unlink()
     (record / 'in_the_way').mkdir(parents=True)   # a folder that is not empty can be neither replaced nor removed
     (result / 'calibration.json').write_text('from the earlier run')
+    before = _result_files(result)
     if gui:
         proc = _run_gui(bag, result, grid, ['pinhole'], ('run_all',), ('--cam-topics', BAG_TOPICS[0]), 'bag2')
     else:
         proc = _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1])
-    assert proc.returncode == 1 and f'cannot remove {record}' in proc.stderr, proc.stderr[-2000:]
-    assert _intrinsics(result)[0]['fx'] == pytest.approx(K_TRUE[0, 0], rel=0.005)
-    assert 'is from an earlier run' not in proc.stderr, proc.stderr[-2000:]
-    # The report of the earlier run does not describe the new calibration.
-    assert not (result / 'per_image_reprojection.csv').exists()
+    assert proc.returncode == 1 and f'cannot write {record}' in proc.stderr, proc.stderr[-2000:]
+    assert 'were kept' in proc.stderr and 'Saved calibration' not in proc.stdout, proc.stderr[-2000:]
+    assert _result_files(result) == before and len(_runs(result)) == 1
+
+
+def _loaded_from(proc: subprocess.CompletedProcess[str]) -> str:
+    return re.search(r'Loaded calibration from: (.*)', proc.stdout).group(1)
+
+
+def test_imu_runs_start_from_the_camera_run(tmp_path: Path) -> None:
+    """H-G7o: the camera-IMU step replaced the camera result, and a second one started from the first one's."""
+    late = _late_image_bag(tmp_path / 'late', imu_noise=0.1)   # the solve moves cam_time_offset_ns away from 0
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'a "quoted" result'   # run_status_imu.json holds this path
+    assert _run_bag(late, result, grid, ['pinhole']).returncode == 0
+    camera = _runs(result)[0]
+    kept = _result_files(camera)
+    status = (result / 'run_status.json').read_bytes()
+
+    for _ in range(2):
+        proc = _run_imu_gui(late, result, grid, IMU_SOLVE)
+        assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+        assert _loaded_from(proc) == str(camera / 'calibration.json')
+        imu = json.loads((result / 'run_status_imu.json').read_text())
+        assert imu['converged'] is True and abs(imu['gravity_m_s2'] - 9.81) < 0.15, imu
+        assert 0 < imu['mean_px'] < 1 and imu['corners'] > 0 and imu['dataset_path'] == str(late.resolve()), imu
+        assert abs(imu['cam_time_offset_ns']) > 1_000_000, 'the results do not differ from the start'
+        saved = json.loads((result / 'calibration.json').read_text())['value0']
+        assert imu['cam_time_offset_ns'] == saved['cam_time_offset_ns']
+        assert imu['camera_calibration'] == str((camera / 'calibration.json').resolve())
+        assert _result_files(_runs(result)[-1]) == {
+            name: (result / name).read_bytes() for name in ('calibration.json', 'run_status_imu.json')}
+    assert [run.name[14:] for run in _runs(result)] == ['_camera', '_imu', '_imu']
+    assert _result_files(camera) == kept and (result / 'run_status.json').read_bytes() == status
+
+    # The camera window starts from the same one, and puts it back with the status and report that belong to it.
+    gui = _run_gui(late, result, grid, ['pinhole'], ('load_dataset', 'save_calib'), dataset_type='bag2')
+    assert gui.returncode == 0 and _loaded_from(gui) == str(camera / 'calibration.json'), gui.stderr[-2000:]
+    assert _result_files(result) == kept
+    # A new camera result takes the status of the older camera-IMU step away, and no run is lost.
+    assert _run_bag(late, result, grid, ['pinhole']).returncode == 0
+    assert [run.name[14:] for run in _runs(result)] == ['_camera', '_imu', '_imu', '_camera', '_camera']
+
+
+def test_result_folder_of_an_older_version_holds_no_camera_calibration(tmp_path: Path, motion_bag: Path) -> None:
+    """Before runs/, the camera-IMU result replaced the camera one, and solving again started from that answer."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(motion_bag, result, grid, ['pinhole']).returncode == 0
+    calib = json.loads((result / 'calibration.json').read_text())
+    calib['value0']['T_imu_cam'][0].update(px=0.05)
+    shutil.rmtree(result / 'runs')
+    (result / 'calibration.json').write_text(json.dumps(calib))
+    before = _result_files(result)
+
+    proc = _run_imu_gui(motion_bag, result, grid, ('load_dataset',))
+    assert proc.returncode == 1 and 'is already a camera-IMU result' in proc.stderr, proc.stderr[-2000:]
+    gui = _run_gui(motion_bag, result, grid, ['pinhole'], ('load_dataset', 'save_calib'), dataset_type='bag2')
+    assert gui.returncode == 1 and 'is a camera-IMU result; it is not loaded' in gui.stderr, gui.stderr[-2000:]
+    assert _result_files(result) == before
+    # A quaternion of zeros ended the program in that check.
+    calib['value0']['T_imu_cam'][0].update(qx=0, qy=0, qz=0, qw=0)
+    (result / 'calibration.json').write_text(json.dumps(calib))
+    gui = _run_gui(motion_bag, result, grid, ['pinhole'], ('load_dataset',), dataset_type='bag2')
+    assert gui.returncode == 0 and 'values that cannot be used; it is not loaded' in gui.stderr, gui.stderr[-2000:]
+    # The camera step makes the folder usable again.
+    assert _run_bag(motion_bag, result, grid, ['pinhole']).returncode == 0
+    assert _run_imu_gui(motion_bag, result, grid, ('load_dataset',)).returncode == 0
+
+
+@pytest.mark.parametrize('older_version', [False, True])
+def test_calibration_put_in_by_hand_survives_the_imu_step(tmp_path: Path, bag: Path, older_version: bool) -> None:
+    """The first save replaced an edited calibration.json, and the next step went back to the older camera run."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(bag, result, grid, ['pinhole'], BAG_TOPICS[:1]).returncode == 0
+    if older_version:
+        shutil.rmtree(result / 'runs')
+    edited = json.loads((result / 'calibration.json').read_text())
+    edited['value0']['intrinsics'][0]['intrinsics']['fx'] += 0.25
+    (result / 'calibration.json').write_text(json.dumps(edited))
+    by_hand = {name: (result / name).read_bytes() for name in ('calibration.json', 'calibration_cam_topics.txt')}
+
+    first = _run_imu_gui(bag, result, grid, IMU_SOLVE, BAG_TOPICS[:1])
+    assert first.returncode == 0, first.stdout[-2000:] + first.stderr[-2000:]
+    assert _loaded_from(first) == f'{result}/calibration.json'
+    start = _runs(result)[-2]
+    assert start.name.endswith('_camera') and _result_files(start) == by_hand
+    status = json.loads((result / 'run_status_imu.json').read_text())
+    assert status['camera_calibration'] == str((start / 'calibration.json').resolve())
+
+    again = _run_imu_gui(bag, result, grid, ('load_dataset',), BAG_TOPICS[:1])
+    assert again.returncode == 0 and _loaded_from(again) == str(start / 'calibration.json'), again.stderr[-2000:]
+    # Without it the camera-IMU result is not used in its place.
+    shutil.rmtree(start)
+    gone = _run_imu_gui(bag, result, grid, ('load_dataset',), BAG_TOPICS[:1])
+    assert gone.returncode == 1 and 'the camera run it started from is not in' in gone.stderr, gone.stderr[-2000:]
 
 
 def test_calibration_for_another_image_size_is_refused(tmp_path: Path, bag: Path, frames) -> None:

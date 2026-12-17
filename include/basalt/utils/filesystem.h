@@ -71,8 +71,10 @@ namespace fs = std::filesystem;
 
 #include <unistd.h>
 
+#include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <system_error>
 
@@ -143,6 +145,9 @@ class PendingFile {
     return true;
   }
 
+  /// @brief The file that is written: path with symbolic links followed.
+  const fs::path& target() const { return target_; }
+
  private:
   fs::path tmpPath() const { return target_.string() + ".tmp"; }
 
@@ -174,6 +179,26 @@ template <class FillFn>
 [[nodiscard]] bool replaceFile(const std::string& path, FillFn&& fill) {
   PendingFile file(path);
   return file.write(fill) && file.commit();
+}
+
+/// @brief Read a whole regular file. Prints nothing.
+/// @param path the file.
+/// @param[out] text its content; not complete when false is returned.
+/// @return false when it is missing, empty, larger than 256 MiB, not a regular
+/// file, or cannot be read to its end.
+[[nodiscard]] inline bool readWholeFile(const std::string& path,
+                                        std::string& text) {
+  constexpr std::uintmax_t MAX_BYTES = 256u << 20;
+  std::error_code ec;
+  if (!fs::is_regular_file(path, ec) || fs::file_size(path, ec) > MAX_BYTES) {
+    return false;
+  }
+  std::ifstream is(path, std::ios::binary);
+  std::ostringstream os;
+  // A read error part way shows on the stream written to, not on is.
+  os << is.rdbuf();
+  text = os.str();
+  return os.good() && !text.empty();
 }
 
 }  // namespace basalt

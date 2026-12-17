@@ -135,8 +135,9 @@ class CamImuCalib {
   bool optimizeWithParam(bool print_info,
                          std::map<std::string, double> *stats = nullptr);
 
-  /// @brief Write calibration.json, and calibration.yaml when asked, into
-  /// the result folder. Refused before init_opt; reports a failed write.
+  /// @brief Write calibration.json, calibration.yaml when asked, and
+  /// run_status_imu.json, in a RunFolder and as copies in the result folder.
+  /// Refused before init_opt; reports a failed write.
   void saveCalib();
 
   /// @brief Write mocap_calibration.json into the result folder. Refused
@@ -188,10 +189,26 @@ class CamImuCalib {
 
   /// @brief Load calibration.json into a new solver for loadDataset.
   /// @param num_cams cameras in the dataset.
+  /// @param folder folder of calibration.json, ending in a separator.
   /// @return the solver, or null after an error message when there is no
-  /// calibration or its camera count differs from num_cams.
+  /// calibration, its camera count differs from num_cams, or it is already a
+  /// camera-IMU result.
   std::shared_ptr<SplineOptimization<5, double>> loadCalibFor(
-      size_t num_cams) const;
+      size_t num_cams, const std::string &folder) const;
+
+  /// @brief Read into start_files_ what saveCalib will replace, when the
+  /// camera calibration comes from the result folder itself.
+  /// @return false after printing an error.
+  bool rememberStartFiles();
+
+  /// @brief Keep a camera calibration that was loaded from the result folder
+  /// as a camera run, because saveCalib is about to replace it. Does nothing
+  /// when it was loaded from a kept run.
+  /// @return false after printing an error.
+  bool keepStartCalibration();
+
+  /// @brief Content of run_status_imu.json, from the last optimize step.
+  std::string runStatusJson() const;
 
   /// @brief Text that identifies the loaded dataset, the camera topics and
   /// the grid, stored beside the corner and pose caches.
@@ -237,7 +254,8 @@ class CamImuCalib {
   /// @brief optimize for pressButton: iterate until converged, and once more
   /// with the time offset free after setOptCamTimeOffset(true). The second
   /// pass also ends when the answer stops moving, see SettledAnswer.
-  /// @return 0 converged, 1 optimisation not set up, 2 not converged.
+  /// @return 0 converged, 1 optimisation not set up or the result folder cannot
+  /// be written, 2 not converged.
   int optimizeToConvergence();
 
   /// @brief Iterate with the options as ticked, at most MAX_OPT_ITERATIONS
@@ -271,6 +289,11 @@ class CamImuCalib {
   AprilGrid april_grid;
 
   std::string cache_path;
+  /// Folder of the camera calibration in use, see cameraResultFolder().
+  std::string camera_folder_;
+  /// Name and content of the files loaded from the result folder; empty when
+  /// camera_folder_ is a kept run.
+  std::map<std::string, std::string> start_files_;
   std::string cache_dataset_name;
 
   int skip_images;
@@ -285,6 +308,14 @@ class CamImuCalib {
   std::vector<double> imu_noise;
   /// The last optimize step since init_opt ended with a finite cost.
   bool solved_ = false;
+
+  /// State after the last optimize step, for run_status_imu.json.
+  struct LastStep {
+    bool converged = false;
+    int num_points = 0;
+    double mean_px = 0;  //!< mean reprojection error
+  };
+  LastStep last_step_;
 
   //////////////////////
 

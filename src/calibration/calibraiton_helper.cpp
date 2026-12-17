@@ -44,7 +44,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <tbb/parallel_for.h>
 #include <tbb/global_control.h>
 #include <atomic>
+#include <cctype>
 #include <cmath>
+#include <iomanip>
 #include <thread>
 #include <unordered_set>
 
@@ -772,6 +774,12 @@ bool calibIsUsable(const Calibration<double> &calib) {
   return std::all_of(calib.T_i_c.begin(), calib.T_i_c.end(), isPose);
 }
 
+bool isCameraImuResult(const Calibration<double> &calib) {
+  BASALT_ASSERT(calibIsUsable(calib));  // log() ends the program otherwise
+  constexpr double TOLERANCE = 1e-9;  // the camera step writes exact values
+  return calib.T_i_c[0].log().norm() > TOLERANCE;
+}
+
 size_t dropForeignCorners(CalibCornerMap &corners,
                           const std::vector<int64_t> &timestamps,
                           size_t num_cams, size_t grid_size) {
@@ -907,58 +915,369 @@ double imuRateHz(const Eigen::aligned_vector<GyroData> &gyro) {
 namespace {
 
 /// @brief Rename a file to the first free name of file.old, file.old2, ...
-void moveAside(const std::string &file) {
+/// @return false when that failed; says so either way.
+bool moveAside(const std::string &file) {
   constexpr int MAX_OLD = 1000;
   std::error_code ec;
   std::string target = file + ".old";
   for (int i = 2; i < MAX_OLD && fs::exists(target, ec); i++) {
     target = file + ".old" + std::to_string(i);
   }
-  fs::rename(file, target, ec);
-  std::cerr << "WARNING: " << file << " is from an earlier save; "
+  if (fs::exists(target, ec)) {
+    ec = std::make_error_code(std::errc::file_exists);
+  } else {
+    fs::rename(file, target, ec);
+  }
+  std::cerr << (ec ? "ERROR: " : "WARNING: ") << file
+            << " is from an earlier save; "
             << (ec ? "it could not be renamed: " + ec.message()
                    : "renamed to " + target)
             << std::endl;
+  return !ec;
+}
+
+constexpr const char *RUNS_FOLDER = "runs/";
+constexpr const char *UNFINISHED = ".tmp";
+constexpr size_t STAMP_DIGITS = 14;  // yyyymmddhhmmss
+constexpr uint64_t MAX_STAMP = 99999999999999;
+
+/// @brief Names in a folder, sorted. @return false when it cannot be read; a
+/// folder that does not exist has no names.
+bool namesIn(const std::string &folder, std::vector<std::string> &names) {
+  names.clear();
+  std::error_code ec;
+  fs::directory_iterator it(folder, ec);
+  if (ec == std::errc::no_such_file_or_directory) return true;
+  // A range-for would throw on an error after the first entry.
+  while (!ec && it != fs::directory_iterator()) {
+    names.push_back(it->path().filename().string());
+    it.increment(ec);
+  }
+  std::sort(names.begin(), names.end());
+  return !ec;
+}
+
+/// @brief Stamp at the start of a name in runs/, or 0 when it has none.
+uint64_t stampOf(const std::string &name) {
+  if (name.size() <= STAMP_DIGITS || name[STAMP_DIGITS] != '_' ||
+      !std::all_of(name.begin(), name.begin() + STAMP_DIGITS,
+                   [](unsigned char c) { return std::isdigit(c) != 0; })) {
+    return 0;
+  }
+  return std::stoull(name.substr(0, STAMP_DIGITS));
+}
+
+/// @brief Whether a name in runs/ is that of a finished run of a step.
+bool isRunOf(const std::string &name, const std::string &step) {
+  return stampOf(name) > 0 && name.substr(STAMP_DIGITS + 1) == step;
+}
+
+/// @brief Newest run of a step whose calibration.json has this content.
+/// @param runs the runs folder, ending in a separator.
+/// @param names names in runs, sorted.
+/// @return its name, or an empty string when there is none.
+std::string runWithResult(const std::string &runs,
+                          const std::vector<std::string> &names,
+                          const std::string &step, const std::string &text) {
+  std::string saved;
+  for (auto name = names.rbegin(); name != names.rend(); ++name) {
+    if (isRunOf(*name, step) &&
+        readWholeFile(runs + *name + "/calibration.json", saved) &&
+        saved == text) {
+      return *name;
+    }
+  }
+  return "";
+}
+
+/// @brief Whether a file in the result folder can be replaced or made.
+/// @return false after printing an error.
+bool canReplace(const std::string &result_folder, const std::string &name) {
+  const std::string path = result_folder + name;
+  std::string reason;
+  std::error_code ec;
+  if (fs::exists(path, ec) && !fs::is_regular_file(path, ec)) {
+    reason = "not a regular file";
+  } else if (fs::exists(path, ec) && ::access(path.c_str(), W_OK) != 0) {
+    reason = "it is read-only";
+  } else if (fs::is_symlink(path, ec)) {
+    // A link is followed, also to a file that is not there yet, and a kept
+    // result is never changed.
+    const fs::path run =
+        fs::weakly_canonical(PendingFile(path).target().parent_path(), ec);
+    if (fs::equivalent(run.parent_path(), result_folder + RUNS_FOLDER, ec)) {
+      reason = "it is a link into runs/";
+    }
+  }
+  if (reason.empty()) return true;
+  std::cerr << "ERROR: cannot write " << path << ": " << reason << std::endl;
+  return false;
 }
 
 }  // namespace
 
 bool saveCalibFiles(const std::string &folder, const Calibration<double> &calib,
                     const std::string &yaml) {
-  PendingFile json_file(folder + "calibration.json");
-  const bool json_written = json_file.write([&calib](std::ofstream &os) {
-    // The archive writes its last bytes when it goes out of scope.
-    cereal::JSONOutputArchive archive(os);
-    archive(calib);
-  });
-  if (!json_written) return false;
+  const bool json_written =
+      replaceFile(folder + "calibration.json", [&calib](std::ofstream &os) {
+        // The archive writes its last bytes when it goes out of scope.
+        cereal::JSONOutputArchive archive(os);
+        archive(calib);
+      });
+  if (!json_written || yaml.empty()) return json_written;
+  return replaceFile(folder + "calibration.yaml",
+                     [&yaml](std::ofstream &os) { os << yaml; });
+}
 
-  // WHY: a save without YAML left the calibration.yaml of an older save beside
-  // the new JSON, and the node reads the YAML. It is moved aside, not removed.
-  const std::string old_yaml = folder + "calibration.yaml";
+std::string jsonEscaped(const std::string &text) {
+  std::ostringstream os;
+  for (const char c : text) {
+    const auto byte = static_cast<unsigned char>(c);
+    if (c == '"' || c == '\\') {
+      os << '\\' << c;
+    } else if (byte < 0x20) {
+      os << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+         << static_cast<int>(byte) << std::dec;
+    } else {
+      os << c;
+    }
+  }
+  return os.str();
+}
+
+RunFolder::RunFolder(const std::string &result_folder, const std::string &step)
+    : result_folder_(result_folder), step_(step) {
+  BASALT_ASSERT(!result_folder.empty() && result_folder.back() == '/');
+  BASALT_ASSERT(!step.empty());
+}
+
+RunFolder::~RunFolder() {
+  if (path_.empty() || kept_) return;
   std::error_code ec;
-  const bool has_old_yaml = yaml.empty() && fs::exists(old_yaml, ec);
-  if (has_old_yaml && ::access(old_yaml.c_str(), W_OK) != 0) {
-    std::cerr << "ERROR: " << old_yaml
-              << " is from an earlier save and read-only; nothing saved"
+  (void)fs::remove_all(path_, ec);  // best effort, its name says unfinished
+  // Fails, as it should, when another run is in it.
+  (void)fs::remove(result_folder_ + RUNS_FOLDER, ec);
+}
+
+bool RunFolder::create(std::time_t now) {
+  BASALT_ASSERT(path_.empty());
+  std::tm local{};
+  char text[STAMP_DIGITS + 1] = "";
+  if (::localtime_r(&now, &local) == nullptr ||
+      std::strftime(text, sizeof(text), "%Y%m%d%H%M%S", &local) !=
+          STAMP_DIGITS) {
+    std::cerr << "ERROR: the clock gives no usable time for a run folder"
               << std::endl;
     return false;
   }
+  const std::string runs = result_folder_ + RUNS_FOLDER;
+  std::vector<std::string> names;
+  if (!namesIn(runs, names)) {
+    std::cerr << "ERROR: cannot read " << runs << std::endl;
+    return false;
+  }
+  // WHY: two saves in one second, or a clock set back, would reuse a name or
+  // sort a new run before an older one. The number after the newest is free;
+  // it need not be a real time.
+  uint64_t stamp = std::stoull(text);
+  for (const std::string &name : names) {
+    stamp = std::max(stamp, stampOf(name) + 1);
+  }
+  if (stamp > MAX_STAMP) {
+    std::cerr << "ERROR: " << runs << " has a folder named " << MAX_STAMP
+              << "_..., so no later name is free; rename it" << std::endl;
+    return false;
+  }
 
-  // WHY: calibration.json was emptied before it was rewritten, and replaced
-  // before calibration.yaml was tried. A full disk destroyed the camera
-  // result the IMU stage had started from, and a YAML error left a new JSON
-  // beside an old YAML.
-  if (!yaml.empty()) {
-    PendingFile yaml_file(folder + "calibration.yaml");
-    if (!yaml_file.write([&yaml](std::ofstream &os) { os << yaml; }) ||
-        !yaml_file.commit()) {
+  final_path_ = runs + std::to_string(stamp) + "_" + step_;
+  const std::string unfinished = final_path_ + UNFINISHED;
+  std::error_code ec;
+  (void)fs::create_directory(runs, ec);
+  if (!ec && !fs::create_directory(unfinished, ec) && !ec) {
+    ec = std::make_error_code(std::errc::file_exists);
+  }
+  if (ec) {
+    std::cerr << "ERROR: cannot make " << unfinished << ": " << ec.message()
+              << std::endl;
+    return false;
+  }
+  path_ = unfinished + "/";
+  return true;
+}
+
+std::vector<std::string> RunFolder::fileNames() const {
+  std::vector<std::string> names;
+  if (!namesIn(path_, names) ||
+      !std::binary_search(names.begin(), names.end(), "calibration.json")) {
+    std::cerr << "ERROR: no complete calibration in " << path_ << std::endl;
+    names.clear();
+  }
+  return names;
+}
+
+bool RunFolder::keep() {
+  BASALT_ASSERT(!path_.empty() && !kept_);
+  if (fileNames().empty()) return false;
+  std::error_code ec;
+  fs::rename(path_, final_path_, ec);
+  if (ec) {
+    std::cerr << "ERROR: cannot rename " << path_ << ": " << ec.message()
+              << "; nothing saved" << std::endl;
+    return false;
+  }
+  path_ = final_path_ + "/";
+  kept_ = true;
+  return true;
+}
+
+bool RunFolder::prepareCopies(const std::vector<std::string> &names,
+                              std::deque<PendingFile> &copies) const {
+  for (const std::string &name : names) {
+    std::string text;
+    if (!readWholeFile(path_ + name, text)) {
+      std::cerr << "ERROR: cannot read back " << path_ << name << std::endl;
+      return false;
+    }
+    if (!canReplace(result_folder_, name)) return false;
+    copies.emplace_back(result_folder_ + name);
+    if (!copies.back().write([&text](std::ofstream &os) { os << text; })) {
       return false;
     }
   }
-  if (!json_file.commit()) return false;
-  if (has_old_yaml) moveAside(old_yaml);
   return true;
+}
+
+bool RunFolder::removeReplaced(const std::vector<std::string> &replaced,
+                               const std::vector<std::string> &names) const {
+  for (const std::string &name : replaced) {
+    std::error_code ec;
+    // A copy goes to the file a link points at, so the link has to stay.
+    if (std::binary_search(names.begin(), names.end(), name) &&
+        fs::is_symlink(result_folder_ + name, ec)) {
+      continue;
+    }
+    (void)fs::remove(result_folder_ + name, ec);
+    if (ec) {
+      std::cerr << "ERROR: cannot remove " << result_folder_ << name << ": "
+                << ec.message() << std::endl;
+      return false;
+    }
+  }
+  return true;
+}
+
+bool RunFolder::finish(const std::vector<std::string> &replaced) {
+  BASALT_ASSERT(!path_.empty() && !kept_);
+  const std::vector<std::string> names = fileNames();
+  if (names.empty()) return false;
+
+  // WHY: calibration.json was replaced before calibration.yaml was tried. A
+  // full disk destroyed the camera result the IMU stage had started from, and
+  // a YAML error left a new JSON beside an old YAML.
+  std::deque<PendingFile> copies;
+  if (!prepareCopies(names, copies)) return false;
+  for (const std::string &name : replaced) {
+    if (!canReplace(result_folder_, name)) return false;
+  }
+  // WHY: a save without YAML left the calibration.yaml of an older save beside
+  // the new JSON, and the node reads the YAML. It is moved aside, not removed.
+  const std::string old_yaml = result_folder_ + "calibration.yaml";
+  std::error_code ec;
+  const bool has_old_yaml =
+      !std::binary_search(names.begin(), names.end(), "calibration.yaml") &&
+      fs::exists(old_yaml, ec);
+  if (has_old_yaml && !canReplace(result_folder_, "calibration.yaml")) {
+    return false;
+  }
+  if (!keep()) return false;
+
+  // WHY: the old records say which topics calibration.json was made with and
+  // how its run ended. They go first, because a program stopped in between
+  // would leave them beside a calibration they do not describe. The status
+  // files sort last, so a new one appears once the rest is in place.
+  bool copied = removeReplaced(replaced, names);
+  for (PendingFile &copy : copies) copied = copied && copy.commit();
+  if (copied && has_old_yaml) copied = moveAside(old_yaml);
+  if (!copied) {
+    std::cerr << "ERROR: " << result_folder_
+              << " does not hold all of this result; all of it is in " << path_
+              << std::endl;
+    return false;
+  }
+  for (const char *name : {"calibration.json", "calibration.yaml"}) {
+    if (!std::binary_search(names.begin(), names.end(), name)) continue;
+    std::cout << "Saved calibration in " << result_folder_ << name << std::endl;
+  }
+  std::cout << "This result is also kept in " << path_ << std::endl;
+  return true;
+}
+
+bool resultFolderIsWritable(const std::string &result_folder) {
+  BASALT_ASSERT(!result_folder.empty());
+  if (::access(result_folder.c_str(), W_OK | X_OK) != 0) {
+    std::cerr << "ERROR: " << result_folder << ": the folder cannot be written"
+              << std::endl;
+    return false;
+  }
+  RunFolder trial(result_folder, "trial");  // removed again at the end
+  if (!trial.create(std::time(nullptr))) return false;
+  const std::vector<std::string> results = {
+      "calibration.json", "calibration.yaml", CALIB_TOPICS_FILE,
+      REPORT_FILE,        CAMERA_STATUS_FILE, IMU_STATUS_FILE};
+  return std::all_of(results.begin(), results.end(),
+                     [&result_folder](const std::string &name) {
+                       return canReplace(result_folder, name);
+                     });
+}
+
+bool cameraResultFolder(const std::string &result_folder, std::string &folder) {
+  folder = result_folder;
+  const std::string runs = result_folder + RUNS_FOLDER;
+  std::vector<std::string> names;
+  if (!namesIn(runs, names)) {
+    std::cerr << "ERROR: cannot read " << runs << std::endl;
+    return false;
+  }
+  std::string current;
+  if (!readWholeFile(result_folder + "calibration.json", current) ||
+      names.empty()) {
+    return true;
+  }
+  const std::string camera = runWithResult(runs, names, "camera", current);
+  if (!camera.empty()) {
+    folder = runs + camera + "/";
+    return true;
+  }
+  const std::string imu = runWithResult(runs, names, "imu", current);
+  if (imu.empty()) {
+    std::cout << "The calibration.json in " << result_folder
+              << " is none of the results kept in " << runs
+              << "; it is used as it is" << std::endl;
+    return true;
+  }
+  // WHY: a second camera-IMU step started from the result of the first, with
+  // its time offset and any intrinsics it had changed.
+  std::string status;
+  (void)readWholeFile(runs + imu + "/" + IMU_STATUS_FILE, status);
+  for (const std::string &name : names) {
+    if (!isRunOf(name, "camera") ||
+        status.find("/" + name + "/calibration.json") == std::string::npos) {
+      continue;
+    }
+    folder = runs + name + "/";
+    std::cout << "The calibration.json in " << result_folder
+              << " is the camera-IMU result " << imu
+              << "; using the camera calibration it started from, " << folder
+              << std::endl;
+    return true;
+  }
+  std::cerr << "ERROR: the calibration.json in " << result_folder
+            << " is the camera-IMU result " << imu
+            << ", and the camera run it started from is not in " << runs
+            << ". Run the camera calibration again, or copy a camera "
+               "calibration.json there."
+            << std::endl;
+  return false;
 }
 
 }  // namespace basalt
