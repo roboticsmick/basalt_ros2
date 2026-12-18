@@ -117,19 +117,30 @@ echo "source $DEV_HOME/ros2_ws/install/setup.bash" >> ~/.bashrc
 
 ## 2. Calibration
 
-Calibration must be done before running the VIO node, regardless of which camera and IMU you use. Results are saved to `src/basalt_ros2/config/calibration/`. This section's recording commands use the OAK-FFC-3P driver as the worked example. Substitute your own driver's launch command and topic names if you are on different hardware, then follow the rest of the section unchanged.
+Calibration must be done before running the VIO node, regardless of which camera and IMU you use. Results go to the folder you give as `--result-path`. This section's recording commands use the OAK-FFC-3P driver as the worked example. Substitute your own driver's launch command and topic names if you are on different hardware, then follow the rest of the section unchanged.
 
 ### 2.1 Overview
 
 ```text
-Recording: Stereo + IMU (30 fps, oak_ffc_3p_stereo_imu_calibration.yaml)
-  ├── Step 1: Stereo camera calibration  → config/calibration/calibration.json + .yaml
-  └── Step 2: IMU calibration            → config/calibration/calibration.json + .yaml (updated)
+Recording: Stereo + IMU (20 fps, oak_ffc_3p_stereo_imu_calibration.yaml)
+  ├── Step 1: basalt_calibrate      → <result-path>/calibration.json + .yaml, cameras only
+  └── Step 2: basalt_calibrate_imu  → <result-path>/calibration.json + .yaml, cameras + IMU
 ```
 
-Both steps use the same recording and the same `--result-path`. The `--output-format yaml` flag writes both JSON (needed internally by Step 2) and YAML (recommended for editing, since it supports comments).
+Run step 1 and then step 2 with the same recording and the same `--result-path`. Use a new `--result-path` for each recording. `--output-format yaml` writes YAML as well as JSON. YAML supports comments, so it is the one to edit.
 
-Each finished step is also kept in its own folder in the result folder, `runs/<yyyymmddhhmmss>_camera/` or `runs/<yyyymmddhhmmss>_imu/`, and never overwritten. The files directly in the result folder are copies of the newest finished step; after the IMU step, `run_status.json` and `per_image_reprojection.csv` there still describe the camera step. A folder ending in `.tmp` is left by a program that was stopped and can be deleted. Names always sort in the order the steps finished, so when two finish in one second, or the clock was set back, the later one takes the next free number.
+| In the result folder | Written by | What it holds |
+| --- | --- | --- |
+| `calibration.json`, `calibration.yaml` | Both steps | The newest result. |
+| `run_status.json` | Step 1 | Exit code, frames used and reprojection errors of the camera step. |
+| `per_image_reprojection.csv` | Step 1 | Reprojection error of every image. |
+| `run_status_imu.json` | Step 2 | Convergence, mean error, gravity, time offset, and the camera calibration it started from. |
+| `runs/<yyyymmddhhmmss>_camera/`, `runs/<yyyymmddhhmmss>_imu/` | Both steps | One folder for each finished step, never overwritten. The files above are copies of the newest. |
+
+- Step 2 always starts from the camera result of step 1, also when you run it again.
+- A folder in `runs/` that ends in `.tmp` was left by a program that was stopped. Delete it.
+- Names in `runs/` sort in the order the steps finished. When two finish in one second, or the clock was set back, the later one takes the next free number.
+- Both programs hold the whole recording in memory. A 12.2 GB recording needs 13.1 GB of free RAM. Run one at a time.
 
 ### 2.2 AprilGrid Config
 
@@ -151,7 +162,7 @@ EOF
 
 ### 2.3 Record Calibration Data
 
-Lay the **AprilGrid flat on the ground** and **move the camera rig above it, facing straight down**, through the motion pattern below (60-90 seconds per recording). Use 30 fps stereo-only config.
+Lay the **AprilGrid flat on the ground** and **move the camera rig above it, facing straight down**, through the motion pattern below (60-90 seconds per recording). The stereo + IMU config below records at 20 fps.
 
 #### Motion technique
 
@@ -232,35 +243,40 @@ Calibration executables are built to `$DEV_HOME/ros2_ws/build/basalt_ros2/`. Run
 
 ```bash
 cd $DEV_HOME/ros2_ws/build/basalt_ros2
-./basalt_calibrate \
+./basalt_calibrate --no-gui \
   --dataset-path  $DEV_HOME/basalt_calibration/stereo_imu_calibration_record_cb1_01/stereo_imu_calibration_record_cb1_01_0.mcap \
   --dataset-type  mcap \
   --aprilgrid     $DEV_HOME/basalt_calibration/aprilgrid.json \
   --result-path   $DEV_HOME/basalt_calibration/stereo_imu_calibration_results_cb1_01 \
   --cam-types     pinhole-radtan8 pinhole-radtan8 \
   --output-format yaml
+echo "exit code $?"
 ```
 
-**GUI sequence:**
+To see the images and corners, leave out `--no-gui` and press `run_all` in the window. It does the same and writes the same files. The window does not respond until it ends; progress is in the terminal.
 
-1. `load_dataset` → `detect_corners`, then wait for "Done detecting corners" in the terminal.
-2. `init_cam_intr` → `init_cam_poses` → `init_cam_extr` → `init_opt`.
-3. Enable `opt_until_converge` → wait for convergence.
-4. `save_calib`.
+**Check the result** before step 2:
 
-Good calibration: mean reprojection error < 1.0 px (ideal < 0.5 px).
+```bash
+cat $DEV_HOME/basalt_calibration/stereo_imu_calibration_results_cb1_01/run_status.json
+```
+
+- Exit code 0: it converged. 1: a stage failed and nothing was saved. 2: saved, but it did not converge.
+- `mean_px` is under 1.0, ideally under 0.5.
+- `rms_px` far above `median_px` means a few images have large errors. Find them in `per_image_reprojection.csv`, or run again with `--reject-px 1`, which leaves those corners out. A second grid in view, for example on a laptop screen, causes this when no tag ID is seen twice in the image. When one is seen twice, the terminal prints `Wild Apriltag detected. Hide them!` and that image is left out, which does no harm.
 
 For the RGB and stereo camera calibration:
 
 ```bash
 cd $DEV_HOME/ros2_ws/build/basalt_ros2
-./basalt_calibrate \
+./basalt_calibrate --no-gui \
   --dataset-path  $DEV_HOME/basalt_calibration/stereo_rgb_calibration_record_cb1_01/stereo_rgb_calibration_record_cb1_01_0.mcap \
   --dataset-type  mcap \
   --aprilgrid     $DEV_HOME/basalt_calibration/aprilgrid.json \
   --result-path   $DEV_HOME/basalt_calibration/stereo_rgb_calibration_record_cb1_01_results \
-  --cam-types     pinhole-radtan8 pinhole-radtan8 pinhole-radtan8\
+  --cam-types     pinhole-radtan8 pinhole-radtan8 pinhole-radtan8 \
   --output-format yaml
+echo "exit code $?"
 ```
 
 #### Single camera from still images
@@ -344,23 +360,17 @@ cd $DEV_HOME/ros2_ws/build/basalt_ros2
 
 To use the GUI, leave out `--no-gui` and press `run_all`.
 
-**2. Calibrate the camera to the IMU.** Reads the camera calibration from the result folder, writes `calibration.json` with the camera-to-IMU transform added, and writes `run_status_imu.json`: whether the last `optimize` step converged, the number of corners, the mean error in pixels, the length of the gravity vector, the camera time offset, and the camera calibration it started from.
-
-```bash
-cd $DEV_HOME/ros2_ws/build/basalt_ros2
-./basalt_calibrate_imu --dataset-path <bag folder> --dataset-type bag2 --aprilgrid <aprilgrid.json> --result-path <result folder> --cam-topics <image topic>
-```
-
-Press `load_dataset`, `detect_corners`, `init_cam_poses`, `init_cam_imu` and `init_opt` in that order, enable `opt_until_converge` and wait for "Optimization Converged !!" in the terminal, then press `save_calib`. To run the same steps without touching the window, and then solve again with the camera-IMU time offset free:
+**2. Calibrate the camera to the IMU.** Reads the camera calibration from the result folder and writes `calibration.json` with the camera-to-IMU transform added, and `run_status_imu.json`.
 
 ```bash
 cd $DEV_HOME/ros2_ws/build/basalt_ros2
 PANGOLIN_WINDOW_URI=headless:// ./basalt_calibrate_imu --dataset-path <bag folder> --dataset-type bag2 --aprilgrid <aprilgrid.json> --result-path <result folder> --cam-topics <image topic> --gui-press load_dataset detect_corners init_cam_poses init_cam_imu init_opt optimize save_calib --gui-quit
 ```
 
+- To use the window instead, follow section 2.5 and add `--cam-topics`.
 - Set the IMU noise flags for your IMU, from the table in section 2.5. Without them the BNO086 values are used.
 - Datasheet accuracy figures, such as 0.3 m/s^2 or 3.1 deg/s, are not noise densities. Used as noise they leave the camera-to-IMU translation at zero while the reprojection error still looks good.
-- Check the result as in section 2.5: mean reprojection under 1 px, gravity norm about 9.81, and a camera-to-IMU translation that matches the hardware.
+- Check `run_status_imu.json` as in section 2.5.
 - If `load_dataset` reports a camera count that differs from `calibration.json`, `--cam-topics` is missing or differs from step 1.
 - `load_dataset` reuses detected corners and poses only when `calib-cam-imu_dataset_stamp.txt` in the result folder matches the bag, the grid and `--cam-topics`. Otherwise it says so and `detect_corners` must be pressed again.
 - The four IMU noise and bias values must be finite and above 0.
@@ -369,22 +379,21 @@ PANGOLIN_WINDOW_URI=headless:// ./basalt_calibrate_imu --dataset-path <bag folde
 - `basalt_calibrate --cam-topics` writes the list to `calibration_cam_topics.txt` beside `calibration.json`. Delete that file if you replace `calibration.json` by hand.
 - `init_opt` leaves out every frame that is less than 100 ms inside the time range of the IMU data, with or without the camera time offset added to its time, and prints how many. It refuses a recording with no frame left.
 - `save_calib` needs an `optimize` that worked since the last `init_opt` or `init_cam_imu`.
-- `save_calib` replaces `calibration.json` only when the new one is complete, so a failed save keeps the camera result of step 1. `run_status.json` is not changed; it describes the camera step.
-- Running this step again starts from the camera calibration the first one started from, not from its result. The `calibration.json` in the result folder decides: a kept camera result gives that run in `runs/`, and a camera-IMU result gives the camera run it started from. If that run was deleted, `load_dataset` refuses.
+- `save_calib` replaces `calibration.json` only when the new one is complete, so a failed save keeps the camera result of step 1.
+- The `calibration.json` in the result folder decides: a kept camera result gives that run in `runs/`, and a camera-IMU result gives the camera run it started from. If that run was deleted, `load_dataset` refuses.
 - A camera `calibration.json` that was edited, copied in, or saved by an older version is used as it is. `save_calib` first keeps it in `runs/` as a camera run.
 - A `calibration.json` that is already a camera-IMU result, as in a result folder made before `runs/` existed, is refused. Run the camera step again in a new result folder.
 - To go back to an older camera result, delete `run_status.json`, `per_image_reprojection.csv` and `calibration_cam_topics.txt` in the result folder, then copy the files of that run from `runs/` there. A link to a file in `runs/` is refused, because the next save would change the kept result.
-- `opt_intr` estimates every distortion term again, also after a camera calibration with `--radtan8-terms 4`. Leave it off to keep k3 to k6 at 0.
 - If the terminal says the bag lists more messages than could be read, or that a `.mcap` file is cut short, the bag is damaged or was not closed, and the result rests on the part that is left.
 - Image encodings read from a bag: `mono8`, `mono16`, `bgr8`, `rgb8`, `bgra8`, `rgba8`. Frames in another encoding are reported and skipped.
 
 ### 2.5 Step 2: IMU Stereo Calibration
 
-Use the **same recording** and **same `--result-path`** as Step 1:
+Use the **same recording** and **same `--result-path`** as Step 1. This presses the buttons of the window for you, in order, and shows no window:
 
 ```bash
 cd $DEV_HOME/ros2_ws/build/basalt_ros2
-./basalt_calibrate_imu \
+PANGOLIN_WINDOW_URI=headless:// ./basalt_calibrate_imu \
   --dataset-path  $DEV_HOME/basalt_calibration/stereo_imu_calibration_record_cb1_01/stereo_imu_calibration_record_cb1_01_0.mcap \
   --dataset-type  mcap \
   --aprilgrid     $DEV_HOME/basalt_calibration/aprilgrid.json \
@@ -393,8 +402,22 @@ cd $DEV_HOME/ros2_ws/build/basalt_ros2
   --accel-noise-std 0.02 \
   --gyro-bias-std   0.0001 \
   --accel-bias-std  0.001 \
-  --output-format yaml
+  --output-format yaml \
+  --gui-press load_dataset detect_corners init_cam_poses init_cam_imu init_opt optimize save_calib \
+  --gui-quit
+echo "exit code $?"
 ```
+
+**Check the result:**
+
+```bash
+cat $DEV_HOME/basalt_calibration/stereo_imu_calibration_results_cb1_01/run_status_imu.json
+```
+
+- Exit code 0: it converged and was saved. 1 or 2: a step failed or did not converge, and nothing was saved.
+- `mean_px` is under 2, ideally under 1.
+- `gravity_m_s2` is about 9.81.
+- The camera-to-IMU translation matches the hardware to within a few millimetres. `T_imu_cam` in `calibration.yaml` holds it: `px`, `py` and `pz` are the position of each camera along the axes of the IMU, in metres.
 
 **IMU noise parameters** (Basalt continuous-time model, do not copy Kalibr values directly). The BNO086 row is the default when the flags are left out. Use the OAK-FFC-3P row if you are following the worked example; otherwise use your own IMU's datasheet noise densities, or the BMI160 row as a generic reference point:
 
@@ -405,25 +428,16 @@ cd $DEV_HOME/ros2_ws/build/basalt_ros2
 
 > Do not set `gyro-noise-std` above 0.002. It de-weights gyroscope measurements and prevents rotation constraints.
 
-**GUI sequence:**
+**Or use the window.** Leave out `PANGOLIN_WINDOW_URI=headless://`, `--gui-press` with its button names, and `--gui-quit`:
 
-1. `load_dataset` → `detect_corners` → `init_cam_poses` → `init_cam_imu` → `init_opt`.
-2. Enable `opt_until_converge` → wait.
-3. Enable `opt_cam_time_offset`, then `opt_until_converge` again → wait. This estimates the camera-IMU time offset. Do it after step 2, not before. The window has no step limit here, so on a long recording it may not stop by itself: untick `opt_until_converge` once `cam_time_offset_ns` in the terminal moves by under 1000 over 10 steps and `Current error` no longer falls. `opt_imu_scale` is optional.
-4. `save_calib`.
+1. Press `load_dataset` → `detect_corners` → `init_cam_poses` → `init_cam_imu` → `init_opt`, each after the one before has finished in the terminal.
+2. Enable `opt_until_converge` → wait for "Optimization Converged !!" in the terminal.
+3. Enable `opt_cam_time_offset`, then `opt_until_converge` again → wait. This estimates the camera-IMU time offset. Do it after step 2, not before. The window has no step limit here, so on a long recording it may not stop by itself: untick `opt_until_converge` once `cam_time_offset_ns` in the terminal moves by under 1000 over 10 steps and `Current error` no longer falls.
+4. Press `save_calib`.
 
-The same without touching the window, with your own IMU noise flags added. The `optimize` press does steps 2 and 3:
+> Leave `opt_intr` off. It estimates the lens again from this recording and can put the IMU centimetres from its true position while the reprojection error still looks good.
 
-```bash
-cd $DEV_HOME/ros2_ws/build/basalt_ros2
-PANGOLIN_WINDOW_URI=headless:// ./basalt_calibrate_imu --dataset-path <bag folder> --dataset-type bag2 --aprilgrid <aprilgrid.json> --result-path <result folder> --output-format yaml --gui-press load_dataset detect_corners init_cam_poses init_cam_imu init_opt optimize save_calib --gui-quit
-```
-
-**Quality checks:**
-
-- G-vector norm should be about 9.81 m/s^2.
-- Mean reprojection error < 2 px (ideal < 1 px).
-- Spline plots (solid) should follow raw IMU data (dashed).
+In the window, the spline plots (solid) should follow the raw IMU data (dashed).
 
 ### 2.6 Step 3: Merge Calibrations and Generate Deployment Files
 
@@ -756,7 +770,12 @@ Identify left image topic, right image topic, and IMU topic.
 
 **Step 2 - Disable realtime enforcement** (prevents frame drops during playback):
 
-Copy `src/basalt_ros2/config/basalt_ros2/vio_config.yaml` to `vio_config_replay.yaml` and set:
+```bash
+cd $DEV_HOME/ros2_ws/src/basalt_ros2/config/basalt_ros2
+cp vio_config.yaml vio_config_replay.yaml
+```
+
+In `vio_config_replay.yaml`, set:
 
 ```yaml
 vio_enforce_realtime: false

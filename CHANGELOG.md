@@ -13,6 +13,7 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Changed
 
+- `README.md` sections 2.1, 2.4 and 2.5: the checked `--no-gui` and scripted commands come first, with how to judge each result, where results go and the RAM a recording needs. The stereo and IMU recording config is 20 fps, not 30.
 - `basalt_calibrate_imu`: run again, `load_dataset` starts from the camera run the first camera-IMU step started from, not from its result, and refuses when that run was deleted. A `calibration.json` that was edited or copied into the result folder is still used, and `save_calib` keeps it as a camera run before it replaces it. One that is already a camera-IMU result, as in a result folder made before this change, is refused. `load_dataset` in the `basalt_calibrate` GUI does the same, so `save_calib` there puts the camera result back.
 - `basalt_calibrate --no-gui`, `run_all` and the scripted `optimize` of `basalt_calibrate_imu`: a result folder or file that cannot be written is refused before the solve, not after it.
 - `basalt_calibrate` and `basalt_calibrate_imu`: a result file that is a link into `runs/` is refused.
