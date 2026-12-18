@@ -3,9 +3,13 @@
 Run from src/basalt_ros2: python3 -m pytest scripts/test_generate_calibration_files.py
 """
 
+import json
 import os
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -46,3 +50,33 @@ def test_yaml_load_reads_exponent_only_values_as_floats(tmp_path: Path) -> None:
     path = tmp_path / 'calibration.yaml'
     path.write_text('T_imu_cam: []\nintrinsics: []\ngyro_bias_std: [1e-08, 2E-09, 3.5e-07]\n')
     assert gen.load_calib(str(path))['gyro_bias_std'] == [1e-08, 2e-09, 3.5e-07]
+
+
+def _full(n_cams: int, n_vign: int) -> dict:
+    """A calibration with n_cams cameras on a line 0.1 m apart and every field merge_calibrations reads."""
+    calib = _calib(n_cams, n_vign)
+    calib['T_imu_cam'] = [{'px': 0.1 * i, 'py': 0.0, 'pz': 0.0, 'qx': 0.0, 'qy': 0.0, 'qz': 0.0, 'qw': 1.0}
+                          for i in range(n_cams)]
+    for c in calib['intrinsics']:
+        c['intrinsics'].update({'fx': 500.0, 'fy': 500.0, 'cx': 320.0, 'cy': 240.0})
+    calib['resolution'] = [[640, 480]] * n_cams
+    calib.update({'calib_accel_bias': [0.0] * 9, 'calib_gyro_bias': [0.0] * 12, 'imu_update_rate': 200.0,
+                  'accel_noise_std': [0.02] * 3, 'gyro_noise_std': [0.0005] * 3, 'accel_bias_std': [0.001] * 3,
+                  'gyro_bias_std': [0.0001] * 3, 'cam_time_offset_ns': -2276000})
+    return calib
+
+
+def test_merge_calibrations_gives_each_camera_its_own_vignette(tmp_path: Path) -> None:
+    """merge_calibrations.py writes three vignette entries for three cameras, each from its source camera."""
+    stereo, three_cam = _full(2, 2), _full(3, 3)
+    paths = {}
+    for name, calib in (('stereo', stereo), ('three', three_cam)):
+        paths[name] = tmp_path / f'{name}.json'
+        paths[name].write_text(json.dumps({'value0': calib}))
+    out = tmp_path / 'merged.json'
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'merge_calibrations.py')
+    subprocess.run([sys.executable, script, '--stereo-imu', str(paths['stereo']), '--three-cam', str(paths['three']),
+                    '--output', str(out), '--three-cam-rgb-idx', '2'], check=True, capture_output=True)
+    merged = json.loads(out.read_text())['value0']
+    assert merged['vignette'] == [stereo['vignette'][0], stereo['vignette'][1], three_cam['vignette'][2]]
+    assert merged['T_imu_cam'][2]['px'] == pytest.approx(0.2)

@@ -23,12 +23,15 @@
 #
 
 import argparse
-import copy
 import json
+import os
 import sys
 
 import numpy as np
 from scipy.spatial.transform import Rotation
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from generate_calibration_files import merged_vignette  # noqa: E402
 
 
 def pose_to_matrix(pose):
@@ -189,12 +192,13 @@ Example:
             'accel_bias_std': stereo['accel_bias_std'],
             'gyro_bias_std': stereo['gyro_bias_std'],
             'cam_time_offset_ns': stereo['cam_time_offset_ns'],
-            'vignette': stereo.get('vignette', []),
+            # WHY: the stereo file's two entries were copied whole into a
+            # three-camera result; the vignette is held per camera index.
+            'vignette': merged_vignette(stereo, three_cam, si_left, si_right, tc_rgb),
         }
     }
 
     # Write output
-    import os
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     with open(args.output, 'w') as f:
         json.dump(merged, f, indent=4)

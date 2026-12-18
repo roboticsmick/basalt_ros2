@@ -11,96 +11,69 @@
 
 
 import argparse
-import json
+import os
+import sys
+
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from generate_calibration_files import load_calib  # noqa: E402
 
-def print_abs_rel(info, v_0, v_1):
-    diff = np.abs(np.linalg.norm(v_0 - v_1))
-    out = f'{info}:\t{diff:.5f}'
-
-    if diff < 10e-7:
-        out += ' (0.0%)'
-    else:
-        out += f' ({diff / (np.abs(np.linalg.norm(v_0)) * 100.0):.7f}%)'
-
-    print(out)
+ZERO = 1e-6
 
 
-def main(calib_path_1, calib_path_2):
-    with open(calib_path_1, 'r') as c_1, open(calib_path_2, 'r') as c_2:
-        calib0 = json.load(c_1)
-        calib1 = json.load(c_2)
-
-    for i, (t_imu_cam_0, t_imu_cam_1) in enumerate(
-            zip(calib0['value0']['T_imu_cam'], calib1['value0']['T_imu_cam'])):
-        print(f'\nCamera {i} transformation differences')
-        t_0 = np.array(list(t_imu_cam_0.values())[0:2])
-        t_1 = np.array(list(t_imu_cam_1.values())[0:2])
-        r_0 = Rotation(list(t_imu_cam_0.values())[3:7])
-        r_1 = Rotation(list(t_imu_cam_1.values())[3:7])
-
-        print_abs_rel(f'Transformation', t_0, t_1)
-        print_abs_rel(f'Rotation', r_0.as_rotvec(), r_1.as_rotvec())
-
-    for i, (intrinsics0, intrinsics1) in enumerate(
-            zip(calib0['value0']['intrinsics'], calib1['value0']['intrinsics'])):
-        print(f'\nCamera {i} intrinsics differences')
-
-        for (
-                k_0, v_0), (_, v_1) in zip(
-                intrinsics0['intrinsics'].items(), intrinsics1['intrinsics'].items()):
-            print_abs_rel(f'Difference for {k_0}', v_0, v_1)
-
-    print_abs_rel('\nAccel Bias Difference',
-                  np.array(calib0['value0']['calib_accel_bias'][0:2]),
-                  np.array(calib1['value0']['calib_accel_bias'][0:2]))
-
-    print_abs_rel('Accel Scale Difference',
-                  np.array(calib0['value0']['calib_accel_bias'][3:9]),
-                  np.array(calib1['value0']['calib_accel_bias'][3:9]))
-
-    print_abs_rel('Gyro Bias Difference',
-                  np.array(calib0['value0']['calib_gyro_bias'][0:2]),
-                  np.array(calib1['value0']['calib_gyro_bias'][0:2]))
-
-    print_abs_rel('Gyro Scale Difference',
-                  np.array(calib0['value0']['calib_gyro_bias'][3:12]),
-                  np.array(calib1['value0']['calib_gyro_bias'][3:12]))
-
-    print_abs_rel(
-        '\nAccel Noise Std Difference',
-        calib0['value0']['accel_noise_std'],
-        calib1['value0']['accel_noise_std'])
-    print_abs_rel(
-        'Gyro Noise Std Difference',
-        calib0['value0']['gyro_noise_std'],
-        calib1['value0']['gyro_noise_std'])
-    print_abs_rel(
-        'Accel Bias Std Difference',
-        calib0['value0']['accel_bias_std'],
-        calib1['value0']['accel_bias_std'])
-    print_abs_rel(
-        'Gyro Bias Std Difference',
-        calib0['value0']['gyro_bias_std'],
-        calib1['value0']['gyro_bias_std'])
-
-    print_abs_rel(
-        '\nCam Time Offset Difference',
-        calib0['value0']['cam_time_offset_ns'],
-        calib0['value0']['cam_time_offset_ns'])
+def abs_rel(v_0, v_1) -> tuple[float, float]:
+    """Norm of the difference, and that as a percentage of the norm of v_0 (nan when v_0 is 0)."""
+    diff = float(np.linalg.norm(np.asarray(v_0, dtype=float) - np.asarray(v_1, dtype=float)))
+    base = float(np.linalg.norm(np.asarray(v_0, dtype=float)))
+    if diff < ZERO:
+        return diff, 0.0
+    # WHY: the percentage was diff / (base * 100), 10^4 times too small.
+    return diff, diff / base * 100.0 if base > 0.0 else float('nan')
 
 
-def create_parser():
-    parser = argparse.ArgumentParser()
+def _pose(p: dict) -> tuple[np.ndarray, np.ndarray]:
+    t = np.array([p['px'], p['py'], p['pz']])
+    r = Rotation.from_quat([p['qx'], p['qy'], p['qz'], p['qw']]).as_rotvec()
+    return t, r
+
+
+def differences(c_0: dict, c_1: dict) -> list[tuple[str, float, float]]:
+    """(label, absolute, percent) for every field two calibrations share.
+
+    WHY: the translation compared px and py only, the accelerometer and
+    gyroscope bias two of three axes, and the time offset each file with itself.
+    """
+    out = []
+    for i, (p_0, p_1) in enumerate(zip(c_0['T_imu_cam'], c_1['T_imu_cam'])):
+        (t_0, r_0), (t_1, r_1) = _pose(p_0), _pose(p_1)
+        out.append((f'Camera {i} translation', *abs_rel(t_0, t_1)))
+        out.append((f'Camera {i} rotation', *abs_rel(r_0, r_1)))
+    for i, (in_0, in_1) in enumerate(zip(c_0['intrinsics'], c_1['intrinsics'])):
+        for key, v_0 in in_0['intrinsics'].items():
+            if key in in_1['intrinsics']:
+                out.append((f'Camera {i} {key}', *abs_rel(v_0, in_1['intrinsics'][key])))
+    for name, key, n in (('Accel', 'calib_accel_bias', 9), ('Gyro', 'calib_gyro_bias', 12)):
+        out.append((f'{name} bias', *abs_rel(c_0[key][0:3], c_1[key][0:3])))
+        out.append((f'{name} scale', *abs_rel(c_0[key][3:n], c_1[key][3:n])))
+    for key in ('accel_noise_std', 'gyro_noise_std', 'accel_bias_std', 'gyro_bias_std', 'cam_time_offset_ns'):
+        out.append((key, *abs_rel(c_0[key], c_1[key])))
+    return out
+
+
+def main(calib_path_1: str, calib_path_2: str) -> None:
+    for label, diff, percent in differences(load_calib(calib_path_1), load_calib(calib_path_2)):
+        print(f'{label}:\t{diff:.5f} ({percent:.7f}%)')
+
+
+def create_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description='Differences between two Basalt calibrations, .json or .yaml')
     parser.add_argument('calib_path_1')
     parser.add_argument('calib_path_2')
-
     return parser
 
 
 if __name__ == '__main__':
     args = create_parser().parse_args()
-
     main(args.calib_path_1, args.calib_path_2)

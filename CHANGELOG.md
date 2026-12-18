@@ -33,6 +33,8 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 - `generate_stereo_camera_info.py` stopped with a `gemm` assertion under OpenCV 5: `stereoRectify` now gets the translation as a 3x1 column. It runs with OpenCV 4.6 and 5.0.
 - `generate_calibration_files.py` and `generate_stereo_camera_info.py` read a value such as `1e-08` in `calibration.yaml` as a string: YAML 1.1 needs a decimal point. They now read it as a number.
 - `generate_calibration_files.py` left `rpmax` out of the merged YAML, and gave the three-camera result the two vignette entries of the stereo file. It now keeps `rpmax` and takes each camera's own vignette entry, or none.
+- `compare_calib.py` compared the translation on x and y only, the accelerometer and gyroscope bias on two of three axes, and the first file's time offset with itself, and gave percentages 10^4 times too small. It now compares every axis and both offsets, and reads `.json` or `.yaml`.
+- `merge_calibrations.py` gave the three-camera result the two vignette entries of the stereo file. It now takes each camera's own entry, or none, as `generate_calibration_files.py` does.
 
 ### Removed
 

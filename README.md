@@ -419,6 +419,12 @@ cat $DEV_HOME/basalt_calibration/stereo_imu_calibration_results_cb1_01/run_statu
 - `mean_px` is under 2, ideally under 1.
 - `gravity_m_s2` is about 9.81.
 - The camera-to-IMU translation matches the hardware to within a few millimetres. `T_imu_cam` in `calibration.yaml` holds it: `px`, `py` and `pz` are the position of each camera along the axes of the IMU, in metres.
+- To compare with another result, such as a repeat run or an older calibration, print the difference in every field. Either file can be `.json` or `.yaml`:
+
+```bash
+cd $DEV_HOME/ros2_ws/src/basalt_ros2
+python3 scripts/compare_calib.py <result folder>/calibration.json <other result folder>/calibration.json
+```
 
 **IMU noise parameters** (Basalt continuous-time model, do not copy Kalibr values directly). The BNO086 row is the default when the flags are left out. Use the OAK-FFC-3P row if you are following the worked example; otherwise use your own IMU's datasheet noise densities, or the BMI160 row as a generic reference point:
 
