@@ -25,11 +25,15 @@
 
 #include <unistd.h>
 
+#include <basalt/calibration/calib_yaml_io.h>
 #include <basalt/calibration/calibration_helper.h>
+#include <basalt/calibration/cam_calib.h>
+#include <basalt/calibration/cam_imu_calib.h>
 #include <basalt/optimization/poses_optimize.h>
 #include <basalt/optimization/spline_optimize.h>
 #include <basalt/serialization/headers_serialization.h>
 #include <basalt/utils/filesystem.h>
+#include <cereal/archives/json.hpp>
 #include <pangolin/var/var.h>
 
 namespace {
@@ -1215,9 +1219,9 @@ bool runAllResetsSolverOptions() {
 bool windowWidgetsEditSolverOptions() {
   // Static: Pangolin keeps a reference to an attached field until exit.
   static basalt::CamSolverOptions opts;
-  pangolin::Var<bool>::Attach("selftest.opt_intr", opts.opt_intr, false, true);
-  pangolin::Var<double>::Attach("selftest.stop_thresh", opts.stop_thresh,
-                                1e-10, 0.01, true);
+  static basalt::CamImuSolverOptions imu_opts;
+  basalt::CamCalib::attachSolverOptions(opts, "selftest");
+  basalt::CamImuCalib::attachSolverOptions(imu_opts, "selftest_imu");
   pangolin::Var<bool> tick("selftest.opt_intr");
   pangolin::Var<double> slider("selftest.stop_thresh");
   tick = false;
@@ -1226,6 +1230,18 @@ bool windowWidgetsEditSolverOptions() {
   opts.opt_intr = true;
   opts.stop_thresh = 1e-6;
   ok = ok && tick.Get() && slider.Get() == 1e-6 && slider.Meta().logscale;
+  pangolin::Var<bool> imu_tick("selftest_imu.opt_cam_time_offset");
+  imu_tick = true;
+  ok = ok && imu_opts.opt_cam_time_offset;
+  // A second attach under a used name throws, which is why only one
+  // calibrator with a window may exist per process.
+  bool threw = false;
+  try {
+    basalt::CamCalib::attachSolverOptions(opts, "selftest");
+  } catch (const std::exception &) {
+    threw = true;
+  }
+  ok = ok && threw;
   return check(ok, "window_widgets_edit_solver_options");
 }
 
@@ -1263,6 +1279,157 @@ bool fourTermResultLocksIntrinsics() {
   ok = ok && o.applyIntrinsicsRule(false) == IntrinsicsRule::ON_WARNING &&
        o.opt_intr;
   return check(ok, "four_term_result_locks_intrinsics");
+}
+
+// Every field of two calibrations is equal, bit for bit.
+bool sameCalibration(const basalt::Calibration<double> &a,
+                     const basalt::Calibration<double> &b) {
+  bool ok = a.T_i_c.size() == b.T_i_c.size() &&
+            a.intrinsics.size() == b.intrinsics.size() &&
+            a.resolution == b.resolution &&
+            a.vignette.size() == b.vignette.size();
+  for (size_t i = 0; ok && i < a.T_i_c.size(); i++) {
+    ok = a.T_i_c[i].matrix() == b.T_i_c[i].matrix();
+  }
+  for (size_t i = 0; ok && i < a.intrinsics.size(); i++) {
+    ok = a.intrinsics[i].getName() == b.intrinsics[i].getName() &&
+         a.intrinsics[i].getParam() == b.intrinsics[i].getParam();
+    const auto *ra = std::get_if<basalt::PinholeRadtan8Camera<double>>(
+        &a.intrinsics[i].variant);
+    const auto *rb = std::get_if<basalt::PinholeRadtan8Camera<double>>(
+        &b.intrinsics[i].variant);
+    ok = ok && (ra == nullptr) == (rb == nullptr) &&
+         (ra == nullptr || ra->getRpmax() == rb->getRpmax());
+  }
+  for (size_t i = 0; ok && i < a.vignette.size(); i++) {
+    ok = a.vignette[i].minTimeNs() == b.vignette[i].minTimeNs() &&
+         a.vignette[i].getTimeIntervalNs() ==
+             b.vignette[i].getTimeIntervalNs() &&
+         a.vignette[i].getKnots() == b.vignette[i].getKnots();
+  }
+  return ok && a.calib_accel_bias.getParam() == b.calib_accel_bias.getParam() &&
+         a.calib_gyro_bias.getParam() == b.calib_gyro_bias.getParam() &&
+         a.imu_update_rate == b.imu_update_rate &&
+         a.accel_noise_std == b.accel_noise_std &&
+         a.gyro_noise_std == b.gyro_noise_std &&
+         a.accel_bias_std == b.accel_bias_std &&
+         a.gyro_bias_std == b.gyro_bias_std &&
+         a.cam_time_offset_ns == b.cam_time_offset_ns;
+}
+
+// A calibration with two cameras of the given model and every field set.
+basalt::Calibration<double> fullCalibration(const std::string &type) {
+  using Cam = basalt::GenericCamera<double>;
+  basalt::Calibration<double> calib;
+  for (int c = 0; c < 2; c++) {
+    Cam cam = Cam::fromString(type);
+    Eigen::VectorXd inc = Eigen::VectorXd::Zero(cam.getParam().size());
+    inc.head<4>() << 600.123456789 + c, 601.5, 400.25, 300.75;
+    for (int k = 4; k < inc.size(); k++) inc[k] = 0.1 / (k + c + 1);
+    if (type == "ds" || type == "eucm" || type == "ucm") inc[4] = 0.55;
+    cam.applyInc(inc);
+    if (type == "pinhole-radtan8") {
+      Eigen::Matrix<double, 12, 1> p = cam.getParam();
+      cam.variant = basalt::PinholeRadtan8Camera<double>(p, 1.25 + c);
+    }
+    calib.intrinsics.push_back(cam);
+    calib.T_i_c.emplace_back(
+        Sophus::SO3d::exp(Eigen::Vector3d(0.1, -0.2, 0.3 + c)),
+        Eigen::Vector3d(0.05, -0.012345678901, 0.003 * c));
+    calib.resolution.emplace_back(1280, 800);
+    basalt::RdSpline<1, 4, double> spline(5000000000LL, 0);
+    for (int k = 0; k < 6; k++) {
+      spline.knotsPushBack(Eigen::Matrix<double, 1, 1>(1.0 - 0.01 * k));
+    }
+    calib.vignette.push_back(spline);
+  }
+  calib.calib_accel_bias.setRandom();
+  calib.calib_gyro_bias.setRandom();
+  calib.imu_update_rate = 200.0;
+  calib.accel_noise_std.setConstant(0.0214);
+  calib.gyro_noise_std.setConstant(0.00123);
+  calib.accel_bias_std.setConstant(0.000321);
+  calib.gyro_bias_std.setConstant(0.0000456);
+  calib.cam_time_offset_ns = -5000000000123LL;  // beyond int32
+  return calib;
+}
+
+// calibration.yaml and calibration.json of the same calibration load back as
+// the same calibration, for every camera model, with no warning.
+bool yamlAndJsonLoadTheSame() {
+  bool ok = true;
+  for (const std::string type :
+       {"pinhole", "pinhole-radtan8", "kb4", "ds", "eucm", "ucm"}) {
+    const basalt::Calibration<double> calib = fullCalibration(type);
+    std::stringstream json;
+    {
+      cereal::JSONOutputArchive out(json);
+      out(calib);
+    }
+    basalt::Calibration<double> from_json;
+    {
+      cereal::JSONInputArchive in(json);
+      in(from_json);
+    }
+    std::vector<std::string> warnings;
+    const basalt::Calibration<double> from_yaml = basalt::calibFromYaml(
+        YAML::Load(basalt::calibToYaml(calib)), warnings);
+    const bool same = sameCalibration(from_json, from_yaml) &&
+                      sameCalibration(calib, from_yaml) && warnings.empty();
+    if (!same) std::cerr << "  differs for " << type << std::endl;
+    ok = ok && same;
+  }
+  return check(ok, "yaml_and_json_load_the_same");
+}
+
+// What the YAML reader accepts, warns about and refuses.
+bool yamlReaderLimits() {
+  const std::string head = "intrinsics: [{camera_type: ";
+  const auto load = [](const std::string &text,
+                       std::vector<std::string> &warnings) {
+    return basalt::calibFromYaml(YAML::Load(text), warnings);
+  };
+  const auto refused = [&load](const std::string &text) {
+    std::vector<std::string> warnings;
+    try {
+      load(text, warnings);
+    } catch (const std::runtime_error &) {
+      return true;
+    }
+    return false;
+  };
+  const auto pose = [](const std::string &q) {
+    return "T_imu_cam: [{px: 0, py: 0, pz: 0, " + q + "}]\n";
+  };
+  const std::string pinhole =
+      head + "pinhole, intrinsics: {fx: 1, fy: 1, cx: 0, cy: 0}}]\n";
+  const std::string unit = "qx: 0, qy: 0, qz: 0, qw: 1";
+  // The variant's first model is not taken for an unknown name.
+  bool ok = refused(pose(unit) + head +
+                    "pinhole-radtan9, intrinsics: {fx: 1}}]\n");
+  ok = ok && refused(pose("qx: 0, qy: 0, qz: 0, qw: .nan") + pinhole);
+  ok = ok && refused(pose("qx: 0, qy: 0, qz: 0, qw: 0.5") + pinhole);
+  // A hand-typed quaternion is normalised, with a warning.
+  std::vector<std::string> warnings;
+  const auto typed =
+      load(pose("qx: 0.7071, qy: 0, qz: 0, qw: 0.7071") + pinhole, warnings);
+  ok = ok && std::abs(typed.T_i_c[0].unit_quaternion().norm() - 1.0) < 1e-15;
+  // Every optional field missing: loads, one warning each, plus the pose.
+  ok = ok && warnings.size() == 10;
+  // A radtan8 camera without rpmax computes it, as before rpmax was written.
+  warnings.clear();
+  const auto old = load(pose(unit) + head +
+                            "pinhole-radtan8, intrinsics: {fx: 500, fy: 500, "
+                            "cx: 320, cy: 240, k1: 0.1, k2: 0, p1: 0, p2: 0, "
+                            "k3: 0, k4: 0, k5: 0, k6: 0}}]\n",
+                        warnings);
+  Eigen::Matrix<double, 12, 1> p;
+  p << 500, 500, 320, 240, 0.1, 0, 0, 0, 0, 0, 0, 0;
+  const auto *r = std::get_if<basalt::PinholeRadtan8Camera<double>>(
+      &old.intrinsics[0].variant);
+  ok = ok && r != nullptr &&
+       r->getRpmax() == basalt::PinholeRadtan8Camera<double>(p).getRpmax();
+  return check(ok, "yaml_reader_limits");
 }
 
 }  // namespace
@@ -1303,5 +1470,7 @@ int main() {
   if (!runAllResetsSolverOptions()) return 1;
   if (!windowWidgetsEditSolverOptions()) return 1;
   if (!fourTermResultLocksIntrinsics()) return 1;
+  if (!yamlAndJsonLoadTheSame()) return 1;
+  if (!yamlReaderLimits()) return 1;
   return 0;
 }

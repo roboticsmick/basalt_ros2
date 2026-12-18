@@ -78,7 +78,7 @@ CamCalib::CamCalib(const std::string &dataset_path,
       show_vign("ui.show_vign", false, false, true),
       show_ids("ui.show_ids", false, false, true) {
   if (window_) {
-    attachSolverOptions();
+    attachSolverOptions(solver_opts_, "ui");
     initGui();
   }
 
@@ -93,22 +93,6 @@ CamCalib::CamCalib(const std::string &dataset_path,
 }
 
 CamCalib::~CamCalib() { waitForDetection(); }
-
-void CamCalib::attachSolverOptions() {
-  // NOTE: the panel lists widgets in registration order, so this runs before
-  // initGui, which adds the buttons after these.
-  // WHY: Attach throws when the name exists, and Pangolin keeps a reference
-  // to the field until the process ends. Only one calibrator with a window
-  // may exist per process, which holds for both executables.
-  pangolin::Var<double>::Attach("ui.huber_thresh", solver_opts_.huber_thresh,
-                                0.1, 10.0);
-  pangolin::Var<bool>::Attach("ui.opt_intr", solver_opts_.opt_intr, false,
-                              true);
-  pangolin::Var<bool>::Attach("ui.opt_until_converge",
-                              solver_opts_.opt_until_convg, false, true);
-  pangolin::Var<double>::Attach("ui.stop_thresh", solver_opts_.stop_thresh,
-                                1e-10, 0.01, true);
-}
 
 void CamCalib::initGui() {
   pangolin::CreateWindowAndBind("Main", 1600, 1000);

@@ -22,6 +22,7 @@ from typing import Any
 import cv2
 import numpy as np
 import pytest
+import yaml
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -2438,6 +2439,34 @@ def test_imu_stage_keeps_a_four_term_result_four_term(tmp_path: Path, motion_bag
     assert proc.stdout.count('Current error') > 1
 
 
+def test_yaml_output_holds_the_same_values_as_the_json(tmp_path: Path, motion_bag: Path) -> None:
+    """Both steps write every calibration.json field into calibration.yaml, value for value, with comments."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    camera = _run_bag(motion_bag, result, grid, ['pinhole-radtan8'], extra=('--output-format', 'yaml'))
+    assert camera.returncode == 0, camera.stdout[-2000:] + camera.stderr[-2000:]
+    for step in ('camera', 'imu'):
+        if step == 'imu':
+            proc = _run_imu_gui(motion_bag, result, grid, IMU_SOLVE, extra=('--output-format', 'yaml'))
+            assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
+        from_json = json.loads((result / 'calibration.json').read_text())['value0']
+        text = (result / 'calibration.yaml').read_text()
+        assert yaml.safe_load(text) == from_json, step
+        assert text.count('#') > 10, 'the YAML lost its comments'
+
+
+def test_yaml_output_holds_the_vignette_as_the_json_does(tmp_path: Path, frames) -> None:
+    """calibration.yaml holds the vignette in the layout of calibration.json."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    proc = _run_gui(dataset, tmp_path / 'out', grid, ['pinhole-radtan8'], ('run_all', 'compute_vign', 'save_calib'),
+                    ('--output-format', 'yaml'))
+    assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
+    from_json = json.loads((tmp_path / 'out' / 'calibration.json').read_text())['value0']
+    assert len(from_json['vignette']) == 1 and len(from_json['vignette'][0]['value2']) > 1
+    assert yaml.safe_load((tmp_path / 'out' / 'calibration.yaml').read_text()) == from_json
+
+
 def _corner_counts(proc: subprocess.CompletedProcess[str]) -> set[str]:
     return set(re.findall(r'num[ _]points (\d+)', proc.stdout))
 
@@ -2561,12 +2590,22 @@ IMU_BUTTONS = ('load_dataset', 'detect_corners', 'init_cam_poses', 'init_cam_imu
 IMU_CODE_AFTER_LOAD = {b: (0 if b in ('load_dataset', 'detect_corners') else 1) for b in IMU_BUTTONS}
 
 
+@pytest.fixture(scope='module')
+def motion_camera_result(tmp_path_factory, motion_bag: Path) -> Path:
+    """Camera step of motion_bag, made once; each test copies it."""
+    root = tmp_path_factory.mktemp('motion_camera')
+    proc = _run_bag(motion_bag, root / 'result', _aprilgrid(root), ['pinhole'])
+    assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
+    return root / 'result'
+
+
 @pytest.mark.parametrize('button', IMU_BUTTONS)
-def test_imu_gui_quit_presses_every_button_without_a_window(tmp_path: Path, motion_bag: Path, button: str) -> None:
+def test_imu_gui_quit_presses_every_button_without_a_window(tmp_path: Path, motion_bag: Path,
+                                                            motion_camera_result: Path, button: str) -> None:
     """Each button, straight after load_dataset and after a converged solve, runs with no window and no display."""
     grid = _aprilgrid(tmp_path)
     result = tmp_path / 'result'
-    assert _run_bag(motion_bag, result, grid, ['pinhole']).returncode == 0
+    shutil.copytree(motion_camera_result, result)
     alone = _run_imu_gui(motion_bag, result, grid, ('load_dataset', button))
     assert alone.returncode == IMU_CODE_AFTER_LOAD[button], alone.stdout[-2000:] + alone.stderr[-2000:]
     assert IMU_CODE_AFTER_LOAD[button] == 0 or 'ERROR: ' in alone.stderr, alone.stderr[-2000:]

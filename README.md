@@ -127,7 +127,7 @@ Recording: Stereo + IMU (20 fps, oak_ffc_3p_stereo_imu_calibration.yaml)
   └── Step 2: basalt_calibrate_imu  → <result-path>/calibration.json + .yaml, cameras + IMU
 ```
 
-Run step 1 and then step 2 with the same recording and the same `--result-path`. Use a new `--result-path` for each recording. `--output-format yaml` writes YAML as well as JSON. YAML supports comments, so it is the one to edit.
+Run step 1 and then step 2 with the same recording and the same `--result-path`. Use a new `--result-path` for each recording. `--output-format yaml` writes `calibration.yaml` beside `calibration.json`, with the same keys and values, plus comments. `visual_odometry_node` and `calibration_publisher_node` read either file. `basalt_calibrate_imu` reads only `calibration.json`, so an edit to the YAML does not reach the next step.
 
 | In the result folder | Written by | What it holds |
 | --- | --- | --- |
@@ -442,7 +442,7 @@ In the window, the spline plots (solid) should follow the raw IMU data (dashed).
 
 ### 2.6 Step 3: Merge Calibrations and Generate Deployment Files
 
-Merges the stereo+IMU and 3-camera calibrations into a single combined file, and generates `camera_info_manager` YAMLs so the camera driver publishes the Basalt-derived calibration instead of the device's own EEPROM calibration (which is stale on shipped robots). This step and the script below are written against the OAK-FFC-3P three-camera layout; a different camera count or layout needs the script adapted.
+Merges the stereo+IMU and 3-camera calibrations into a single combined file, keeping `rpmax` and each camera's vignette, and generates `camera_info_manager` YAMLs so the camera driver publishes the Basalt-derived calibration instead of the device's own EEPROM calibration (which is stale on shipped robots). This step and the script below are written against the OAK-FFC-3P three-camera layout; a different camera count or layout needs the script adapted.
 
 Name the `--output-dir` after the robot ID, date, and camera rig so results are traceable. The four filenames inside are always fixed. The folder name is the label.
 
@@ -454,6 +454,8 @@ python3 $DEV_HOME/ros2_ws/src/basalt_ros2/scripts/generate_calibration_files.py 
 ```
 
 Output folder convention: `<robot-id>_<YYYYMMDD>_<rig>_calibration`.
+
+The scripts need NumPy, SciPy, PyYAML and OpenCV, which `rosdep install` brings in. `generate_stereo_camera_info.py` is tested with OpenCV 4.6, the ROS Jazzy version, and with OpenCV 5.0.
 
 ```text
 config/calibration/

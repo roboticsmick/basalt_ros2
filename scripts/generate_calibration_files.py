@@ -23,13 +23,27 @@
 #
 
 import argparse
-import copy
 import json
 import os
+import re
 
 import numpy as np
 import yaml
 from scipy.spatial.transform import Rotation
+
+
+class CalibYamlLoader(yaml.SafeLoader):
+    """SafeLoader that also reads 1e-08 as a float.
+
+    WHY: basalt_calibrate writes some doubles with no decimal point, such as
+    1e-08, and YAML 1.1, which PyYAML follows, reads those as strings.
+    """
+
+
+CalibYamlLoader.add_implicit_resolver(
+    'tag:yaml.org,2002:float',
+    re.compile(r'^[-+]?[0-9]+(?:\.[0-9]*)?[eE][-+]?[0-9]+$'),
+    list('-+0123456789'))
 
 
 # ---------------------------------------------------------------------------
@@ -40,20 +54,32 @@ def load_calib(path):
     ext = os.path.splitext(path)[1].lower()
     with open(path, 'r') as f:
         if ext in ('.yaml', '.yml'):
-            return yaml.safe_load(f)
+            return yaml.load(f, Loader=CalibYamlLoader)
         else:
             return json.load(f)['value0']
+
+
+def merged_vignette(stereo, three_cam, si_left, si_right, tc_rgb):
+    """Vignette entries of the three output cameras, or [] unless both inputs have one per camera.
+
+    Basalt holds one vignette spline per camera, by camera index.
+    """
+    # WHY: the stereo file's list was copied whole, so a three-camera result
+    # got two entries, and the left camera's could land on the wrong camera.
+    sv, tv = stereo.get('vignette', []), three_cam.get('vignette', [])
+    if len(sv) != len(stereo['intrinsics']) or len(tv) != len(three_cam['intrinsics']):
+        return []
+    return [sv[si_left], sv[si_right], tv[tc_rgb]]
 
 
 def save_calib(data, path):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     ext = os.path.splitext(path)[1].lower()
     if ext in ('.yaml', '.yml'):
-        clean = copy.deepcopy(data)
-        for intr in clean.get('intrinsics', []):
-            intr.get('intrinsics', {}).pop('rpmax', None)
+        # WHY: rpmax was dropped here, so the node computed its own valid image
+        # area from the YAML and loaded a different camera than from the JSON.
         with open(path, 'w') as f:
-            yaml.dump(clean, f, default_flow_style=False, sort_keys=False)
+            yaml.dump(data, f, default_flow_style=False, sort_keys=False)
     else:
         with open(path, 'w') as f:
             json.dump({'value0': data}, f, indent=4)
@@ -289,7 +315,7 @@ Example:
         'accel_bias_std':    stereo['accel_bias_std'],
         'gyro_bias_std':     stereo['gyro_bias_std'],
         'cam_time_offset_ns': stereo['cam_time_offset_ns'],
-        'vignette':          stereo.get('vignette', []),
+        'vignette':          merged_vignette(stereo, three_cam, si_left, si_right, tc_rgb),
     }
 
     os.makedirs(args.output_dir, exist_ok=True)

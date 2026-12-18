@@ -49,6 +49,7 @@
 #include <cereal/archives/json.hpp>
 #include <cereal/cereal.hpp>
 #include <nlohmann/json.hpp>
+#include <basalt/calibration/calib_yaml_io.h>
 #include <yaml-cpp/yaml.h>
 #include <fstream>
 #include <cv_bridge/cv_bridge.hpp>
@@ -75,167 +76,15 @@ namespace basalt
     return calib;
   }
 
-  // Helper function to load calibration from YAML file
+  /// @brief Read calibration.yaml with calibFromYaml and log each optional
+  /// field that was missing.
   Calibration<double> loadCalibrationFromYAML(const std::string &calib_path)
   {
-    Calibration<double> calib;
-
-    try
-    {
-      YAML::Node root = YAML::LoadFile(calib_path);
-
-      // Load T_imu_cam transforms (IMU to camera extrinsics)
-      if (!root["T_imu_cam"])
-      {
-        throw std::runtime_error("Missing 'T_imu_cam' in calibration YAML");
-      }
-
-      for (const auto &tf : root["T_imu_cam"])
-      {
-        // Extract translation
-        Eigen::Vector3d translation(
-            tf["px"].as<double>(),
-            tf["py"].as<double>(),
-            tf["pz"].as<double>());
-
-        // Extract quaternion (xyzw order)
-        Eigen::Quaterniond quat(
-            tf["qw"].as<double>(),  // w
-            tf["qx"].as<double>(),  // x
-            tf["qy"].as<double>(),  // y
-            tf["qz"].as<double>()); // z
-
-        Sophus::SE3d T_imu_cam = Sophus::SE3d(quat, translation);
-        calib.T_i_c.emplace_back(T_imu_cam);
-      }
-
-      // Load camera intrinsics
-      if (!root["intrinsics"])
-      {
-        throw std::runtime_error("Missing 'intrinsics' in calibration YAML");
-      }
-
-      for (const auto &cam_node : root["intrinsics"])
-      {
-        std::string cam_type = cam_node["camera_type"].as<std::string>();
-
-        // Extract intrinsic parameters
-        const auto &intr_params = cam_node["intrinsics"];
-        double fx = intr_params["fx"].as<double>();
-        double fy = intr_params["fy"].as<double>();
-        double cx = intr_params["cx"].as<double>();
-        double cy = intr_params["cy"].as<double>();
-
-        GenericCamera<double> cam;
-
-        if (cam_type == "pinhole-radtan8")
-        {
-          // Pinhole with radtan8 distortion (12 parameters)
-          // Order: fx, fy, cx, cy, k1, k2, p1, p2, k3, k4, k5, k6
-          Eigen::Matrix<double, 12, 1> radtan8_params;
-          radtan8_params << fx, fy, cx, cy,
-              intr_params["k1"].as<double>(),
-              intr_params["k2"].as<double>(),
-              intr_params["p1"].as<double>(),
-              intr_params["p2"].as<double>(),
-              intr_params["k3"].as<double>(),
-              intr_params["k4"].as<double>(),
-              intr_params["k5"].as<double>(),
-              intr_params["k6"].as<double>();
-          PinholeRadtan8Camera<double> radtan8_cam(radtan8_params);
-          cam.variant = radtan8_cam;
-        }
-        else if (cam_type == "pinhole")
-        {
-          // Standard pinhole model (4 parameters): fx, fy, cx, cy
-          Eigen::Matrix<double, 4, 1> pinhole_params;
-          pinhole_params << fx, fy, cx, cy;
-          PinholeCamera<double> pinhole_cam(pinhole_params);
-          cam.variant = pinhole_cam;
-        }
-        else
-        {
-          throw std::runtime_error("Unsupported camera type: " + cam_type);
-        }
-
-        calib.intrinsics.emplace_back(cam);
-      }
-
-      // Load resolution if available
-      if (root["resolution"] && root["resolution"].IsSequence())
-      {
-        for (const auto &res : root["resolution"])
-        {
-          if (res.IsSequence() && res.size() >= 2)
-          {
-            calib.resolution.emplace_back(res[0].as<int>(), res[1].as<int>());
-          }
-        }
-      }
-
-      // Load IMU parameters — warn on missing fields so users don't run with silent bad defaults
-      const auto calib_log = rclcpp::get_logger("basalt_calibration");
-
-      if (root["imu_update_rate"])
-      {
-        calib.imu_update_rate = root["imu_update_rate"].as<double>();
-      }
-      else
-      {
-        RCLCPP_WARN(calib_log,
-                    "imu_update_rate missing from calibration YAML — defaulting to %.0f Hz. "
-                    "This scales IMU noise weighting (sigma_d = sigma_c * sqrt(rate)). "
-                    "Add imu_update_rate to your calibration file.",
-                    calib.imu_update_rate);
-      }
-
-      auto load_vec3 = [&](const char *key, Eigen::Vector3d &out)
-      {
-        if (root[key] && root[key].IsSequence() && root[key].size() == 3)
-          out = Eigen::Vector3d(root[key][0].as<double>(),
-                                root[key][1].as<double>(),
-                                root[key][2].as<double>());
-        else
-          RCLCPP_WARN(calib_log, "'%s' missing from calibration YAML — using default values.", key);
-      };
-      load_vec3("accel_noise_std", calib.accel_noise_std);
-      load_vec3("gyro_noise_std", calib.gyro_noise_std);
-      load_vec3("accel_bias_std", calib.accel_bias_std);
-      load_vec3("gyro_bias_std", calib.gyro_bias_std);
-
-      if (root["calib_accel_bias"] && root["calib_accel_bias"].IsSequence() && root["calib_accel_bias"].size() == 9)
-      {
-        for (int i = 0; i < 9; ++i)
-          calib.calib_accel_bias.getParam()(i) = root["calib_accel_bias"][i].as<double>();
-      }
-      else
-      {
-        RCLCPP_WARN(calib_log,
-                    "calib_accel_bias missing or wrong size in calibration YAML — "
-                    "using zero bias. VIO will estimate accelerometer bias online from scratch.");
-      }
-
-      if (root["calib_gyro_bias"] && root["calib_gyro_bias"].IsSequence() && root["calib_gyro_bias"].size() == 12)
-      {
-        for (int i = 0; i < 12; ++i)
-          calib.calib_gyro_bias.getParam()(i) = root["calib_gyro_bias"][i].as<double>();
-      }
-      else
-      {
-        RCLCPP_WARN(calib_log,
-                    "calib_gyro_bias missing or wrong size in calibration YAML — "
-                    "using zero bias. VIO will estimate gyroscope bias online from scratch.");
-      }
-
-      if (root["cam_time_offset_ns"])
-        calib.cam_time_offset_ns = root["cam_time_offset_ns"].as<int64_t>();
-
-      return calib;
-    }
-    catch (const std::exception &e)
-    {
-      throw std::runtime_error(std::string("Failed to load calibration YAML: ") + e.what());
-    }
+    std::vector<std::string> warnings;
+    Calibration<double> calib = loadCalibrationYaml(calib_path, warnings);
+    for (const auto &w : warnings)
+      RCLCPP_WARN(rclcpp::get_logger("basalt_calibration"), "calibration YAML: %s", w.c_str());
+    return calib;
   }
 
   VisualOdometerNode::VisualOdometerNode(const rclcpp::NodeOptions &options)

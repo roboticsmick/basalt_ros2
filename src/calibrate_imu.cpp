@@ -166,8 +166,8 @@ int main(int argc, char **argv) {
   app.add_option("--skip-images", skip_images, "Number of images to skip");
   app.add_option("--output-format", output_format,
                  "Output format: json (default) or yaml. "
-                 "When yaml is chosen both calibration.json and calibration.yaml "
-                 "are written — JSON is kept so the result is readable by other tools.");
+                 "yaml also writes calibration.yaml beside calibration.json, with "
+                 "the same keys and values, with comments.");
 
   addScriptOptions(app, cam_topics, gui_press, gui_quit, opt_cam_time_offset,
                    opt_intr);

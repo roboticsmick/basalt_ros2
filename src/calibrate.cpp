@@ -184,8 +184,8 @@ int main(int argc, char **argv) {
                  "this order (default: every image topic, alphabetical).");
   app.add_option("--output-format", output_format,
                  "Output format: json (default) or yaml. "
-                 "When yaml is chosen both calibration.json and calibration.yaml "
-                 "are written — JSON is kept for the basalt_calibrate_imu pipeline step.");
+                 "yaml also writes calibration.yaml beside calibration.json, with "
+                 "the same keys and values, with comments.");
 
   app.add_flag("--no-gui", no_gui,
                "Run every stage without the GUI: detect, init, optimise to "

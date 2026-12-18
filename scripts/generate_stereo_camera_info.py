@@ -21,6 +21,7 @@ Example:
 import argparse
 import json
 import os
+import re
 from typing import Any
 
 import cv2
@@ -29,25 +30,30 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 import yaml
 
+
+class CalibYamlLoader(yaml.SafeLoader):
+    """SafeLoader that also reads 1e-08 as a float.
+
+    WHY: basalt_calibrate writes some doubles with no decimal point, such as
+    1e-08, and YAML 1.1, which PyYAML follows, reads those as strings.
+    """
+
+
+CalibYamlLoader.add_implicit_resolver(
+    'tag:yaml.org,2002:float',
+    re.compile(r'^[-+]?[0-9]+(?:\.[0-9]*)?[eE][-+]?[0-9]+$'),
+    list('-+0123456789'))
+
 GRID_COLS = 64
 GRID_ROWS = 40
 UNDISTORT_ITERS = 100
 MAX_ROUNDTRIP_PX = 0.01
 
-# Basalt parameter order per model, used when the YAML stores raw_params.
-RAW_PARAM_NAMES = {
-    'kb4': ('fx', 'fy', 'cx', 'cy', 'k1', 'k2', 'k3', 'k4'),
-    'pinhole': ('fx', 'fy', 'cx', 'cy'),
-    'pinhole-radtan8': ('fx', 'fy', 'cx', 'cy', 'k1', 'k2', 'p1', 'p2',
-                        'k3', 'k4', 'k5', 'k6', 'rpmax'),
-}
-
-
 def load_calib(path: str) -> dict[str, Any]:
     """Load a Basalt calibration from .yaml/.yml or .json (``value0`` root)."""
     with open(path, 'r', encoding='utf-8') as f:
         if os.path.splitext(path)[1].lower() in ('.yaml', '.yml'):
-            data = yaml.safe_load(f)
+            data = yaml.load(f, Loader=CalibYamlLoader)
         else:
             data = json.load(f)['value0']
     if 'intrinsics' not in data or 'T_imu_cam' not in data:
@@ -70,14 +76,6 @@ def basalt_to_opencv(entry: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, str
     (OpenCV fisheye, identical to Basalt kb4).
     """
     intr = entry['intrinsics']
-    # WHY: basalt_calibrate's YAML writer stores some models (e.g. kb4) as an
-    # unnamed raw_params list, while the JSON uses named keys; a YAML input
-    # failed with KeyError 'fx' until both layouts were accepted.
-    if 'raw_params' in intr:
-        names = RAW_PARAM_NAMES.get(entry['camera_type'])
-        if names is None or len(names) != len(intr['raw_params']):
-            raise ValueError(f'Cannot map raw_params for {entry["camera_type"]}')
-        intr = dict(zip(names, intr['raw_params']))
     K = np.array([[intr['fx'], 0.0, intr['cx']],
                   [0.0, intr['fy'], intr['cy']],
                   [0.0, 0.0, 1.0]])
@@ -228,8 +226,10 @@ def main() -> None:
           f't = {np.round(T_r_l[:3, 3], 4).tolist()} m')
 
     (K1, D1), (K2, D2) = fitted
+    # WHY: OpenCV 5 rejects a flat (3,) translation in stereoRectify with a
+    # gemm assertion; OpenCV 4 accepted it. A 3x1 column works in both.
     R1, R2, P1, P2, _, _, _ = cv2.stereoRectify(
-        K1, D1, K2, D2, (w, h), T_r_l[:3, :3], T_r_l[:3, 3],
+        K1, D1, K2, D2, (w, h), T_r_l[:3, :3], T_r_l[:3, 3].reshape(3, 1),
         flags=cv2.CALIB_ZERO_DISPARITY, alpha=args.alpha)
 
     os.makedirs(args.output_dir, exist_ok=True)

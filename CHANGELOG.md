@@ -11,6 +11,7 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 - `basalt_calibrate` and `basalt_calibrate_imu` keep every finished step in `runs/<yyyymmddhhmmss>_camera/` or `runs/<yyyymmddhhmmss>_imu/` in the result folder and never overwrite it. The files directly in the result folder are copies of the newest finished step, under the same names as before. `RunFolder` in `basalt/calibration/calibration_helper.h` does this for both programs.
 - `basalt_calibrate_imu` writes `run_status_imu.json`: convergence, corners, mean error, gravity, camera time offset and the camera calibration it started from. A new camera result removes the copy in the result folder.
 - `basalt_calibrate_imu --opt-intr` starts with `opt_intr` ticked, so `optimize` also changes the camera intrinsics. For tests; not advised.
+- `package.xml`: `python3-numpy`, `python3-opencv`, `python3-scipy` and `python3-yaml`, which the scripts in `scripts/` need.
 
 ### Changed
 
@@ -22,11 +23,20 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 - `saveCalibFiles` writes into a folder only; the older `calibration.yaml` is moved aside by `RunFolder::finish`. `readWholeFile` in `basalt/utils/filesystem.h` reads a file and reports a read that stopped part way.
 - `--gui-press` with `--gui-quit` opens no window in either program, so it runs with no display and needs no `PANGOLIN_WINDOW_URI=headless://`. The GUI script tests run with `DISPLAY`, `WAYLAND_DISPLAY` and `PANGOLIN_WINDOW_URI` removed.
 - `basalt_calibrate` and `basalt_calibrate_imu` keep their solver options in `CamSolverOptions` and `CamImuSolverOptions` (`basalt/calibration/calibration_helper.h`). The window's sliders and tick boxes edit those fields; names, ranges and defaults are unchanged.
+- `visual_odometry_node` and `calibration_publisher_node` read `calibration.yaml` with one shared reader, `calibFromYaml` in `basalt/calibration/calib_yaml_io.h`. Every Basalt camera model loads and an unknown one is refused. A pose quaternion up to 1e-3 from unit length, as a hand-typed 0.7071 is, is normalised with a warning; one further off or not finite is refused.
 
 ### Fixed
 
 - `basalt_calibrate` GUI: `save_calib` after a new solve left the `run_status.json` and `per_image_reprojection.csv` of the earlier `run_all` in place, and `export_mono_intrinsics.py` accepted them for the new calibration. They are removed when the calibration differs.
 - `basalt_calibrate_imu`: `opt_intr` is switched off, with a warning, when every camera of the camera result is pinhole-radtan8 with k3 to k6 at 0. The camera-IMU solve ignores the four-term lock, so a ticked `opt_intr` turned a four-term result into an eight-term one. With any other result `opt_intr` stays as set and a warning says it changes the intrinsics.
+- `calibration.yaml` holds every field of `calibration.json` under the same keys, with the same values. It left out `rpmax` and the vignette, and wrote kb4, ds, eucm and ucm cameras as an unnamed `raw_params` list that neither node could read. Without `rpmax` the node computed its own valid image area, so a YAML could load a different camera than its JSON. The pose quaternion is now read as stored, as from JSON.
+- `generate_stereo_camera_info.py` stopped with a `gemm` assertion under OpenCV 5: `stereoRectify` now gets the translation as a 3x1 column. It runs with OpenCV 4.6 and 5.0.
+- `generate_calibration_files.py` and `generate_stereo_camera_info.py` read a value such as `1e-08` in `calibration.yaml` as a string: YAML 1.1 needs a decimal point. They now read it as a number.
+- `generate_calibration_files.py` left `rpmax` out of the merged YAML, and gave the three-camera result the two vignette entries of the stereo file. It now keeps `rpmax` and takes each camera's own vignette entry, or none.
+
+### Removed
+
+- `generate_stereo_camera_info.py` no longer reads `raw_params`; `calibration.yaml` names every parameter.
 
 ## 2026-12-17
 

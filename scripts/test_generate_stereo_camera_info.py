@@ -35,18 +35,15 @@ def _run(calib_path: str, out_dir: str) -> dict:
         return yaml.safe_load(f)
 
 
-def test_yaml_raw_params_matches_json_named_keys(tmp_path: pytest.TempPathFactory) -> None:
-    """Basalt YAML stores kb4 as raw_params; it must convert identically to the JSON form."""
+def test_yaml_and_json_give_the_same_camera_info(tmp_path: pytest.TempPathFactory) -> None:
+    """calibration.yaml carries the same named keys as calibration.json and converts identically.
+
+    Runs stereoRectify, which needs the translation as a 3x1 column under OpenCV 5.
+    """
     json_path = tmp_path / 'calibration.json'
     json_path.write_text(json.dumps({'value0': KB4_CALIB}))
-
-    raw = json.loads(json.dumps(KB4_CALIB))
-    for entry in raw['intrinsics']:
-        i = entry['intrinsics']
-        entry['intrinsics'] = {'raw_params': [i[k] for k in
-                                              ('fx', 'fy', 'cx', 'cy', 'k1', 'k2', 'k3', 'k4')]}
     yaml_path = tmp_path / 'calibration.yaml'
-    yaml_path.write_text(yaml.safe_dump(raw))
+    yaml_path.write_text(yaml.safe_dump(KB4_CALIB))
 
     from_json = _run(str(json_path), str(tmp_path / 'out_json'))
     from_yaml = _run(str(yaml_path), str(tmp_path / 'out_yaml'))

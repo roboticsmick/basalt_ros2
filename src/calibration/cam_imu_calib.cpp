@@ -153,34 +153,12 @@ CamImuCalib::CamImuCalib(const std::string &dataset_path,
       show_spline("ui.show_spline", true, false, true),
       show_data("ui.show_data", true, false, true) {
   if (window_) {
-    attachSolverOptions();
+    attachSolverOptions(solver_opts_, "ui");
     initGui();
   }
 }
 
 CamImuCalib::~CamImuCalib() { waitForDetection(); }
-
-void CamImuCalib::attachSolverOptions() {
-  // NOTE: the panel lists widgets in registration order, so this runs before
-  // initGui, which adds the buttons after these.
-  // WHY: Attach throws when the name exists, and Pangolin keeps a reference
-  // to the field until the process ends. Only one calibrator with a window
-  // may exist per process, which holds for both executables.
-  CamImuSolverOptions &o = solver_opts_;
-  pangolin::Var<bool>::Attach("ui.opt_intr", o.opt_intr, false, true);
-  pangolin::Var<bool>::Attach("ui.opt_poses", o.opt_poses, false, true);
-  pangolin::Var<bool>::Attach("ui.opt_corners", o.opt_corners, false, true);
-  pangolin::Var<bool>::Attach("ui.opt_cam_time_offset", o.opt_cam_time_offset,
-                              false, true);
-  pangolin::Var<bool>::Attach("ui.opt_imu_scale", o.opt_imu_scale, false,
-                              true);
-  pangolin::Var<bool>::Attach("ui.opt_mocap", o.opt_mocap, false, true);
-  pangolin::Var<double>::Attach("ui.huber_thresh", o.huber_thresh, 0.1, 10.0);
-  pangolin::Var<bool>::Attach("ui.opt_until_converge", o.opt_until_convg,
-                              false, true);
-  pangolin::Var<double>::Attach("ui.stop_thresh", o.stop_thresh, 1e-10, 0.01,
-                                true);
-}
 
 void CamImuCalib::initGui() {
   pangolin::CreateWindowAndBind("Main", 1600, 1000);
@@ -774,7 +752,7 @@ void CamImuCalib::initOptimization() {
 
   calib_opt->setG(g_a_init);
   calib_opt->init();
-  computeProjections();
+  if (window_) computeProjections();
   recomputeDataLog();
 
   std::cout << "Initialized optimization." << std::endl;
@@ -1116,109 +1094,107 @@ bool CamImuCalib::optimizeWithParam(bool print_info,
 
   bool converged = true;
 
-  if (calib_opt) {
-    // calib_opt->compute_projections();
-    double error;
-    double reprojection_error;
-    int num_points;
+  // calib_opt->compute_projections();
+  double error;
+  double reprojection_error;
+  int num_points;
 
-    auto start = std::chrono::high_resolution_clock::now();
+  auto start = std::chrono::high_resolution_clock::now();
 
-    const CamImuSolverOptions &o = solver_opts_;
-    converged = calib_opt->optimize(o.opt_intr, o.opt_poses, o.opt_corners,
-                                    o.opt_cam_time_offset, o.opt_imu_scale,
-                                    o.opt_mocap, o.huber_thresh, o.stop_thresh,
-                                    error,
-                                    num_points, reprojection_error);
+  const CamImuSolverOptions &o = solver_opts_;
+  converged = calib_opt->optimize(o.opt_intr, o.opt_poses, o.opt_corners,
+                                  o.opt_cam_time_offset, o.opt_imu_scale,
+                                  o.opt_mocap, o.huber_thresh, o.stop_thresh,
+                                  error,
+                                  num_points, reprojection_error);
 
-    auto finish = std::chrono::high_resolution_clock::now();
-    solved_ = std::isfinite(error);
-    last_step_ = {converged, num_points,
-                  num_points > 0 ? reprojection_error / num_points : 0};
-    if (!solved_) solver_opts_.opt_until_convg = false;
+  auto finish = std::chrono::high_resolution_clock::now();
+  solved_ = std::isfinite(error);
+  last_step_ = {converged, num_points,
+                num_points > 0 ? reprojection_error / num_points : 0};
+  if (!solved_) solver_opts_.opt_until_convg = false;
 
-    if (stats) {
-      stats->clear();
+  if (stats) {
+    stats->clear();
 
-      stats->emplace("energy_error", error);
-      stats->emplace("num_points", num_points);
-      if (num_points > 0) {
-        stats->emplace("mean_energy_error", error / num_points);
-        stats->emplace("reprojection_error", reprojection_error);
-        stats->emplace("mean_reprojection_error",
-                       reprojection_error / num_points);
-      }
+    stats->emplace("energy_error", error);
+    stats->emplace("num_points", num_points);
+    if (num_points > 0) {
+      stats->emplace("mean_energy_error", error / num_points);
+      stats->emplace("reprojection_error", reprojection_error);
+      stats->emplace("mean_reprojection_error",
+                     reprojection_error / num_points);
+    }
+  }
+
+  if (print_info) {
+    std::cout << "==================================" << std::endl;
+
+    for (size_t i = 0; i < vio_dataset->get_num_cams(); i++) {
+      std::cout << "intrinsics " << i << ": "
+                << calib_opt->getIntrinsics(i).transpose() << std::endl;
+      std::cout << "T_i_c" << i << ":\n"
+                << calib_opt->getCamT_i_c(i).matrix() << std::endl;
     }
 
-    if (print_info) {
-      std::cout << "==================================" << std::endl;
+    std::cout << "T_w_moc:\n"
+              << calib_opt->getT_w_moc().matrix() << std::endl;
 
-      for (size_t i = 0; i < vio_dataset->get_num_cams(); i++) {
-        std::cout << "intrinsics " << i << ": "
-                  << calib_opt->getIntrinsics(i).transpose() << std::endl;
-        std::cout << "T_i_c" << i << ":\n"
-                  << calib_opt->getCamT_i_c(i).matrix() << std::endl;
-      }
+    std::cout << "T_mark_i:\n"
+              << calib_opt->getT_mark_i().matrix() << std::endl;
 
-      std::cout << "T_w_moc:\n"
-                << calib_opt->getT_w_moc().matrix() << std::endl;
+    std::cout << "cam_time_offset_ns: " << calib_opt->getCamTimeOffsetNs()
+              << std::endl;
 
-      std::cout << "T_mark_i:\n"
-                << calib_opt->getT_mark_i().matrix() << std::endl;
+    std::cout << "mocap_time_offset_ns: " << calib_opt->getMocapTimeOffsetNs()
+              << std::endl;
+    {
+      Eigen::Vector3d accel_bias;
+      Eigen::Matrix3d accel_scale;
+      calib_opt->getAccelBias().getBiasAndScale(accel_bias, accel_scale);
 
-      std::cout << "cam_time_offset_ns: " << calib_opt->getCamTimeOffsetNs()
-                << std::endl;
+      std::cout << "accel_bias: " << accel_bias.transpose()
+                << "\naccel_scale:\n"
+                << Eigen::Matrix3d::Identity() + accel_scale << std::endl;
 
-      std::cout << "mocap_time_offset_ns: " << calib_opt->getMocapTimeOffsetNs()
-                << std::endl;
-      {
-        Eigen::Vector3d accel_bias;
-        Eigen::Matrix3d accel_scale;
-        calib_opt->getAccelBias().getBiasAndScale(accel_bias, accel_scale);
+      Eigen::Vector3d gyro_bias;
+      Eigen::Matrix3d gyro_scale;
+      calib_opt->getGyroBias().getBiasAndScale(gyro_bias, gyro_scale);
 
-        std::cout << "accel_bias: " << accel_bias.transpose()
-                  << "\naccel_scale:\n"
-                  << Eigen::Matrix3d::Identity() + accel_scale << std::endl;
-
-        Eigen::Vector3d gyro_bias;
-        Eigen::Matrix3d gyro_scale;
-        calib_opt->getGyroBias().getBiasAndScale(gyro_bias, gyro_scale);
-
-        std::cout << "gyro_bias: " << gyro_bias.transpose() << "\ngyro_scale:\n"
-                  << Eigen::Matrix3d::Identity() + gyro_scale << std::endl;
-      }
-
-      std::cout << " g " << calib_opt->getG().transpose()
-                << " norm: " << calib_opt->getG().norm() << " g_mocap: "
-                << (calib_opt->getT_w_moc().inverse().so3() * calib_opt->getG())
-                       .transpose()
-                << std::endl;
-
-      std::cout << "Current error: " << error << " num_points " << num_points
-                << " mean_error " << (num_points > 0 ? error / num_points : 0)
-                << " reprojection_error " << reprojection_error
-                << " mean reprojection "
-                << (num_points > 0 ? reprojection_error / num_points : 0)
-                << " opt_time "
-                << std::chrono::duration_cast<std::chrono::milliseconds>(
-                       finish - start)
-                       .count()
-                << "ms." << std::endl;
-
-      if (converged) std::cout << "Optimization Converged !!" << std::endl;
-
-      std::cout << "==================================" << std::endl;
+      std::cout << "gyro_bias: " << gyro_bias.transpose() << "\ngyro_scale:\n"
+                << Eigen::Matrix3d::Identity() + gyro_scale << std::endl;
     }
 
-    // calib_opt->compute_error(error, num_points);
-    // std::cerr << "after opt error: " << error << " num_points " <<
-    // num_points << std::endl;
+    std::cout << " g " << calib_opt->getG().transpose()
+              << " norm: " << calib_opt->getG().norm() << " g_mocap: "
+              << (calib_opt->getT_w_moc().inverse().so3() * calib_opt->getG())
+                     .transpose()
+              << std::endl;
 
-    if (show_gui) computeProjections();
-    if (window_) {
-      recomputeDataLog();
-      drawPlots();
-    }
+    std::cout << "Current error: " << error << " num_points " << num_points
+              << " mean_error " << (num_points > 0 ? error / num_points : 0)
+              << " reprojection_error " << reprojection_error
+              << " mean reprojection "
+              << (num_points > 0 ? reprojection_error / num_points : 0)
+              << " opt_time "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(
+                     finish - start)
+                     .count()
+              << "ms." << std::endl;
+
+    if (converged) std::cout << "Optimization Converged !!" << std::endl;
+
+    std::cout << "==================================" << std::endl;
+  }
+
+  // calib_opt->compute_error(error, num_points);
+  // std::cerr << "after opt error: " << error << " num_points " <<
+  // num_points << std::endl;
+
+  if (window_) {
+    computeProjections();
+    recomputeDataLog();
+    drawPlots();
   }
 
   return converged;

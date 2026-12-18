@@ -34,6 +34,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #pragma once
 
+#include <pangolin/var/var.h>
 #include <pangolin/display/image_view.h>
 #include <pangolin/gl/gldraw.h>
 #include <pangolin/image/image.h>
@@ -69,6 +70,13 @@ class CamCalib {
   /// @brief Read the grid, create cache_path if missing and, with a window,
   /// open it. The dataset is read by load_dataset, and the solver is set up
   /// by init_opt or run_all.
+  /// @param dataset_path recording to read: folder or bag file.
+  /// @param dataset_type reader for it, as --dataset-type.
+  /// @param aprilgrid_path grid description JSON.
+  /// @param cache_path result folder, also holding the corner caches.
+  /// @param cache_dataset_name file name stem of the caches, as --cache-name.
+  /// @param skip_images as --skip-images.
+  /// @param cam_types camera model of each camera, as --cam-types.
   /// @param show_gui false for a run with no buttons: no window, and corner
   /// detection finishes before its call returns.
   /// @param save_yaml also write calibration.yaml, the format
@@ -261,10 +269,29 @@ class CamCalib {
    */
   bool writeReprojectionReport(const std::string &path);
 
- private:
-  /// @brief Bind the window's solver option widgets to solver_opts_.
-  void attachSolverOptions();
+  /// @brief Bind a window's solver option widgets to the fields of opts.
+  /// @param opts options the widgets read and write; Pangolin keeps a
+  /// reference to them until the process ends.
+  /// @param prefix widget name prefix, "ui" for the window's panel.
+  /// @throws std::runtime_error when a widget of that name exists already.
+  /// @note The panel lists widgets in registration order, so call this before
+  /// initGui, which adds the buttons after these.
+  static void attachSolverOptions(CamSolverOptions &opts,
+                                  const std::string &prefix) {
+    // WHY: Attach throws when the name exists, and Pangolin keeps a reference
+    // to the field until the process ends. Only one calibrator with a window
+    // may exist per process, which holds for both executables.
+    pangolin::Var<double>::Attach(prefix + ".huber_thresh", opts.huber_thresh,
+                                  0.1, 10.0);
+    pangolin::Var<bool>::Attach(prefix + ".opt_intr", opts.opt_intr, false,
+                                true);
+    pangolin::Var<bool>::Attach(prefix + ".opt_until_converge",
+                                opts.opt_until_convg, false, true);
+    pangolin::Var<double>::Attach(prefix + ".stop_thresh", opts.stop_thresh,
+                                  1e-10, 0.01, true);
+  }
 
+ private:
   /// @brief Every stage of runHeadless, without its message about old files.
   /// @param max_iterations as for runHeadless.
   /// @param[out] saved set to true once the result is kept.
