@@ -41,6 +41,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -93,6 +94,120 @@ void warnAboutCutShortMcap(const std::string& path) {
                  "is used"
               << std::endl;
   }
+}
+
+/// @brief Bytes per pixel of an encoding storeGrey converts, else 0.
+size_t bytesPerPixel(const std::string& encoding) {
+  if (encoding == "mono8") return 1;
+  if (encoding == "mono16") return 2;
+  if (encoding == "bgr8" || encoding == "rgb8") return 3;
+  if (encoding == "bgra8" || encoding == "rgba8") return 4;
+  return 0;
+}
+
+/// @brief True when every row of the image lies inside its data buffer.
+/// @param img decoded message; width, height and step come from the bag.
+/// @param bpp bytes per pixel of its encoding, above 0.
+bool imageFitsData(const sensor_msgs::msg::Image& img, size_t bpp) {
+  const size_t row_bytes = static_cast<size_t>(img.width) * bpp;
+  if (img.width == 0 || img.height == 0 || img.step < row_bytes) return false;
+  const size_t needed =
+      static_cast<size_t>(img.height - 1) * img.step + row_bytes;
+  return img.data.size() >= needed;
+}
+
+/// @brief Exposure in seconds from a frame_id that starts with a count of
+/// nanoseconds, else -1.
+double exposureFromFrameId(const std::string& frame_id) {
+  if (frame_id.empty() ||
+      !std::isdigit(static_cast<unsigned char>(frame_id[0]))) {
+    return -1;
+  }
+  errno = 0;
+  const long long ns = std::strtoll(frame_id.c_str(), nullptr, 10);
+  // WHY: std::stol threw on a digit string past the range of long, and the
+  // exception ended the detection thread and the program.
+  if (errno == ERANGE) return -1;
+  return static_cast<double>(ns) * 1e-9;
+}
+
+/// @brief Grey copy of an image message whose size was checked.
+/// @param m message that imageFitsData accepted.
+/// @param bpp bytes per pixel of its encoding, above 0.
+/// @param[out] out pixels, size and exposure; mono16 keeps 16 bits.
+void storeGrey(const sensor_msgs::msg::Image& m, size_t bpp,
+               StoredGreyImage& out) {
+  BASALT_ASSERT(bpp > 0 && imageFitsData(m, bpp));
+  const uint32_t width = m.width;
+  const uint32_t height = m.height;
+  out.width = width;
+  out.height = height;
+  out.sixteen_bit = bpp == 2;
+  out.exposure = exposureFromFrameId(m.header.frame_id);
+  const size_t row_out = size_t(width) * (out.sixteen_bit ? 2 : 1);
+  out.pixels.resize(row_out * height);
+
+  const bool is_bgr = m.encoding[0] == 'b';  // for bpp 3 and 4
+  for (uint32_t row = 0; row < height; row++) {
+    const uint8_t* in = m.data.data() + size_t(row) * m.step;
+    uint8_t* dst = out.pixels.data() + size_t(row) * row_out;
+    if (bpp <= 2) {  // mono8 or mono16: the row as it is
+      std::memcpy(dst, in, row_out);
+      continue;
+    }
+    // bgr8, rgb8, bgra8, rgba8; alpha is ignored.
+    for (uint32_t col = 0; col < width; col++) {
+      const uint8_t* px = in + size_t(col) * bpp;
+      const uint8_t b = px[is_bgr ? 0 : 2];
+      const uint8_t g = px[1];
+      const uint8_t r = px[is_bgr ? 2 : 0];
+      // WHY: this float expression, truncated and compiled with the
+      // package's flags (which fuse it into FMA instructions), is what every
+      // result so far was computed from. A rounded or integer version, or
+      // -ffp-contract=off, changes some greys and moves corners; the
+      // self-test bag_images_keep_their_pixels pins such colours.
+      const int gray = static_cast<int>(0.299f * r + 0.587f * g + 0.114f * b);
+      dst[col] = static_cast<uint8_t>(gray);
+    }
+  }
+}
+
+/// @brief Checked grey copy of one camera message, empty when it is unusable.
+/// @param m decoded message; width, height and step come from the bag.
+/// @param cam camera id, for the error message.
+/// @param t_ns synchronised timestamp, for the error message.
+/// @param reported_encoding cameras already reported for their encoding.
+/// @param reported_frames stamp and camera of frames already reported short.
+StoredGreyImage keepImage(
+    const sensor_msgs::msg::Image& m, size_t cam, int64_t t_ns,
+    std::set<size_t>& reported_encoding,
+    std::set<std::pair<int64_t, size_t>>& reported_frames) {
+  StoredGreyImage out;  // left empty: frame skipped
+  const size_t bpp = bytesPerPixel(m.encoding);
+  if (bpp == 0) {
+    // WHY: allocating from the unchecked width and height of a format like
+    // yuv422 aborted the program.
+    if (reported_encoding.insert(cam).second) {
+      std::cerr << "ERROR: camera " << cam << " has encoding '" << m.encoding
+                << "', which is not supported; its frames are skipped. "
+                   "Supported: mono8, mono16, bgr8, rgb8, bgra8, rgba8"
+                << std::endl;
+    }
+    return out;
+  }
+  if (!imageFitsData(m, bpp)) {
+    // WHY: width, height and step come from the bag unchecked, so a message
+    // with less data than they claim was read past its end.
+    if (reported_frames.emplace(t_ns, cam).second) {
+      std::cerr << "ERROR: image of camera " << cam << " at " << t_ns
+                << " ns has " << m.data.size() << " bytes, too few for "
+                << m.width << " x " << m.height << ", step " << m.step << ", "
+                << m.encoding << "; frame skipped" << std::endl;
+    }
+    return out;
+  }
+  storeGrey(m, bpp, out);
+  return out;
 }
 
 /// @brief Middle value, the upper one of an even count.
@@ -320,6 +435,8 @@ void Rosbag2IO::indexMessages(rosbag2_cpp::readers::SequentialReader& reader,
   std::vector<int64_t> system_to_mocap_offset_vec;
 
   std::set<int64_t> image_timestamps_set;
+  std::set<size_t> reported_encoding;
+  std::set<std::pair<int64_t, size_t>> reported_frames;
 
   // Timestamp synchronization tolerance (5ms = 5,000,000 ns)
   // Images within this tolerance will be grouped together
@@ -344,7 +461,6 @@ void Rosbag2IO::indexMessages(rosbag2_cpp::readers::SequentialReader& reader,
     auto bag_message = reader.read_next();
     const std::string& topic = bag_message->topic_name;
 
-    // Process camera images (lazy load - store serialized message)
     if (topic_to_id.count(topic) != 0) {
       // Deserialize header to get timestamp
       auto serialized_msg = createSerializedMessage(bag_message->serialized_data);
@@ -358,17 +474,14 @@ void Rosbag2IO::indexMessages(rosbag2_cpp::readers::SequentialReader& reader,
         // Find or create synchronized timestamp (group images within tolerance)
         int64_t sync_timestamp_ns = findSyncTimestamp(raw_timestamp_ns);
 
-        // Store serialized message for lazy loading
         auto& img_vec = data->image_data_idx[sync_timestamp_ns];
         if (img_vec.size() == 0) {
           img_vec.resize(data->num_cams);
         }
 
-        img_vec[topic_to_id.at(topic)] =
-            Rosbag2VioDataset::SerializedMessageData{
-                std::make_shared<rclcpp::SerializedMessage>(
-                    createSerializedMessage(bag_message->serialized_data)),
-                "sensor_msgs/msg/Image"};
+        const size_t cam = static_cast<size_t>(topic_to_id.at(topic));
+        img_vec[cam] = keepImage(*img_msg, cam, sync_timestamp_ns,
+                                 reported_encoding, reported_frames);
 
         image_timestamps_set.insert(sync_timestamp_ns);
         min_time = std::min(min_time, raw_timestamp_ns);
@@ -575,176 +688,32 @@ typename T::SharedPtr Rosbag2IO::deserializeMessage(
   return msg;
 }
 
-namespace {
-
-/// @brief Bytes per pixel of an encoding get_image_data converts, else 0.
-size_t bytesPerPixel(const std::string& encoding) {
-  if (encoding == "mono8") return 1;
-  if (encoding == "mono16") return 2;
-  if (encoding == "bgr8" || encoding == "rgb8") return 3;
-  if (encoding == "bgra8" || encoding == "rgba8") return 4;
-  return 0;
-}
-
-/// @brief True when every row of the image lies inside its data buffer.
-/// @param img decoded message; width, height and step come from the bag.
-/// @param bpp bytes per pixel of its encoding, above 0.
-bool imageFitsData(const sensor_msgs::msg::Image& img, size_t bpp) {
-  const size_t row_bytes = static_cast<size_t>(img.width) * bpp;
-  if (img.width == 0 || img.height == 0 || img.step < row_bytes) return false;
-  const size_t needed =
-      static_cast<size_t>(img.height - 1) * img.step + row_bytes;
-  return img.data.size() >= needed;
-}
-
-/// @brief Exposure in seconds from a frame_id that starts with a count of
-/// nanoseconds, else -1.
-double exposureFromFrameId(const std::string& frame_id) {
-  if (frame_id.empty() ||
-      !std::isdigit(static_cast<unsigned char>(frame_id[0]))) {
-    return -1;
-  }
-  errno = 0;
-  const long long ns = std::strtoll(frame_id.c_str(), nullptr, 10);
-  // WHY: std::stol threw on a digit string past the range of long, and the
-  // exception ended the detection thread and the program.
-  if (errno == ERANGE) return -1;
-  return static_cast<double>(ns) * 1e-9;
-}
-
-}  // namespace
-
-// Lazy image loading implementation
 std::vector<ImageData> Rosbag2VioDataset::get_image_data(int64_t t_ns) {
   std::vector<ImageData> res(num_cams);
 
-  auto it = image_data_idx.find(t_ns);
+  const auto it = image_data_idx.find(t_ns);
   if (it == image_data_idx.end()) {
     return res;
   }
 
   for (size_t i = 0; i < num_cams; i++) {
-    if (!it->second[i].has_value()) continue;
+    const std::optional<StoredGreyImage>& stored = it->second[i];
+    if (!stored.has_value() || stored->pixels.empty()) continue;
 
+    const size_t count = size_t(stored->width) * stored->height;
+    BASALT_ASSERT(stored->pixels.size() ==
+                  count * (stored->sixteen_bit ? 2 : 1));
     ImageData& id = res[i];
+    id.img.reset(new ManagedImage<uint16_t>(stored->width, stored->height));
+    id.exposure = stored->exposure;
 
-    // Deserialize image message
-    std::lock_guard<std::mutex> lock(m);
-
-    rclcpp::Serialization<sensor_msgs::msg::Image> serializer;
-    auto img_msg = std::make_shared<sensor_msgs::msg::Image>();
-    // NOTE: indexMessages decoded these same bytes and dropped any message
-    // that failed, so this decode does not throw.
-    serializer.deserialize_message(it->second[i]->serialized_msg.get(),
-                                   img_msg.get());
-
-    // WHY: width, height and step came from the bag unchecked, so a message
-    // whose data is shorter than they claim was read past its end. Such a
-    // frame is left without an image, which every caller skips.
-    const size_t bpp = bytesPerPixel(img_msg->encoding);
-    if (bpp == 0) {
-      // WHY: this allocated an image from the unchecked width and height, then
-      // aborted, so one topic in a format like yuv422 ended the program.
-      if (reported_encoding_.insert(i).second) {
-        std::cerr << "ERROR: camera " << i << " has encoding '"
-                  << img_msg->encoding
-                  << "', which is not supported; its frames are skipped. "
-                     "Supported: mono8, mono16, bgr8, rgb8, bgra8, rgba8"
-                  << std::endl;
-      }
-      continue;
-    }
-    if (!imageFitsData(*img_msg, bpp)) {
-      // Every calibration stage reads each frame again; say it once.
-      if (reported_frames_.emplace(t_ns, i).second) {
-        std::cerr << "ERROR: image of camera " << i << " at " << t_ns
-                  << " ns has " << img_msg->data.size()
-                  << " bytes, too few for " << img_msg->width << " x "
-                  << img_msg->height << ", step " << img_msg->step << ", "
-                  << img_msg->encoding << "; frame skipped" << std::endl;
-      }
-      continue;
-    }
-
-    // Allocate image buffer
-    id.img.reset(new ManagedImage<uint16_t>(img_msg->width, img_msg->height));
-    id.exposure = exposureFromFrameId(img_msg->header.frame_id);
-
-    // Convert image data based on encoding
-    // Note: For multi-channel formats, we respect the row stride (step) field
-    // to handle images with row padding correctly.
-    const uint32_t width = img_msg->width;
-    const uint32_t height = img_msg->height;
-    const uint32_t step = img_msg->step;
-
-    if (img_msg->encoding == "mono8") {
-      const uint8_t* data_in = img_msg->data.data();
-      uint16_t* data_out = id.img->ptr;
-
-      for (uint32_t row = 0; row < height; row++) {
-        const uint8_t* row_in = data_in + size_t(row) * step;
-        uint16_t* row_out = data_out + size_t(row) * width;
-        for (uint32_t col = 0; col < width; col++) {
-          int val = row_in[col];
-          row_out[col] = val << 8;  // Scale to 16-bit
-        }
-      }
-
-    } else if (img_msg->encoding == "mono16") {
-      const uint8_t* data_in = img_msg->data.data();
-      uint16_t* data_out = id.img->ptr;
-
-      for (uint32_t row = 0; row < height; row++) {
-        std::memcpy(data_out + size_t(row) * width,
-                    data_in + size_t(row) * step,
-                    width * sizeof(uint16_t));
-      }
-
-    } else if (img_msg->encoding == "bgr8" || img_msg->encoding == "rgb8") {
-      // Convert BGR8/RGB8 to grayscale using luminosity method
-      // Y = 0.299*R + 0.587*G + 0.114*B
-      const uint8_t* data_in = img_msg->data.data();
-      uint16_t* data_out = id.img->ptr;
-
-      bool is_bgr = (img_msg->encoding == "bgr8");
-
-      for (uint32_t row = 0; row < height; row++) {
-        const uint8_t* row_in = data_in + size_t(row) * step;
-        uint16_t* row_out = data_out + size_t(row) * width;
-        for (uint32_t col = 0; col < width; col++) {
-          size_t idx = col * 3;
-          uint8_t b = row_in[idx + (is_bgr ? 0 : 2)];
-          uint8_t g = row_in[idx + 1];
-          uint8_t r = row_in[idx + (is_bgr ? 2 : 0)];
-
-          int gray = static_cast<int>(0.299f * r + 0.587f * g + 0.114f * b);
-          row_out[col] = gray << 8;  // Scale to 16-bit
-        }
-      }
-
-    } else if (img_msg->encoding == "bgra8" || img_msg->encoding == "rgba8") {
-      // Convert BGRA8/RGBA8 to grayscale (ignore alpha channel)
-      const uint8_t* data_in = img_msg->data.data();
-      uint16_t* data_out = id.img->ptr;
-
-      bool is_bgr = (img_msg->encoding == "bgra8");
-
-      for (uint32_t row = 0; row < height; row++) {
-        const uint8_t* row_in = data_in + size_t(row) * step;
-        uint16_t* row_out = data_out + size_t(row) * width;
-        for (uint32_t col = 0; col < width; col++) {
-          size_t idx = col * 4;
-          uint8_t b = row_in[idx + (is_bgr ? 0 : 2)];
-          uint8_t g = row_in[idx + 1];
-          uint8_t r = row_in[idx + (is_bgr ? 2 : 0)];
-
-          int gray = static_cast<int>(0.299f * r + 0.587f * g + 0.114f * b);
-          row_out[col] = gray << 8;  // Scale to 16-bit
-        }
-      }
-
+    uint16_t* out = id.img->ptr;
+    if (stored->sixteen_bit) {
+      std::memcpy(out, stored->pixels.data(), count * sizeof(uint16_t));
     } else {
-      BASALT_ASSERT_MSG(false, "bytesPerPixel and this list differ");
+      for (size_t k = 0; k < count; k++) {
+        out[k] = static_cast<uint16_t>(stored->pixels[k] << 8);
+      }
     }
   }
 

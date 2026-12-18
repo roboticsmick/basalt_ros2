@@ -293,7 +293,8 @@ if(BASALT_BUILD_CALIBRATION_TOOLS)
   # Guards that cannot be reached through basalt_calibrate. Run by
   # scripts/test_mono_euroc_calibrate.py; not installed.
   add_executable(basalt_calib_guards_selftest test/calib_guards_selftest.cpp)
-  target_link_libraries(basalt_calib_guards_selftest basalt pangolin yaml-cpp)
+  target_link_libraries(basalt_calib_guards_selftest basalt pangolin yaml-cpp
+    ${rosbag2_cpp_LIBRARIES} ${rclcpp_LIBRARIES} ${sensor_msgs_LIBRARIES})
 endif()
 
 ############### CUSTOM MESSAGES ##################

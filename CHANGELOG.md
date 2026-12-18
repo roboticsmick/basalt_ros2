@@ -4,6 +4,12 @@ All notable changes to `basalt_ros2`. Format follows Added / Changed / Fixed, ne
 
 This file tracks shipped changes. Planning and review detail lives in `dev/notes/`.
 
+## 2026-12-19
+
+### Changed
+
+- ROS 2 bag reader (`basalt_calibrate`, `basalt_calibrate_imu`): each image is converted to 8-bit grey once, when the bag is read, and only that copy is kept; `mono16` keeps 16 bits. The images of a `bgr8` or `rgb8` recording take a third of the RAM they did: the camera-IMU step on `stereo_imu_air_02` (3980 images of 1280 x 800) peaks at 5.1 GB instead of 13.1 GB, and takes 3:00 instead of 4:30. The pixels the calibration sees are unchanged: corners and results are byte-identical on the gate recordings. An unsupported encoding or a short image is reported while the bag is read, with the same message as before.
+
 ## 2026-12-18
 
 ### Added

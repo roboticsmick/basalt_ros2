@@ -11,12 +11,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -29,12 +31,15 @@
 #include <basalt/calibration/calibration_helper.h>
 #include <basalt/calibration/cam_calib.h>
 #include <basalt/calibration/cam_imu_calib.h>
+#include <basalt/io/dataset_io_rosbag2.h>
 #include <basalt/optimization/poses_optimize.h>
 #include <basalt/optimization/spline_optimize.h>
 #include <basalt/serialization/headers_serialization.h>
 #include <basalt/utils/filesystem.h>
 #include <cereal/archives/json.hpp>
 #include <pangolin/var/var.h>
+#include <rosbag2_cpp/writer.hpp>
+#include <sensor_msgs/msg/image.hpp>
 
 namespace {
 
@@ -1432,6 +1437,150 @@ bool yamlReaderLimits() {
   return check(ok, "yaml_reader_limits");
 }
 
+/// How much data an image of the encoding test bag has.
+enum class DataLength {
+  FULL,   //!< every row padded
+  EXACT,  //!< the last row without its padding: the least that is accepted
+  SHORT   //!< one byte less than EXACT
+};
+
+/// One image of the encoding test bag.
+struct BagImage {
+  std::string encoding;
+  size_t bpp;  //!< bytes per pixel it claims
+  DataLength length;
+};
+
+/// Grey value the bag reader gives a colour pixel, 16-bit scaled.
+uint16_t greyOf(uint8_t r, uint8_t g, uint8_t b) {
+  return static_cast<uint16_t>(
+      static_cast<int>(0.299f * r + 0.587f * g + 0.114f * b) << 8);
+}
+
+/// Expected 16-bit pixel at (x, y) of an image message, as the reader gives it.
+uint16_t expectedPixel(const sensor_msgs::msg::Image &m, size_t bpp,
+                       uint32_t x, uint32_t y) {
+  const uint8_t *p = m.data.data() + size_t(y) * m.step + x * bpp;
+  if (bpp == 1) return static_cast<uint16_t>(p[0] << 8);
+  if (bpp == 2) {
+    uint16_t v = 0;
+    std::memcpy(&v, p, 2);
+    return v;
+  }
+  const bool bgr = m.encoding[0] == 'b';
+  return greyOf(p[bgr ? 2 : 0], p[1], p[bgr ? 0 : 2]);
+}
+
+/// Image message of random bytes with 3 bytes of padding after each row.
+sensor_msgs::msg::Image randomImage(const BagImage &spec, std::mt19937 &rng) {
+  constexpr uint32_t W = 7;
+  constexpr uint32_t H = 5;
+  sensor_msgs::msg::Image m;
+  m.header.stamp.sec = 1;
+  m.header.frame_id = "2500000";  // exposure 2.5 ms
+  m.width = W;
+  m.height = H;
+  m.encoding = spec.encoding;
+  m.step = static_cast<uint32_t>(W * spec.bpp + 3);
+  const size_t exact = size_t(H - 1) * m.step + W * spec.bpp;
+  m.data.resize(spec.length == DataLength::FULL    ? size_t(H) * m.step
+                : spec.length == DataLength::EXACT ? exact
+                                                   : exact - 1);
+  for (uint8_t &v : m.data) v = static_cast<uint8_t>(rng() & 0xFF);
+  return m;
+}
+
+/// rgb8 colours whose weighted sum lies within 2e-7 of a whole number, so the
+/// grey value depends on float rounding, and the grey the reader gives each.
+// WHY: random pixels almost never hit such a colour, so a change in how the
+// formula is computed would pass unseen; these values pin it.
+constexpr int EDGE_COUNT = 10;
+constexpr uint8_t EDGE_RGB[EDGE_COUNT][3] = {
+    {71, 23, 55},   {112, 40, 88}, {153, 61, 39}, {174, 54, 134},
+    {194, 68, 27},  {214, 78, 2},  {29, 15, 66},  {51, 27, 43},
+    {132, 64, 26},  {235, 101, 232}};
+constexpr uint8_t EDGE_GREY[EDGE_COUNT] = {41, 67, 86, 99, 101,
+                                           109, 25, 36, 80, 156};
+
+/// One-row rgb8 image of the EDGE_RGB colours.
+sensor_msgs::msg::Image edgeImage() {
+  sensor_msgs::msg::Image m;
+  m.header.stamp.sec = 1;
+  m.width = EDGE_COUNT;
+  m.height = 1;
+  m.encoding = "rgb8";
+  m.step = 3 * EDGE_COUNT;
+  for (const auto &rgb : EDGE_RGB) m.data.insert(m.data.end(), rgb, rgb + 3);
+  return m;
+}
+
+/// Every encoding the bag reader takes gives grey pixels by the luminance
+/// formula, mono16 as it is; an unsupported or short image gives no image.
+bool bagImagesKeepTheirPixels() {
+  const std::vector<BagImage> specs = {
+      {"mono8", 1, DataLength::FULL},  {"mono16", 2, DataLength::FULL},
+      {"bgr8", 3, DataLength::FULL},   {"rgb8", 3, DataLength::FULL},
+      {"bgra8", 4, DataLength::FULL},  {"rgba8", 4, DataLength::FULL},
+      {"bgr8", 3, DataLength::EXACT},  {"bgr8", 3, DataLength::SHORT},
+      {"yuv422", 2, DataLength::FULL}};
+  const std::string dir = (std::filesystem::temp_directory_path() /
+                           ("selftest_bag_" + std::to_string(::getpid())))
+                              .string();
+  std::filesystem::remove_all(dir);
+  std::mt19937 rng(7);
+  std::vector<sensor_msgs::msg::Image> sent;
+  {
+    rosbag2_storage::StorageOptions options;
+    options.uri = dir;
+    options.storage_id = "mcap";
+    rosbag2_cpp::Writer writer;
+    writer.open(options);
+    // Topic names /cam_0 to /cam_9 sort in camera order.
+    for (size_t i = 0; i < specs.size(); i++) {
+      sent.push_back(randomImage(specs[i], rng));
+      writer.write(sent.back(), "/cam_" + std::to_string(i),
+                   rclcpp::Time(1, 0));
+    }
+    writer.write(edgeImage(), "/cam_" + std::to_string(specs.size()),
+                 rclcpp::Time(1, 0));
+  }
+  basalt::Rosbag2IO io;
+  io.read(dir);
+  const basalt::VioDatasetPtr data = io.get_data();
+  bool ok = data && data->get_num_cams() == specs.size() + 1 &&
+            data->get_image_timestamps().size() == 1;
+  for (int pass = 0; ok && pass < 2; pass++) {  // a second read is the same
+    const auto imgs = data->get_image_data(data->get_image_timestamps()[0]);
+    for (size_t i = 0; ok && i < specs.size(); i++) {
+      const bool usable = specs[i].length != DataLength::SHORT &&
+                          specs[i].encoding != "yuv422";
+      ok = (imgs[i].img != nullptr) == usable;
+      if (!ok || !usable) continue;
+      const auto &img = *imgs[i].img;
+      ok = img.w == sent[i].width && img.h == sent[i].height &&
+           std::abs(imgs[i].exposure - 2.5e-3) < 1e-15;
+      for (uint32_t y = 0; ok && y < img.h; y++) {
+        for (uint32_t x = 0; ok && x < img.w; x++) {
+          ok = img(x, y) == expectedPixel(sent[i], specs[i].bpp, x, y);
+        }
+      }
+      if (!ok) std::cerr << "  differs for camera " << i << std::endl;
+    }
+    const auto &edge = imgs[specs.size()].img;
+    bool edge_ok = edge != nullptr && imgs[specs.size()].exposure == -1;
+    for (int k = 0; edge_ok && k < EDGE_COUNT; k++) {
+      if ((*edge)(k, 0) != EDGE_GREY[k] << 8) {
+        std::cerr << "  edge colour " << k << " gives " << ((*edge)(k, 0) >> 8)
+                  << std::endl;
+        ok = false;
+      }
+    }
+    ok = ok && edge_ok;
+  }
+  std::filesystem::remove_all(dir);
+  return check(ok, "bag_images_keep_their_pixels");
+}
+
 }  // namespace
 
 int main() {
@@ -1472,5 +1621,6 @@ int main() {
   if (!fourTermResultLocksIntrinsics()) return 1;
   if (!yamlAndJsonLoadTheSame()) return 1;
   if (!yamlReaderLimits()) return 1;
+  if (!bagImagesKeepTheirPixels()) return 1;
   return 0;
 }

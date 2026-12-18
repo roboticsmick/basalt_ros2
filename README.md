@@ -140,7 +140,7 @@ Run step 1 and then step 2 with the same recording and the same `--result-path`.
 - Step 2 always starts from the camera result of step 1, also when you run it again.
 - A folder in `runs/` that ends in `.tmp` was left by a program that was stopped. Delete it.
 - Names in `runs/` sort in the order the steps finished. When two finish in one second, or the clock was set back, the later one takes the next free number.
-- Both programs hold the whole recording in memory. A 12.2 GB recording needs 13.1 GB of free RAM. Run one at a time.
+- Both programs hold every image of the recording in memory, as 8-bit grey (`mono16` as 16-bit). The 12.2 GB `bgr8` recording `stereo_imu_air_02` (3980 images of 1280 x 800) needs 5.1 GB of free RAM. Run one at a time.
 
 ### 2.2 AprilGrid Config
 

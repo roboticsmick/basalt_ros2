@@ -36,11 +36,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #ifndef DATASET_IO_ROSBAG2_H
 #define DATASET_IO_ROSBAG2_H
 
-#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include <basalt/io/dataset_io.h>
@@ -63,22 +61,26 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 namespace basalt {
 
+/// @brief One camera image of a bag as kept after reading: grey, one byte a
+/// pixel, or two for mono16, rows packed.
+struct StoredGreyImage {
+  std::vector<uint8_t> pixels;  //!< empty: the message could not be used
+  uint32_t width = 0;
+  uint32_t height = 0;
+  bool sixteen_bit = false;  //!< mono16, kept at full depth
+  double exposure = -1;      //!< seconds, -1 when the frame_id holds none
+};
+
 class Rosbag2VioDataset : public VioDataset {
   size_t num_cams = 0;
 
   std::vector<int64_t> image_timestamps;
 
-  // Store serialized messages for lazy image loading
-  struct SerializedMessageData {
-    std::shared_ptr<rclcpp::SerializedMessage> serialized_msg;
-    std::string message_type;
-  };
-
-  // Vector of images for every timestamp
-  // Assumes vector size is num_cams for every timestamp with null pointers for
-  // missing frames
-  std::unordered_map<int64_t,
-                     std::vector<std::optional<SerializedMessageData>>>
+  // Images of every timestamp, one slot per camera; an empty slot is a
+  // camera without a message at that time.
+  // WHY: a grey copy, made once when the bag is read, is what keeps a long
+  // colour recording in RAM: it is a third the size of a bgr8 message.
+  std::unordered_map<int64_t, std::vector<std::optional<StoredGreyImage>>>
       image_data_idx;
 
   Eigen::aligned_vector<AccelData> accel_data;
@@ -88,12 +90,6 @@ class Rosbag2VioDataset : public VioDataset {
   Eigen::aligned_vector<Sophus::SE3d> gt_pose_data;
 
   int64_t mocap_to_imu_offset_ns = 0;
-
-  std::mutex m;  // Mutex for thread-safe lazy loading
-
-  // What get_image_data has already reported; guarded by m.
-  std::set<size_t> reported_encoding_;  //!< cameras
-  std::set<std::pair<int64_t, size_t>> reported_frames_;  //!< stamp, camera
 
  public:
   ~Rosbag2VioDataset() {}
@@ -120,11 +116,13 @@ class Rosbag2VioDataset : public VioDataset {
 
   int64_t get_mocap_to_imu_offset_ns() const { return mocap_to_imu_offset_ns; }
 
-  /// @brief Decode the images of one timestamp, one entry per camera.
+  /// @brief The images of one timestamp, one entry per camera: 8-bit grey
+  /// scaled to 16 bits, mono16 as it was read.
   ///
   /// A camera without a message at t_ns, with an unsupported encoding or with
-  /// less data than its size claims has a null image; the last two are
-  /// reported once.
+  /// less data than its size claims has a null image; the last two were
+  /// reported when the bag was read. Safe to call from several threads once
+  /// Rosbag2IO::read has returned.
   std::vector<ImageData> get_image_data(int64_t t_ns);
 
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
