@@ -30,6 +30,7 @@
 #include <basalt/optimization/spline_optimize.h>
 #include <basalt/serialization/headers_serialization.h>
 #include <basalt/utils/filesystem.h>
+#include <pangolin/var/var.h>
 
 namespace {
 
@@ -1174,6 +1175,96 @@ bool knotCountAtTheLimit() {
   return check(ok, "knot_count_at_the_limit");
 }
 
+// H-G7g: run_all puts back every option that changes its result, and says
+// so only when one was changed.
+bool runAllResetsSolverOptions() {
+  using Opts = basalt::CamSolverOptions;
+  Opts moved;
+  moved.huber_thresh = 1.0;
+  moved.stop_thresh = 1e-4;
+  moved.opt_intr = false;
+  moved.opt_until_convg = true;
+  const bool reported = moved.resetForRunAll();
+  const Opts fresh;
+  bool ok = reported && moved.huber_thresh == Opts::DEFAULT_HUBER_THRESH &&
+            moved.stop_thresh == Opts::DEFAULT_STOP_THRESH && moved.opt_intr &&
+            !moved.opt_until_convg && fresh.huber_thresh == 4.0 &&
+            fresh.stop_thresh == 1e-8 && fresh.opt_intr &&
+            !fresh.opt_until_convg;
+  // Each option on its own is reported.
+  Opts one;
+  one.opt_intr = false;
+  ok = ok && one.resetForRunAll();
+  one.huber_thresh = 2.0;
+  ok = ok && one.resetForRunAll();
+  one.stop_thresh = 1e-6;
+  ok = ok && one.resetForRunAll();
+  // Stepping is stopped without a message; defaults give no message.
+  one.opt_until_convg = true;
+  ok = ok && !one.resetForRunAll() && !one.opt_until_convg;
+  const basalt::CamImuSolverOptions imu;
+  ok = ok && !imu.opt_intr && !imu.opt_poses && imu.opt_corners &&
+       !imu.opt_cam_time_offset && !imu.opt_imu_scale && !imu.opt_mocap &&
+       imu.huber_thresh == 4.0 && !imu.opt_until_convg &&
+       imu.stop_thresh == 1e-8;
+  return check(ok, "run_all_resets_solver_options");
+}
+
+// A widget attached to a solver option reads and writes the field itself,
+// including the log-scale slider. Uses names no calibrator registers.
+bool windowWidgetsEditSolverOptions() {
+  // Static: Pangolin keeps a reference to an attached field until exit.
+  static basalt::CamSolverOptions opts;
+  pangolin::Var<bool>::Attach("selftest.opt_intr", opts.opt_intr, false, true);
+  pangolin::Var<double>::Attach("selftest.stop_thresh", opts.stop_thresh,
+                                1e-10, 0.01, true);
+  pangolin::Var<bool> tick("selftest.opt_intr");
+  pangolin::Var<double> slider("selftest.stop_thresh");
+  tick = false;
+  slider = 2e-9;
+  bool ok = !opts.opt_intr && opts.stop_thresh == 2e-9;
+  opts.opt_intr = true;
+  opts.stop_thresh = 1e-6;
+  ok = ok && tick.Get() && slider.Get() == 1e-6 && slider.Meta().logscale;
+  return check(ok, "window_widgets_edit_solver_options");
+}
+
+// A four-term camera result switches opt_intr off in the camera-IMU step,
+// which would otherwise free k3 to k6. Any other result keeps it, with a
+// warning.
+bool fourTermResultLocksIntrinsics() {
+  using basalt::IntrinsicsRule;
+  using Cam = basalt::GenericCamera<double>;
+  basalt::Calibration<double> calib;
+  bool ok = !basalt::hasFourTermIntrinsics(calib);
+  Eigen::Matrix<double, 12, 1> four;
+  four << 600, 600, 400, 300, -0.2, 0.05, 0.001, -0.001, 0, 0, 0, 0;
+  for (int i = 0; i < 2; i++) {
+    calib.intrinsics.emplace_back(Cam::fromString("pinhole-radtan8"));
+    calib.intrinsics.back().applyInc(four);
+    const auto p = calib.intrinsics.back().getParam();
+    ok = ok && p[4] == -0.2 && p[8] == 0 && p[11] == 0;
+  }
+  ok = ok && basalt::hasFourTermIntrinsics(calib);
+  Eigen::Matrix<double, 12, 1> k5 = Eigen::Matrix<double, 12, 1>::Zero();
+  k5[10] = 1e-9;
+  calib.intrinsics[1].applyInc(k5);
+  ok = ok && !basalt::hasFourTermIntrinsics(calib);
+  basalt::Calibration<double> other;
+  other.intrinsics.emplace_back(Cam::fromString("kb4"));
+  ok = ok && !basalt::hasFourTermIntrinsics(other);
+
+  basalt::CamImuSolverOptions o;
+  ok = ok && o.applyIntrinsicsRule(true) == IntrinsicsRule::OFF && !o.opt_intr;
+  o.opt_intr = true;
+  ok = ok && o.applyIntrinsicsRule(true) == IntrinsicsRule::LOCKED_OFF &&
+       !o.opt_intr;
+  o.opt_intr = true;
+  ok = ok && o.applyIntrinsicsRule(false) == IntrinsicsRule::ON_WARNING &&
+       o.opt_intr;
+  return check(ok, "four_term_result_locks_intrinsics");
+}
+
 }  // namespace
 
 int main() {
@@ -1209,5 +1300,8 @@ int main() {
   if (!knotCountAtTheLimit()) return 1;
   if (!splineNeedsACorner()) return 1;
   if (!recordedPoseRule()) return 1;
+  if (!runAllResetsSolverOptions()) return 1;
+  if (!windowWidgetsEditSolverOptions()) return 1;
+  if (!fourTermResultLocksIntrinsics()) return 1;
   return 0;
 }

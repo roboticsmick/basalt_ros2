@@ -88,10 +88,12 @@ static bool optionsAreValid(const std::vector<double> &noise,
 /// @param[out] gui_press target of --gui-press.
 /// @param[out] gui_quit target of --gui-quit.
 /// @param[out] opt_cam_time_offset target of --opt-cam-time-offset.
+/// @param[out] opt_intr target of --opt-intr.
 static void addScriptOptions(CLI::App &app,
                              std::vector<std::string> &cam_topics,
                              std::vector<std::string> &gui_press,
-                             bool &gui_quit, bool &opt_cam_time_offset) {
+                             bool &gui_quit, bool &opt_cam_time_offset,
+                             bool &opt_intr) {
   app.add_option("--cam-topics", cam_topics,
                  "ROS 2 bag only: image topics to use, camera ids in this "
                  "order; give the list the camera calibration was made with "
@@ -101,15 +103,20 @@ static void addScriptOptions(CLI::App &app,
                  "--gui-press load_dataset detect_corners. optimize runs "
                  "until converged.");
   app.add_flag("--gui-quit", gui_quit,
-               "Exit after --gui-press instead of showing the window. The "
-               "presses stop at the first that fails: exit 1 if a button "
-               "failed, 2 if optimize did not converge, else 0.");
+               "Exit after --gui-press instead of showing the window; no "
+               "window opens, so no display is needed. The presses stop at "
+               "the first that fails: exit 1 if a button failed, 2 if "
+               "optimize did not converge, else 0.");
   app.add_flag("--opt-cam-time-offset,!--no-opt-cam-time-offset",
                opt_cam_time_offset,
                "Whether the optimize of --gui-press also estimates the "
                "camera-IMU time offset, on by default: it solves with the "
                "offset fixed until converged, then again with it free. No "
                "effect on the window.");
+  app.add_flag("--opt-intr", opt_intr,
+               "Start with opt_intr ticked, so optimize also changes the "
+               "camera intrinsics. Not advised. Switched off again, with a "
+               "warning, when the camera result has four distortion terms.");
 }
 
 int main(int argc, char **argv) {
@@ -124,6 +131,7 @@ int main(int argc, char **argv) {
   std::vector<std::string> gui_press;
   bool gui_quit = false;
   bool opt_cam_time_offset = true;
+  bool opt_intr = false;
 
   double accel_noise_std = 0.02;
   double gyro_noise_std = 0.0005;
@@ -161,7 +169,8 @@ int main(int argc, char **argv) {
                  "When yaml is chosen both calibration.json and calibration.yaml "
                  "are written — JSON is kept so the result is readable by other tools.");
 
-  addScriptOptions(app, cam_topics, gui_press, gui_quit, opt_cam_time_offset);
+  addScriptOptions(app, cam_topics, gui_press, gui_quit, opt_cam_time_offset,
+                   opt_intr);
 
   try {
     app.parse(argc, argv);
@@ -182,10 +191,11 @@ int main(int argc, char **argv) {
     basalt::CamImuCalib cv(
         dataset_path, dataset_type, aprilgrid_path, result_path,
         cache_dataset_name, skip_images, noise,
-        /*show_gui=*/true, save_yaml);
+        /*show_gui=*/true, save_yaml, /*open_window=*/!gui_quit);
 
     cv.setCamTopics(cam_topics);
     cv.setOptCamTimeOffset(opt_cam_time_offset);
+    cv.setOptIntrinsics(opt_intr);
 
     // WHY: the presses carried on after a failure, so save_calib after a
     // failed or unconverged optimize overwrote the camera calibration.

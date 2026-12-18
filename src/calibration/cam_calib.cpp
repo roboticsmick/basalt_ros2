@@ -59,7 +59,7 @@ CamCalib::CamCalib(const std::string &dataset_path,
                    const std::string &cache_path,
                    const std::string &cache_dataset_name, int skip_images,
                    const std::vector<std::string> &cam_types, bool show_gui,
-                   bool save_yaml)
+                   bool save_yaml, bool open_window)
     : dataset_path(dataset_path),
       dataset_type(dataset_type),
       april_grid(aprilgrid_path),
@@ -68,6 +68,7 @@ CamCalib::CamCalib(const std::string &dataset_path,
       skip_images(skip_images),
       cam_types(cam_types),
       show_gui(show_gui),
+      window_(show_gui && open_window),
       save_yaml_(save_yaml),
       show_frame("ui.show_frame", 0, 0, 1500),
       show_corners("ui.show_corners", true, false, true),
@@ -75,12 +76,11 @@ CamCalib::CamCalib(const std::string &dataset_path,
       show_init_reproj("ui.show_init_reproj", false, false, true),
       show_opt("ui.show_opt", true, false, true),
       show_vign("ui.show_vign", false, false, true),
-      show_ids("ui.show_ids", false, false, true),
-      huber_thresh("ui.huber_thresh", DEFAULT_HUBER_THRESH, 0.1, 10.0),
-      opt_intr("ui.opt_intr", true, false, true),
-      opt_until_convg("ui.opt_until_converge", false, false, true),
-      stop_thresh("ui.stop_thresh", DEFAULT_STOP_THRESH, 1e-10, 0.01, true) {
-  if (show_gui) initGui();
+      show_ids("ui.show_ids", false, false, true) {
+  if (window_) {
+    attachSolverOptions();
+    initGui();
+  }
 
   if (!fs::exists(cache_path)) {
     fs::create_directory(cache_path);
@@ -93,6 +93,22 @@ CamCalib::CamCalib(const std::string &dataset_path,
 }
 
 CamCalib::~CamCalib() { waitForDetection(); }
+
+void CamCalib::attachSolverOptions() {
+  // NOTE: the panel lists widgets in registration order, so this runs before
+  // initGui, which adds the buttons after these.
+  // WHY: Attach throws when the name exists, and Pangolin keeps a reference
+  // to the field until the process ends. Only one calibrator with a window
+  // may exist per process, which holds for both executables.
+  pangolin::Var<double>::Attach("ui.huber_thresh", solver_opts_.huber_thresh,
+                                0.1, 10.0);
+  pangolin::Var<bool>::Attach("ui.opt_intr", solver_opts_.opt_intr, false,
+                              true);
+  pangolin::Var<bool>::Attach("ui.opt_until_converge",
+                              solver_opts_.opt_until_convg, false, true);
+  pangolin::Var<double>::Attach("ui.stop_thresh", solver_opts_.stop_thresh,
+                                1e-10, 0.01, true);
+}
 
 void CamCalib::initGui() {
   pangolin::CreateWindowAndBind("Main", 1600, 1000);
@@ -353,19 +369,11 @@ int CamCalib::runAll() {
     return 1;
   }
 
-  // WHY: run_all is the --no-gui run with a window, and its files are compared
-  // with headless ones. A slider left at another value would change the
-  // result without any record of it in run_status.json.
-  if (huber_thresh != DEFAULT_HUBER_THRESH ||
-      stop_thresh != DEFAULT_STOP_THRESH || !opt_intr) {
+  if (solver_opts_.resetForRunAll()) {
     std::cout << "run_all: huber_thresh, stop_thresh and opt_intr set back to "
                  "their defaults"
               << std::endl;
   }
-  huber_thresh = DEFAULT_HUBER_THRESH;
-  stop_thresh = DEFAULT_STOP_THRESH;
-  opt_intr = true;
-  opt_until_convg = false;
 
   // WHY: the solver keeps its poses and measurements between calls and
   // initOptimization only adds to them, so without a new solver a second
@@ -437,7 +445,7 @@ bool CamCalib::manualSolveIsLocked() {
   // init_cam_intr replaced the calibration, read unset sizes or freed
   // memory. After run_all the solver also holds the held-out frames, and a
   // step with opt_intr on would fit the intrinsics to them.
-  opt_until_convg = false;
+  solver_opts_.opt_until_convg = false;
   std::cerr << "ERROR: press init_opt before optimising; the calibration "
                "was loaded, reset or saved by run_all since the solver was "
                "last set up"
@@ -576,7 +584,9 @@ bool CamCalib::computeVign() {
   vign_data_log.Clear();
   for (const auto &v : vign_data) vign_data_log.Log(v);
 
-  {
+  // WHY: vign_plotter exists only with a window, and --gui-press with
+  // --gui-quit presses this button without one.
+  if (window_) {
     vign_plotter->ClearSeries();
     vign_plotter->ClearMarkers();
 
@@ -598,7 +608,7 @@ bool CamCalib::computeVign() {
 }
 
 void CamCalib::setNumCameras(size_t n) {
-  while (img_view.size() < n && show_gui) {
+  while (img_view.size() < n && window_) {
     std::shared_ptr<pangolin::ImageView> iv(new pangolin::ImageView);
 
     size_t idx = img_view.size();
@@ -650,9 +660,9 @@ void CamCalib::renderingLoop() {
       }
     }
 
-    if (opt_until_convg && !manualSolveIsLocked()) {
+    if (solver_opts_.opt_until_convg && !manualSolveIsLocked()) {
       bool converged = optimizeWithParam(true);
-      if (converged) opt_until_convg = false;
+      if (converged) solver_opts_.opt_until_convg = false;
     }
 
     pangolin::FinishFrame();
@@ -740,7 +750,7 @@ void CamCalib::computeProjections() {
   // WHY: the polar and azimuth plotters are created only by initGui(), so a
   // no-GUI run dereferenced null plotters here from initOptimization(). The
   // projections above are still needed for the per-image report.
-  if (!show_gui) return;
+  if (!window_) return;
 
   while (polar_data_log.size() < calib_opt->calib->intrinsics.size()) {
     polar_data_log.emplace_back(new pangolin::DataLog);
@@ -1519,7 +1529,7 @@ void CamCalib::loadDataset() {
 
   loadCachedInitPoses();
 
-  if (show_gui) {
+  if (window_) {
     show_frame = 0;
 
     show_frame.Meta().range[1] = vio_dataset->get_image_timestamps().size() - 1;
@@ -1608,21 +1618,24 @@ bool CamCalib::optimizeWithParam(bool print_info,
 
     // WHY: the GUI sliders can be dragged past their range, and a Huber
     // threshold of zero or less gives meaningless weights. Refuse the step.
-    if (!(huber_thresh > 0)) {
-      std::cerr << "ERROR: huber_thresh must be above 0, got " << huber_thresh
+    if (!(solver_opts_.huber_thresh > 0)) {
+      std::cerr << "ERROR: huber_thresh must be above 0, got "
+                << solver_opts_.huber_thresh
                 << "; step skipped" << std::endl;
       // The render loop would repeat this on every frame.
-      opt_until_convg = false;
+      solver_opts_.opt_until_convg = false;
       return false;
     }
 
     auto start = std::chrono::high_resolution_clock::now();
 
-    converged = calib_opt->optimize(opt_intr, huber_thresh, stop_thresh, error,
+    const CamSolverOptions &o = solver_opts_;
+    converged = calib_opt->optimize(o.opt_intr, o.huber_thresh, o.stop_thresh,
+                                    error,
                                     num_points, reprojection_error);
 
     auto finish = std::chrono::high_resolution_clock::now();
-    if (!std::isfinite(error)) opt_until_convg = false;
+    if (!std::isfinite(error)) solver_opts_.opt_until_convg = false;
 
     if (stats) {
       stats->clear();
@@ -1985,8 +1998,8 @@ bool CamCalib::fitHoldoutPoses(int max_iterations) {
 
   // Intrinsics stay fixed, so each held-out pose is fitted on its own and
   // the error it reports was not available to the intrinsics solve.
-  const bool opt_intr_before = opt_intr;
-  opt_intr = false;
+  const bool opt_intr_before = solver_opts_.opt_intr;
+  solver_opts_.opt_intr = false;
   bool converged = false;
   bool finite_cost = true;
   for (int it = 0; it < max_iterations && !converged && finite_cost; it++) {
@@ -1995,7 +2008,7 @@ bool CamCalib::fitHoldoutPoses(int max_iterations) {
     const auto cost = stats.find("energy_error");
     finite_cost = cost != stats.end() && std::isfinite(cost->second);
   }
-  opt_intr = opt_intr_before;
+  solver_opts_.opt_intr = opt_intr_before;
   // WHY: with a non-finite cost the solver changes nothing, so the loop ran
   // to the iteration cap for no result. Stop at once and report it.
   if (!finite_cost) {
@@ -2011,9 +2024,7 @@ bool CamCalib::fitHoldoutPoses(int max_iterations) {
 
 bool CamCalib::applyRadtan8Preset() {
   BASALT_ASSERT(hasCalib());
-  // k3, k4, k5, k6 in the pinhole-radtan8 parameter vector
-  // [fx, fy, cx, cy, k1, k2, p1, p2, k3, k4, k5, k6].
-  const std::vector<int> high_terms = {8, 9, 10, 11};
+  const std::vector<int> &high_terms = radtan8HighTerms();
   for (size_t i = 0; i < calib_opt->calib->intrinsics.size(); i++) {
     const auto &cam = calib_opt->calib->intrinsics[i];
     if (cam.getName() != "pinhole-radtan8") {
@@ -2022,6 +2033,7 @@ bool CamCalib::applyRadtan8Preset() {
       return false;
     }
     const auto p = cam.getParam();
+    BASALT_ASSERT(p.size() == RADTAN8_PARAM_COUNT);
     for (const int k : high_terms) {
       // WHY: a fixed term keeps its value, so it has to be zero already for
       // the result to be a four-term model.

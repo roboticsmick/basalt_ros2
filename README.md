@@ -335,11 +335,12 @@ python3 scripts/export_mono_intrinsics.py --result <result folder> --dataset <da
 | `basalt_calibrate --radtan8-terms` | 8 or 4 | 8 | With `--no-gui` or `run_all`, and `pinhole-radtan8` on every camera. 8 estimates k1, k2, p1, p2, k3, k4, k5, k6. 4 estimates k1, k2, p1, p2 and holds k3 to k6 at exactly 0, and `run_status.json` records `"radtan8_terms": 4`. Compare the two with `--holdout-every` before choosing 4. |
 | `basalt_calibrate --reject-px` | 0, or a number from 1e-6 to 1000 | 0 | With `--no-gui` or `run_all`. After the solve, leaves out corners whose reprojection error is above this many pixels at 800 px image height (scaled by image height / 800), drops a frame that loses more than half its corners or keeps fewer than 15, and refits, for up to 6 passes or until the rejected set stops changing. Held-out frames are never rejected. Each refit can take up to 200 iterations. Exit 2 if the rejected set is still changing after the last pass. Adds `num_rejected` and `frame_dropped` columns to the CSV and a `reject` block to `run_status.json`; with the option on, the `train` block covers kept corners only. 0 is off. |
 | `basalt_calibrate --gui-press` | Button names: `run_all`, `load_dataset`, `detect_corners`, `init_cam_intr`, `init_cam_poses`, `init_cam_extr`, `init_opt`, `optimize`, `save_calib`, `compute_vign` | None | With the GUI, presses these buttons in order at start, for example `--gui-press run_all`. An unknown name exits 1 before anything runs. Each press waits for corner detection to end. Refused with `--no-gui`. |
-| `basalt_calibrate --gui-quit` | Flag | Off | With the GUI, exits after `--gui-press` instead of showing the window. The presses carry on after one fails. Exit 1 if a pressed button could not do its work, else 2 if `run_all` saved but did not converge, else 0. With `PANGOLIN_WINDOW_URI=headless://` in the environment no window appears, which is how the tests run the GUI. |
+| `basalt_calibrate --gui-quit` | Flag | Off | With the GUI, exits after `--gui-press` instead of showing the window. The presses carry on after one fails. Exit 1 if a pressed button could not do its work, else 2 if `run_all` saved but did not converge, else 0. No window opens, so it runs with no display, which is how the tests run the GUI. |
 | `basalt_calibrate --cam-topics` | Image topics of a ROS 2 bag | Every image topic, alphabetical | ROS 2 bags only, with or without the GUI. Calibrates only these topics; the order given sets the camera ids, so `--cam-types` follows the same order. One topic of a stereo bag gives a single-camera calibration. A topic that is not an image topic of the bag, a topic given twice, a topic holding whitespace, or the option with another dataset type exits 1. The dataset stamp records the list, so a corner cache made for other topics is refused. |
 | `basalt_calibrate_imu --cam-topics` | Image topics of a ROS 2 bag | Every image topic, alphabetical | Give the list the camera calibration in the result folder was made with. A bag whose camera count differs from `calibration.json` is refused at `load_dataset`. |
-| `basalt_calibrate_imu --gui-press` | Button names: `load_dataset`, `detect_corners`, `init_cam_poses`, `init_cam_imu`, `init_opt`, `optimize`, `init_mocap`, `save_calib`, `save_mocap_calib` | None | Presses these buttons in order at start and waits for each. An unknown name exits 1 before anything runs. Every button except `load_dataset` is refused until a dataset is loaded. `optimize` repeats until the solver converges, at most 200 iterations, with the panel's default options, then again with the camera-IMU time offset free unless `--no-opt-cam-time-offset` is given. `save_calib` and `init_mocap` are refused until `init_opt` has run, and `save_mocap_calib` until `init_mocap` has. |
-| `basalt_calibrate_imu --gui-quit` | Flag | Off | Exits after `--gui-press` instead of showing the window. The presses stop at the first that fails, so `save_calib` never follows a failed step. Exit 1 if a button could not do its work, 2 if `optimize` did not converge, else 0. With `PANGOLIN_WINDOW_URI=headless://` nothing appears on the desktop. |
+| `basalt_calibrate_imu --gui-press` | Button names: `load_dataset`, `detect_corners`, `init_cam_poses`, `init_cam_imu`, `init_opt`, `optimize`, `init_mocap`, `save_calib`, `save_mocap_calib` | None | Presses these buttons in order at start and waits for each. An unknown name exits 1 before anything runs. Every button except `load_dataset` is refused until a dataset is loaded. `optimize` repeats until the solver converges, at most 200 iterations, with the panel's default options (except `opt_intr` with `--opt-intr`), then again with the camera-IMU time offset free unless `--no-opt-cam-time-offset` is given. `save_calib` and `init_mocap` are refused until `init_opt` has run, and `save_mocap_calib` until `init_mocap` has. |
+| `basalt_calibrate_imu --gui-quit` | Flag | Off | Exits after `--gui-press` instead of showing the window. The presses stop at the first that fails, so `save_calib` never follows a failed step. Exit 1 if a button could not do its work, 2 if `optimize` did not converge, else 0. No window opens, so it runs with no display. |
+| `basalt_calibrate_imu --opt-intr` | Flag | Off | Starts with `opt_intr` ticked, so `optimize` also changes the camera intrinsics. Not advised. Switched off again, with a warning, when the camera result has four distortion terms. |
 | `basalt_calibrate_imu --opt-cam-time-offset`, `--no-opt-cam-time-offset` | Flag | On | The `optimize` of `--gui-press` also estimates the camera-IMU time offset: it solves with the offset fixed until converged, then again with it free, at most 200 iterations each. The second solve also ends when, over 10 accepted steps, the cost falls by under 1e-5 of it, the offset moves under 0.001 ms and the camera positions under 0.01 mm. Writes `cam_time_offset_ns`, one value for all cameras. `--no-opt-cam-time-offset` keeps the value in `calibration.json`. No effect on the window, where you tick `opt_cam_time_offset`. `--opt-cam-time-offset` without `optimize` in `--gui-press` exits 1. |
 | `--cam-types` | `pinhole`, `pinhole-radtan8`, `kb4`, `ds`, `eucm`, `ucm` | Required | One model per camera. For in-camera dewarped images (GoPro Linear) use `pinhole-radtan8` or `pinhole`; `kb4` starts as a fisheye and drops most frames. |
 
@@ -364,7 +365,7 @@ To use the GUI, leave out `--no-gui` and press `run_all`.
 
 ```bash
 cd $DEV_HOME/ros2_ws/build/basalt_ros2
-PANGOLIN_WINDOW_URI=headless:// ./basalt_calibrate_imu --dataset-path <bag folder> --dataset-type bag2 --aprilgrid <aprilgrid.json> --result-path <result folder> --cam-topics <image topic> --gui-press load_dataset detect_corners init_cam_poses init_cam_imu init_opt optimize save_calib --gui-quit
+./basalt_calibrate_imu --dataset-path <bag folder> --dataset-type bag2 --aprilgrid <aprilgrid.json> --result-path <result folder> --cam-topics <image topic> --gui-press load_dataset detect_corners init_cam_poses init_cam_imu init_opt optimize save_calib --gui-quit
 ```
 
 - To use the window instead, follow section 2.5 and add `--cam-topics`.
@@ -393,7 +394,7 @@ Use the **same recording** and **same `--result-path`** as Step 1. This presses 
 
 ```bash
 cd $DEV_HOME/ros2_ws/build/basalt_ros2
-PANGOLIN_WINDOW_URI=headless:// ./basalt_calibrate_imu \
+./basalt_calibrate_imu \
   --dataset-path  $DEV_HOME/basalt_calibration/stereo_imu_calibration_record_cb1_01/stereo_imu_calibration_record_cb1_01_0.mcap \
   --dataset-type  mcap \
   --aprilgrid     $DEV_HOME/basalt_calibration/aprilgrid.json \
@@ -428,14 +429,14 @@ cat $DEV_HOME/basalt_calibration/stereo_imu_calibration_results_cb1_01/run_statu
 
 > Do not set `gyro-noise-std` above 0.002. It de-weights gyroscope measurements and prevents rotation constraints.
 
-**Or use the window.** Leave out `PANGOLIN_WINDOW_URI=headless://`, `--gui-press` with its button names, and `--gui-quit`:
+**Or use the window.** Leave out `--gui-press` with its button names, and `--gui-quit`:
 
 1. Press `load_dataset` → `detect_corners` → `init_cam_poses` → `init_cam_imu` → `init_opt`, each after the one before has finished in the terminal.
 2. Enable `opt_until_converge` → wait for "Optimization Converged !!" in the terminal.
 3. Enable `opt_cam_time_offset`, then `opt_until_converge` again → wait. This estimates the camera-IMU time offset. Do it after step 2, not before. The window has no step limit here, so on a long recording it may not stop by itself: untick `opt_until_converge` once `cam_time_offset_ns` in the terminal moves by under 1000 over 10 steps and `Current error` no longer falls.
 4. Press `save_calib`.
 
-> Leave `opt_intr` off. It estimates the lens again from this recording and can put the IMU centimetres from its true position while the reprojection error still looks good.
+> Leave `opt_intr` off. It estimates the lens again from this recording and can put the IMU centimetres from its true position while the reprojection error still looks good. With a four-term camera result it is switched off by itself; with any other result a warning says it changes the intrinsics.
 
 In the window, the spline plots (solid) should follow the raw IMU data (dashed).
 

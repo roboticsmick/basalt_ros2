@@ -64,11 +64,20 @@ class SplineOptimization;
 
 class CamImuCalib {
  public:
+  /// @brief Read the grid and, with a window, open it. The dataset and the
+  /// camera calibration are read by load_dataset, and the solver is set up
+  /// there and by init_opt.
+  /// @param show_gui false for a run with no buttons: no window, and corner
+  /// detection finishes before its call returns.
+  /// @param save_yaml also write calibration.yaml, the format
+  /// visual_odometer_node reads.
+  /// @param open_window false for --gui-quit: the buttons behave as with
+  /// show_gui, but no window or plot is made. Ignored without show_gui.
   CamImuCalib(const std::string &dataset_path, const std::string &dataset_type,
               const std::string &aprilgrid_path, const std::string &cache_path,
               const std::string &cache_dataset_name, int skip_images,
               const std::vector<double> &imu_noise, bool show_gui = true,
-              bool save_yaml = false);
+              bool save_yaml = false, bool open_window = true);
 
   ~CamImuCalib();
 
@@ -152,7 +161,7 @@ class CamImuCalib {
 
   bool hasCorners() const;
 
-  void setOptIntrinsics(bool opt) { opt_intr = opt; }
+  void setOptIntrinsics(bool opt) { solver_opts_.opt_intr = opt; }
 
   /// @brief Make a scripted optimize press solve twice: with the camera time
   /// offset fixed until converged, then with it free. Off until called;
@@ -174,6 +183,13 @@ class CamImuCalib {
   }
 
  private:
+  /// @brief Bind the window's solver option widgets to solver_opts_.
+  void attachSolverOptions();
+
+  /// @brief Print the opt_intr decision when it differs from the last one.
+  /// @param rule result of CamImuSolverOptions::applyIntrinsicsRule.
+  void reportIntrinsicsRule(IntrinsicsRule rule);
+
   static constexpr int UI_WIDTH = 300;
 
   /// @brief Whether a dataset is loaded; prints an error when it is not.
@@ -300,6 +316,10 @@ class CamImuCalib {
   std::vector<std::string> cam_topics_;  //!< empty = every image topic
 
   bool show_gui;
+  /// The Pangolin window and its plots exist. False with show_gui for
+  /// --gui-press with --gui-quit: the buttons behave as in the window, but
+  /// nothing is drawn.
+  bool window_;
   bool save_yaml_;
   bool free_time_offset_ = false;  //!< set by setOptCamTimeOffset()
 
@@ -339,21 +359,13 @@ class CamImuCalib {
   pangolin::Var<bool> show_spline;
   pangolin::Var<bool> show_data;
 
-  pangolin::Var<bool> opt_intr;
-  pangolin::Var<bool> opt_poses;
-  pangolin::Var<bool> opt_corners;
-  pangolin::Var<bool> opt_cam_time_offset;
-  pangolin::Var<bool> opt_imu_scale;
+  /// Solver options. With a window, its tick boxes and sliders edit these.
+  CamImuSolverOptions solver_opts_;
+  /// Last opt_intr decision printed by reportIntrinsicsRule.
+  IntrinsicsRule last_intrinsics_rule_ = IntrinsicsRule::OFF;
 
-  pangolin::Var<bool> opt_mocap;
-
-  pangolin::Var<double> huber_thresh;
-
-  pangolin::Var<bool> opt_until_convg;
-  pangolin::Var<double> stop_thresh;
-
-  pangolin::Plotter *plotter;
-  pangolin::View *img_view_display;
+  pangolin::Plotter *plotter = nullptr;
+  pangolin::View *img_view_display = nullptr;
 
   std::vector<std::shared_ptr<pangolin::ImageView>> img_view;
 

@@ -10,6 +10,7 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 - `basalt_calibrate` and `basalt_calibrate_imu` keep every finished step in `runs/<yyyymmddhhmmss>_camera/` or `runs/<yyyymmddhhmmss>_imu/` in the result folder and never overwrite it. The files directly in the result folder are copies of the newest finished step, under the same names as before. `RunFolder` in `basalt/calibration/calibration_helper.h` does this for both programs.
 - `basalt_calibrate_imu` writes `run_status_imu.json`: convergence, corners, mean error, gravity, camera time offset and the camera calibration it started from. A new camera result removes the copy in the result folder.
+- `basalt_calibrate_imu --opt-intr` starts with `opt_intr` ticked, so `optimize` also changes the camera intrinsics. For tests; not advised.
 
 ### Changed
 
@@ -19,10 +20,13 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 - `basalt_calibrate` and `basalt_calibrate_imu`: a result file that is a link into `runs/` is refused.
 - `basalt_calibrate --no-gui` and `run_all`: a run that fails leaves every file of the earlier result, `run_status.json` included, which was removed before. A failure after the solve, such as a topic record or report that cannot be written, now also keeps the earlier `calibration.json`.
 - `saveCalibFiles` writes into a folder only; the older `calibration.yaml` is moved aside by `RunFolder::finish`. `readWholeFile` in `basalt/utils/filesystem.h` reads a file and reports a read that stopped part way.
+- `--gui-press` with `--gui-quit` opens no window in either program, so it runs with no display and needs no `PANGOLIN_WINDOW_URI=headless://`. The GUI script tests run with `DISPLAY`, `WAYLAND_DISPLAY` and `PANGOLIN_WINDOW_URI` removed.
+- `basalt_calibrate` and `basalt_calibrate_imu` keep their solver options in `CamSolverOptions` and `CamImuSolverOptions` (`basalt/calibration/calibration_helper.h`). The window's sliders and tick boxes edit those fields; names, ranges and defaults are unchanged.
 
 ### Fixed
 
 - `basalt_calibrate` GUI: `save_calib` after a new solve left the `run_status.json` and `per_image_reprojection.csv` of the earlier `run_all` in place, and `export_mono_intrinsics.py` accepted them for the new calibration. They are removed when the calibration differs.
+- `basalt_calibrate_imu`: `opt_intr` is switched off, with a warning, when every camera of the camera result is pinhole-radtan8 with k3 to k6 at 0. The camera-IMU solve ignores the four-term lock, so a ticked `opt_intr` turned a four-term result into an eight-term one. With any other result `opt_intr` stays as set and a warning says it changes the intrinsics.
 
 ## 2026-12-17
 

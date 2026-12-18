@@ -39,6 +39,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/utils/common_types.h>
 #include <basalt/utils/filesystem.h>
 #include <basalt/calibration/calibration.hpp>
+#include <basalt/utils/assert.h>
 
 #include <tbb/concurrent_unordered_map.h>
 #include <algorithm>
@@ -383,6 +384,101 @@ struct CornerRejection {
   }
   /// @brief Opposite of operator==.
   bool operator!=(const CornerRejection& o) const { return !(*this == o); }
+};
+
+/// @brief Solver options of the camera step. The window's sliders and tick
+/// boxes edit these fields directly; the defaults are what --no-gui and
+/// run_all use.
+struct CamSolverOptions {
+  static constexpr double DEFAULT_HUBER_THRESH = 4.0;  //!< px
+  static constexpr double DEFAULT_STOP_THRESH = 1e-8;  //!< relative cost drop
+
+  double huber_thresh = DEFAULT_HUBER_THRESH;  //!< Huber threshold, px, > 0
+  bool opt_intr = true;  //!< solve the intrinsics, not only the poses
+  bool opt_until_convg = false;  //!< window: step on each frame until done
+  double stop_thresh = DEFAULT_STOP_THRESH;  //!< converged below this drop
+
+  /// @brief Set the options run_all must use back to their defaults, and
+  /// stop the window's stepping.
+  /// @return true when huber_thresh, stop_thresh or opt_intr was changed.
+  // WHY: run_all is the --no-gui run with a window, and its files are compared
+  // with headless ones. A slider left at another value would change the
+  // result without any record of it in run_status.json.
+  bool resetForRunAll() {
+    const bool changed = huber_thresh != DEFAULT_HUBER_THRESH ||
+                         stop_thresh != DEFAULT_STOP_THRESH || !opt_intr;
+    huber_thresh = DEFAULT_HUBER_THRESH;
+    stop_thresh = DEFAULT_STOP_THRESH;
+    opt_intr = true;
+    opt_until_convg = false;
+    return changed;
+  }
+};
+
+/// Length of the pinhole-radtan8 parameter vector
+/// [fx, fy, cx, cy, k1, k2, p1, p2, k3, k4, k5, k6].
+inline constexpr int RADTAN8_PARAM_COUNT = 12;
+/// @brief Indices of k3 to k6 in that vector.
+/// @return the terms a four-term model fixes at 0.
+inline const std::vector<int> &radtan8HighTerms() {
+  static const std::vector<int> terms = {8, 9, 10, 11};
+  return terms;
+}
+
+/// @brief Whether every camera is pinhole-radtan8 with k3 to k6 at exactly 0,
+/// as --radtan8-terms 4 leaves them.
+/// @param calib calibration to check.
+/// @return false for no cameras or any other model.
+template <class Scalar>
+bool hasFourTermIntrinsics(const Calibration<Scalar>& calib) {
+  if (calib.intrinsics.empty()) return false;
+  for (const auto& cam : calib.intrinsics) {
+    if (cam.getName() != "pinhole-radtan8") return false;
+    const auto p = cam.getParam();
+    BASALT_ASSERT(p.size() == RADTAN8_PARAM_COUNT);
+    for (const int k : radtan8HighTerms()) {
+      if (p[k] != Scalar(0)) return false;
+    }
+  }
+  return true;
+}
+
+/// @brief What the camera-IMU step does with opt_intr before a solve.
+enum class IntrinsicsRule {
+  OFF,          //!< opt_intr is off, as by default
+  LOCKED_OFF,   //!< opt_intr was on for a four-term result and is now off
+  ON_WARNING,   //!< opt_intr is on for another result; warn
+};
+
+/// @brief Solver options of the camera-IMU step. The window's tick boxes and
+/// sliders edit these fields directly. The scripted optimize sets
+/// opt_cam_time_offset itself for its two passes.
+struct CamImuSolverOptions {
+  bool opt_intr = false;  //!< solve the camera intrinsics as well
+  bool opt_poses = false;  //!< add the initial camera poses as measurements
+  bool opt_corners = true;  //!< add the grid corners as measurements
+  bool opt_cam_time_offset = false;  //!< solve the camera-IMU time offset
+  bool opt_imu_scale = false;  //!< solve the IMU scale and misalignment
+  bool opt_mocap = false;  //!< add the motion capture poses as measurements
+  double huber_thresh = 4.0;  //!< Huber threshold, px, > 0
+  bool opt_until_convg = false;  //!< window: step on each frame until done
+  double stop_thresh = 1e-8;  //!< converged below this relative cost drop
+
+  /// @brief Apply the opt_intr rule before a solve.
+  /// @param four_term whether the camera result has four terms, see
+  /// hasFourTermIntrinsics.
+  /// @return what was decided, for the message.
+  // WHY: the camera-IMU solve ignores the four-term lock of the camera step
+  // (linearize.h fixed_intrinsics), so a ticked opt_intr freed k3 to k6 and
+  // turned a four-term result into an eight-term one fitted to IMU motion.
+  IntrinsicsRule applyIntrinsicsRule(bool four_term) {
+    if (!opt_intr) return IntrinsicsRule::OFF;
+    if (four_term) {
+      opt_intr = false;
+      return IntrinsicsRule::LOCKED_OFF;
+    }
+    return IntrinsicsRule::ON_WARNING;
+  }
 };
 
 /// @brief The worse of two exit codes of basalt_calibrate, where 0 is

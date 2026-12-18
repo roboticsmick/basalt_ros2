@@ -126,7 +126,7 @@ CamImuCalib::CamImuCalib(const std::string &dataset_path,
                          const std::string &cache_path,
                          const std::string &cache_dataset_name, int skip_images,
                          const std::vector<double> &imu_noise, bool show_gui,
-                         bool save_yaml)
+                         bool save_yaml, bool open_window)
     : dataset_path(dataset_path),
       dataset_type(dataset_type),
       april_grid(aprilgrid_path),
@@ -134,6 +134,7 @@ CamImuCalib::CamImuCalib(const std::string &dataset_path,
       cache_dataset_name(cache_dataset_name),
       skip_images(skip_images),
       show_gui(show_gui),
+      window_(show_gui && open_window),
       save_yaml_(save_yaml),
       imu_noise(imu_noise),
       show_frame("ui.show_frame", 0, 0, 1500),
@@ -150,20 +151,36 @@ CamImuCalib::CamImuCalib(const std::string &dataset_path,
       show_mocap_rot_error("ui.show_mocap_rot_error", false, false, true),
       show_mocap_rot_vel("ui.show_mocap_rot_vel", false, false, true),
       show_spline("ui.show_spline", true, false, true),
-      show_data("ui.show_data", true, false, true),
-      opt_intr("ui.opt_intr", false, false, true),
-      opt_poses("ui.opt_poses", false, false, true),
-      opt_corners("ui.opt_corners", true, false, true),
-      opt_cam_time_offset("ui.opt_cam_time_offset", false, false, true),
-      opt_imu_scale("ui.opt_imu_scale", false, false, true),
-      opt_mocap("ui.opt_mocap", false, false, true),
-      huber_thresh("ui.huber_thresh", 4.0, 0.1, 10.0),
-      opt_until_convg("ui.opt_until_converge", false, false, true),
-      stop_thresh("ui.stop_thresh", 1e-8, 1e-10, 0.01, true) {
-  if (show_gui) initGui();
+      show_data("ui.show_data", true, false, true) {
+  if (window_) {
+    attachSolverOptions();
+    initGui();
+  }
 }
 
 CamImuCalib::~CamImuCalib() { waitForDetection(); }
+
+void CamImuCalib::attachSolverOptions() {
+  // NOTE: the panel lists widgets in registration order, so this runs before
+  // initGui, which adds the buttons after these.
+  // WHY: Attach throws when the name exists, and Pangolin keeps a reference
+  // to the field until the process ends. Only one calibrator with a window
+  // may exist per process, which holds for both executables.
+  CamImuSolverOptions &o = solver_opts_;
+  pangolin::Var<bool>::Attach("ui.opt_intr", o.opt_intr, false, true);
+  pangolin::Var<bool>::Attach("ui.opt_poses", o.opt_poses, false, true);
+  pangolin::Var<bool>::Attach("ui.opt_corners", o.opt_corners, false, true);
+  pangolin::Var<bool>::Attach("ui.opt_cam_time_offset", o.opt_cam_time_offset,
+                              false, true);
+  pangolin::Var<bool>::Attach("ui.opt_imu_scale", o.opt_imu_scale, false,
+                              true);
+  pangolin::Var<bool>::Attach("ui.opt_mocap", o.opt_mocap, false, true);
+  pangolin::Var<double>::Attach("ui.huber_thresh", o.huber_thresh, 0.1, 10.0);
+  pangolin::Var<bool>::Attach("ui.opt_until_converge", o.opt_until_convg,
+                              false, true);
+  pangolin::Var<double>::Attach("ui.stop_thresh", o.stop_thresh, 1e-10, 0.01,
+                                true);
+}
 
 void CamImuCalib::initGui() {
   pangolin::CreateWindowAndBind("Main", 1600, 1000);
@@ -268,15 +285,15 @@ int CamImuCalib::optimizeToConvergence() {
   if (!free_time_offset_) return iterateUntilConverged(false);
 
   // The box of the window is put back as it was once both passes are done.
-  const bool ticked = opt_cam_time_offset;
-  opt_cam_time_offset = false;
+  const bool ticked = solver_opts_.opt_cam_time_offset;
+  solver_opts_.opt_cam_time_offset = false;
   int code = iterateUntilConverged(false);
   if (code == 0) {
     std::cout << "Solving again with the camera time offset free" << std::endl;
-    opt_cam_time_offset = true;
+    solver_opts_.opt_cam_time_offset = true;
     code = iterateUntilConverged(true);
   }
-  opt_cam_time_offset = ticked;
+  solver_opts_.opt_cam_time_offset = ticked;
   return code;
 }
 
@@ -310,7 +327,7 @@ int CamImuCalib::iterateUntilConverged(bool stop_when_settled) {
 }
 
 void CamImuCalib::setNumCameras(size_t n) {
-  while (img_view.size() < n && show_gui) {
+  while (img_view.size() < n && window_) {
     std::shared_ptr<pangolin::ImageView> iv(new pangolin::ImageView);
 
     size_t idx = img_view.size();
@@ -371,9 +388,9 @@ void CamImuCalib::renderingLoop() {
       }
     }
 
-    if (opt_until_convg) {
+    if (solver_opts_.opt_until_convg) {
       bool converged = optimizeWithParam(true);
-      if (converged) opt_until_convg = false;
+      if (converged) solver_opts_.opt_until_convg = false;
     }
 
     pangolin::FinishFrame();
@@ -1044,7 +1061,7 @@ void CamImuCalib::loadDataset() {
   setNumCameras(vio_dataset->get_num_cams());
   loadCaches();
 
-  if (show_gui) {
+  if (window_) {
     show_frame = 0;
 
     show_frame.Meta().range[1] = vio_dataset->get_image_timestamps().size() - 1;
@@ -1059,6 +1076,22 @@ void CamImuCalib::loadDataset() {
 
 void CamImuCalib::optimize() { optimizeWithParam(true); }
 
+void CamImuCalib::reportIntrinsicsRule(IntrinsicsRule rule) {
+  // Said once per change, not on every step of opt_until_converge.
+  if (rule == last_intrinsics_rule_) return;
+  last_intrinsics_rule_ = rule;
+  if (rule == IntrinsicsRule::LOCKED_OFF) {
+    std::cerr << "WARNING: opt_intr switched off: the camera calibration has "
+                 "four distortion terms, and this step would free k3 to k6"
+              << std::endl;
+  } else if (rule == IntrinsicsRule::ON_WARNING) {
+    std::cerr << "WARNING: opt_intr is on, so this step changes the camera "
+                 "intrinsics fitted by the camera step. Leave it off unless "
+                 "the camera step could not see the whole image"
+              << std::endl;
+  }
+}
+
 bool CamImuCalib::optimizeWithParam(bool print_info,
                                     std::map<std::string, double> *stats) {
   if (!calib_opt.get() || !calib_opt->calibInitialized()) {
@@ -1070,12 +1103,16 @@ bool CamImuCalib::optimizeWithParam(bool print_info,
   // WHY: the GUI sliders can be dragged past their range, and a Huber
   // threshold of zero or less gives meaningless weights. The tick is cleared
   // because the render loop would repeat the refusal on every frame.
-  if (!(huber_thresh > 0)) {
-    std::cerr << "ERROR: huber_thresh must be above 0, got " << huber_thresh
+  if (!(solver_opts_.huber_thresh > 0)) {
+    std::cerr << "ERROR: huber_thresh must be above 0, got "
+              << solver_opts_.huber_thresh
               << "; step skipped" << std::endl;
-    opt_until_convg = false;
+    solver_opts_.opt_until_convg = false;
     return false;
   }
+
+  reportIntrinsicsRule(solver_opts_.applyIntrinsicsRule(
+      hasFourTermIntrinsics(*calib_opt->calib)));
 
   bool converged = true;
 
@@ -1087,16 +1124,18 @@ bool CamImuCalib::optimizeWithParam(bool print_info,
 
     auto start = std::chrono::high_resolution_clock::now();
 
-    converged = calib_opt->optimize(opt_intr, opt_poses, opt_corners,
-                                    opt_cam_time_offset, opt_imu_scale,
-                                    opt_mocap, huber_thresh, stop_thresh, error,
+    const CamImuSolverOptions &o = solver_opts_;
+    converged = calib_opt->optimize(o.opt_intr, o.opt_poses, o.opt_corners,
+                                    o.opt_cam_time_offset, o.opt_imu_scale,
+                                    o.opt_mocap, o.huber_thresh, o.stop_thresh,
+                                    error,
                                     num_points, reprojection_error);
 
     auto finish = std::chrono::high_resolution_clock::now();
     solved_ = std::isfinite(error);
     last_step_ = {converged, num_points,
                   num_points > 0 ? reprojection_error / num_points : 0};
-    if (!solved_) opt_until_convg = false;
+    if (!solved_) solver_opts_.opt_until_convg = false;
 
     if (stats) {
       stats->clear();
@@ -1175,8 +1214,8 @@ bool CamImuCalib::optimizeWithParam(bool print_info,
     // std::cerr << "after opt error: " << error << " num_points " <<
     // num_points << std::endl;
 
-    if (show_gui) {
-      computeProjections();
+    if (show_gui) computeProjections();
+    if (window_) {
       recomputeDataLog();
       drawPlots();
     }

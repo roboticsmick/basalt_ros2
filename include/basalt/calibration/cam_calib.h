@@ -66,11 +66,20 @@ class PosesOptimization;
 
 class CamCalib {
  public:
+  /// @brief Read the grid, create cache_path if missing and, with a window,
+  /// open it. The dataset is read by load_dataset, and the solver is set up
+  /// by init_opt or run_all.
+  /// @param show_gui false for a run with no buttons: no window, and corner
+  /// detection finishes before its call returns.
+  /// @param save_yaml also write calibration.yaml, the format
+  /// visual_odometer_node reads.
+  /// @param open_window false for --gui-quit: the buttons behave as with
+  /// show_gui, but no window or plot is made. Ignored without show_gui.
   CamCalib(const std::string &dataset_path, const std::string &dataset_type,
            const std::string &aprilgrid_path, const std::string &cache_path,
            const std::string &cache_dataset_name, int skip_images,
            const std::vector<std::string> &cam_types, bool show_gui = true,
-           bool save_yaml = false);
+           bool save_yaml = false, bool open_window = true);
 
   ~CamCalib();
 
@@ -153,7 +162,7 @@ class CamCalib {
 
   bool hasCorners() const;
 
-  void setOptIntrinsics(bool opt) { opt_intr = opt; }
+  void setOptIntrinsics(bool opt) { solver_opts_.opt_intr = opt; }
 
   /**
    * @brief Keep every n-th frame out of the solve to score the result on it.
@@ -253,6 +262,9 @@ class CamCalib {
   bool writeReprojectionReport(const std::string &path);
 
  private:
+  /// @brief Bind the window's solver option widgets to solver_opts_.
+  void attachSolverOptions();
+
   /// @brief Every stage of runHeadless, without its message about old files.
   /// @param max_iterations as for runHeadless.
   /// @param[out] saved set to true once the result is kept.
@@ -438,9 +450,6 @@ class CamCalib {
 
   static constexpr size_t RANSAC_THRESHOLD = 10;
 
-  static constexpr double DEFAULT_HUBER_THRESH = 4.0;
-  static constexpr double DEFAULT_STOP_THRESH = 1e-8;
-
   // typedef Calibration::Ptr CalibrationPtr;
 
   VioDatasetPtr vio_dataset;
@@ -473,6 +482,10 @@ class CamCalib {
   std::vector<std::string> cam_types;
 
   bool show_gui;
+  /// The Pangolin window and its plots exist. False with show_gui for
+  /// --gui-press with --gui-quit: the buttons behave as in the window, but
+  /// nothing is drawn.
+  bool window_;
   bool save_yaml_;
 
   std::vector<std::string> cam_topics_;  //!< empty = every image topic
@@ -519,12 +532,8 @@ class CamCalib {
   pangolin::Var<bool> show_vign;
   pangolin::Var<bool> show_ids;
 
-  pangolin::Var<double> huber_thresh;
-
-  pangolin::Var<bool> opt_intr;
-
-  pangolin::Var<bool> opt_until_convg;
-  pangolin::Var<double> stop_thresh;
+  /// Solver options. With a window, its sliders and tick boxes edit these.
+  CamSolverOptions solver_opts_;
 
   std::shared_ptr<pangolin::Plotter> vign_plotter;
   std::shared_ptr<pangolin::Plotter> polar_plotter;
@@ -532,7 +541,7 @@ class CamCalib {
 
   std::vector<pangolin::Colour> cam_colors;
 
-  pangolin::View *img_view_display;
+  pangolin::View *img_view_display = nullptr;
 
   std::vector<std::shared_ptr<pangolin::ImageView>> img_view;
 

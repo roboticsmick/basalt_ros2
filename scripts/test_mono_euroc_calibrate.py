@@ -830,15 +830,57 @@ def test_reject_px_with_holdout_and_four_terms(tmp_path: Path, frames) -> None:
 
 def _run_gui(dataset: Path, result: Path, grid: Path, cam_types: list[str], press: tuple[str, ...],
              extra: tuple[str, ...] = (), dataset_type: str = 'euroc') -> subprocess.CompletedProcess[str]:
-    """Run basalt_calibrate with its GUI in an offscreen window and scripted button presses."""
+    """Run basalt_calibrate with scripted button presses and no window."""
     assert BINARY.is_file(), f'build basalt_calibrate first, or set BASALT_CALIBRATE: {BINARY}'
     cmd = [str(BINARY), '--dataset-path', str(dataset), '--dataset-type', dataset_type, '--aprilgrid', str(grid),
            '--result-path', str(result), '--cam-types', *cam_types, '--gui-quit', *extra]
     if press:
         cmd += ['--gui-press', *press]
-    # Pangolin's EGL window: nothing appears on the desktop.
-    env = dict(os.environ, PANGOLIN_WINDOW_URI='headless://')
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=env)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=_no_window_env())
+
+
+def _no_window_env() -> dict[str, str]:
+    """Environment with no display and no Pangolin window address, so a run that opens a window fails."""
+    hidden = ('DISPLAY', 'WAYLAND_DISPLAY', 'PANGOLIN_WINDOW_URI')
+    return {key: value for key, value in os.environ.items() if key not in hidden}
+
+
+def test_gui_quit_opens_no_window(tmp_path: Path, frames) -> None:
+    """--gui-press with --gui-quit needed a window, so scripts had to set PANGOLIN_WINDOW_URI=headless://."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    scripted = _run_gui(dataset, tmp_path / 'out', grid, ['pinhole'], ('load_dataset',))
+    assert scripted.returncode == 0, scripted.stdout[-2000:] + scripted.stderr[-2000:]
+    # Without --gui-quit the window opens, which this environment refuses.
+    cmd = [str(BINARY), '--dataset-path', str(dataset), '--dataset-type', 'euroc', '--aprilgrid', str(grid),
+           '--result-path', str(tmp_path / 'window'), '--cam-types', 'pinhole']
+    window = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=_no_window_env())
+    assert window.returncode == 1 and 'Failed to open X display' in window.stderr, window.stderr[-2000:]
+
+
+CAMERA_BUTTONS = ('run_all', 'load_dataset', 'detect_corners', 'init_cam_intr', 'init_cam_poses', 'init_cam_extr',
+                  'init_opt', 'optimize', 'save_calib', 'compute_vign')
+PANGOLIN_TEXT = ('Pangolin', 'X display', 'GL error')
+
+
+WARM_CAMERA_CODE = 0
+
+
+def _no_pangolin_text(proc: subprocess.CompletedProcess[str]) -> bool:
+    return not any(text in proc.stderr for text in PANGOLIN_TEXT)
+
+
+def test_gui_quit_presses_every_camera_button_without_a_window(tmp_path: Path, frames) -> None:
+    """Every button, before and after load_dataset and after a solve, runs with no window and no display."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    cold = _run_gui(dataset, tmp_path / 'cold', grid, ['pinhole-radtan8'], CAMERA_BUTTONS[2:])
+    assert cold.returncode == 1, cold.stdout[-2000:] + cold.stderr[-2000:]
+    press = ('load_dataset', *CAMERA_BUTTONS[2:], 'run_all', *CAMERA_BUTTONS[2:])
+    proc = _run_gui(dataset, tmp_path / 'out', grid, ['pinhole-radtan8'], press)
+    assert proc.returncode == WARM_CAMERA_CODE, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert _no_pangolin_text(cold) and _no_pangolin_text(proc), cold.stderr[-1000:] + proc.stderr[-1000:]
+    assert 'run_all finished with exit code 0' in proc.stdout
 
 
 def _num_points(stdout: str) -> list[int]:
@@ -1359,7 +1401,7 @@ def test_gui_refused_load_leaves_nothing_of_the_earlier_one(tmp_path: Path, fram
     names = ('load_dataset', 'detect_corners', 'init_cam_intr', 'init_cam_poses')
     from_cache = tmp_path / 'out'
     assert _run_gui(dataset, from_cache, grid, ['pinhole'], names).returncode == 0
-    env = dict(os.environ, PANGOLIN_WINDOW_URI='headless://')
+    env = _no_window_env()
     cmd = [str(BINARY), '--dataset-path', str(dataset), '--dataset-type', 'euroc', '--aprilgrid', str(grid),
            '--result-path', str(from_cache), '--cam-types', 'pinhole', '--gui-quit', '--gui-press',
            *names, *['init_cam_poses'] * 40, 'load_dataset', 'init_cam_intr', 'init_cam_extr', 'init_opt', 'optimize']
@@ -1662,13 +1704,14 @@ def bag(tmp_path_factory, frames) -> Path:
 
 
 def _run_bag(bag_path: Path, result: Path, grid: Path, cam_types: list[str],
-             topics: tuple[str, ...] = (), dataset_type: str = 'bag2') -> subprocess.CompletedProcess[str]:
+             topics: tuple[str, ...] = (), dataset_type: str = 'bag2',
+             extra: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
     assert BINARY.is_file(), f'build basalt_calibrate first, or set BASALT_CALIBRATE: {BINARY}'
     cmd = [str(BINARY), '--no-gui', '--dataset-path', str(bag_path), '--dataset-type', dataset_type,
            '--aprilgrid', str(grid), '--result-path', str(result), '--cam-types', *cam_types]
     if topics:
         cmd += ['--cam-topics', *topics]
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    return subprocess.run([*cmd, *extra], capture_output=True, text=True, timeout=600)
 
 
 def _baseline_x(result: Path) -> float:
@@ -1873,13 +1916,13 @@ def test_cam_topics_refused_for_a_dataset_without_topics(tmp_path: Path, frames)
 def _run_imu_gui(bag_path: Path, result: Path, grid: Path, press: tuple[str, ...],
                  topics: tuple[str, ...] = (), extra: tuple[str, ...] = (),
                  dataset_type: str = 'bag2') -> subprocess.CompletedProcess[str]:
-    """Run basalt_calibrate_imu in an offscreen window with scripted button presses."""
+    """Run basalt_calibrate_imu with scripted button presses and no window."""
     assert IMU_BINARY.is_file(), f'build basalt_calibrate_imu first: {IMU_BINARY}'
     cmd = [str(IMU_BINARY), '--dataset-path', str(bag_path), '--dataset-type', dataset_type, '--aprilgrid', str(grid),
            '--result-path', str(result), '--gui-press', *press, '--gui-quit', *extra]
     if topics:
         cmd += ['--cam-topics', *topics]
-    env = dict(os.environ, PANGOLIN_WINDOW_URI='headless://')
+    env = _no_window_env()
     return subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=env)
 
 
@@ -2163,7 +2206,7 @@ def test_imu_stage_noise_values_must_be_positive_and_finite(tmp_path: Path, flag
     cmd = [str(IMU_BINARY), '--dataset-path', str(tmp_path), '--dataset-type', 'bag2', '--aprilgrid',
            str(_aprilgrid(tmp_path)), '--result-path', str(tmp_path), '--gui-quit', flag, value]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
-                          env=dict(os.environ, PANGOLIN_WINDOW_URI='headless://'))
+                          env=_no_window_env())
     assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
     assert 'must be finite and above 0' in proc.stderr
 
@@ -2379,6 +2422,22 @@ def test_imu_stage_solves_a_moving_camera_and_reports_convergence(tmp_path: Path
     assert max(abs(pose[k]) for k in ('qx', 'qy', 'qz')) < 0.01, pose
 
 
+def test_imu_stage_keeps_a_four_term_result_four_term(tmp_path: Path, motion_bag: Path) -> None:
+    """With opt_intr ticked the IMU step freed k3 to k6 of a four-term result; its intrinsics now come back as given."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    camera = _run_bag(motion_bag, result, grid, ['pinhole-radtan8'], extra=('--radtan8-terms', '4'))
+    assert camera.returncode == 0, camera.stdout[-2000:] + camera.stderr[-2000:]
+    (before,) = _intrinsics(result)
+    assert all(before[k] == 0.0 for k in ('k3', 'k4', 'k5', 'k6')), before
+    proc = _run_imu_gui(motion_bag, result, grid, IMU_SOLVE, extra=('--opt-intr',))
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert _intrinsics(result) == [before]
+    # Said once, although optimize steps many times.
+    assert proc.stderr.count('WARNING: opt_intr switched off') == 1, proc.stderr[-2000:]
+    assert proc.stdout.count('Current error') > 1
+
+
 def _corner_counts(proc: subprocess.CompletedProcess[str]) -> set[str]:
     return set(re.findall(r'num[ _]points (\d+)', proc.stdout))
 
@@ -2492,6 +2551,30 @@ def test_imu_stage_mocap_calibration_is_found_and_saved(tmp_path: Path, motion_b
         proc = _run_imu_gui(motion_bag, result, grid, (*IMU_SOLVE[:5], 'init_mocap', 'save_mocap_calib'))
     assert proc.returncode == 1 and 'mocap_calibration.json: the write stopped short' in proc.stderr
     assert json.loads((result / 'mocap_calibration.json').read_text())['value0'] == mocap
+
+
+IMU_BUTTONS = ('load_dataset', 'detect_corners', 'init_cam_poses', 'init_cam_imu', 'init_opt', 'optimize',
+               'init_mocap', 'save_calib', 'save_mocap_calib')
+
+
+# Straight after load_dataset only detect_corners can run; the rest refuse with a message, exit 1.
+IMU_CODE_AFTER_LOAD = {b: (0 if b in ('load_dataset', 'detect_corners') else 1) for b in IMU_BUTTONS}
+
+
+@pytest.mark.parametrize('button', IMU_BUTTONS)
+def test_imu_gui_quit_presses_every_button_without_a_window(tmp_path: Path, motion_bag: Path, button: str) -> None:
+    """Each button, straight after load_dataset and after a converged solve, runs with no window and no display."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    assert _run_bag(motion_bag, result, grid, ['pinhole']).returncode == 0
+    alone = _run_imu_gui(motion_bag, result, grid, ('load_dataset', button))
+    assert alone.returncode == IMU_CODE_AFTER_LOAD[button], alone.stdout[-2000:] + alone.stderr[-2000:]
+    assert IMU_CODE_AFTER_LOAD[button] == 0 or 'ERROR: ' in alone.stderr, alone.stderr[-2000:]
+    after = _run_imu_gui(motion_bag, result, grid, (*IMU_SOLVE[:6], button))
+    # save_mocap_calib needs init_mocap first; every other button works after a solve.
+    assert after.returncode == (1 if button == 'save_mocap_calib' else 0), after.stdout[-2000:] + after.stderr[-2000:]
+    assert _no_pangolin_text(alone) and _no_pangolin_text(after), alone.stderr[-1000:] + after.stderr[-1000:]
+    assert 'Optimization Converged !!' in after.stdout
 
 
 def test_imu_stage_second_load_needs_a_new_init_opt(tmp_path: Path, motion_bag: Path) -> None:

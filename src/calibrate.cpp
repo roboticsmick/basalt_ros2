@@ -123,8 +123,9 @@ static void addGuiScriptOptions(CLI::App &app,
                  "example --gui-press run_all.");
   app.add_flag("--gui-quit", gui_quit,
                "With the GUI: exit after --gui-press instead of showing the "
-               "window. Exit 1 if a pressed button failed, else 2 if run_all "
-               "saved but did not converge, else 0.");
+               "window; no window opens, so no display is needed. Exit 1 if "
+               "a pressed button failed, else 2 if run_all saved but did not "
+               "converge, else 0.");
 }
 
 /// @brief Run the GUI: scripted button presses first, then the window.
@@ -210,9 +211,11 @@ int main(int argc, char **argv) {
   // the program with an abort instead of exit 1.
   try {
     const bool save_yaml = (output_format == "yaml");
+    // --gui-quit never shows the window, so it opens none and needs no
+    // display.
     basalt::CamCalib cv(dataset_path, dataset_type, aprilgrid_path, result_path,
                         cache_dataset_name, skip_images, cam_types, !no_gui,
-                        save_yaml);
+                        save_yaml, /*open_window=*/!gui_quit);
 
     cv.setHoldoutEvery(holdout_every);
     cv.setRadtan8Terms(radtan8_terms);
