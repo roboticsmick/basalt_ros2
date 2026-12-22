@@ -34,10 +34,13 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include <basalt/calibration/cam_calib.h>
+#include <basalt/calibration/calib_app.h>
+#include <basalt/calibration/calib_server.h>
 
 #include <CLI/CLI.hpp>
 
 #include <algorithm>
+#include <filesystem>
 #include <cmath>
 
 /// @brief Check option values and combinations that CLI11 cannot.
@@ -122,8 +125,8 @@ static void addGuiScriptOptions(CLI::App &app,
                  "With the GUI: press these buttons in order at start, for "
                  "example --gui-press run_all.");
   app.add_flag("--gui-quit", gui_quit,
-               "With the GUI: exit after --gui-press instead of showing the "
-               "window; no window opens, so no display is needed. Exit 1 if "
+               "With the GUI: exit after --gui-press instead of opening the "
+               "app; no window opens, so no display is needed. Exit 1 if "
                "a pressed button failed, else 2 if run_all saved but did not "
                "converge, else 0.");
 }
@@ -144,6 +147,36 @@ static int runGui(basalt::CamCalib &cv,
   return 0;
 }
 
+/// @brief Check that the options a run reads were all given, or, for the
+/// browser app, none of them.
+/// @param app the parsed command line.
+/// @param names the options a run needs.
+/// @param app_mode true when the browser app starts, which can start empty.
+/// @return false, after an error naming the missing ones, when only some were
+/// given, or none without the app.
+static bool runOptionsGiven(const CLI::App &app,
+                            const std::vector<std::string> &names,
+                            bool app_mode) {
+  std::string missing;
+  size_t given = 0;
+  for (const std::string &name : names) {
+    if (app.count(name) == 0) {
+      missing += " " + name;
+    } else {
+      ++given;
+    }
+  }
+  if (missing.empty()) return true;
+  // Nothing given: the app opens on "Open recording".
+  if (app_mode && given == 0) return true;
+  std::cerr << "ERROR: missing" << missing
+            << (app_mode ? " (give all of them, or none to choose them in "
+                           "the app)"
+                         : "")
+            << std::endl;
+  return false;
+}
+
 int main(int argc, char **argv) {
   std::string dataset_path;
   std::string dataset_type;
@@ -160,25 +193,24 @@ int main(int argc, char **argv) {
   std::vector<std::string> gui_press;
   bool gui_quit = false;
   std::vector<std::string> cam_topics;
-  CLI::App app{"Calibrate IMU"};
+  bool pangolin = false;
+  bool no_browser = false;
+  std::vector<double> imu_noise = {0.02, 0.0005, 0.001, 0.0001};
+  CLI::App app{"Calibrate cameras"};
 
-  app.add_option("--dataset-path", dataset_path, "Path to dataset")->required();
-  app.add_option("--result-path", result_path, "Path to result folder")
-      ->required();
+  app.add_option("--dataset-path", dataset_path, "Path to dataset");
+  app.add_option("--result-path", result_path, "Path to result folder");
   app.add_option("--dataset-type", dataset_type,
-                 "Dataset type: euroc, bag (ROS1), bag2/mcap/db3 (ROS2), uzh, kitti")
-      ->required();
+                 "Dataset type: euroc, bag (ROS1), bag2/mcap/db3 (ROS2), uzh, kitti");
   app.add_option("--aprilgrid", aprilgrid_path,
-                 "Path to Aprilgrid config file)")
-      ->required();
+                 "Path to Aprilgrid config file)");
 
   app.add_option("--cache-name", cache_dataset_name,
                  "Name to save cached files");
 
   app.add_option("--skip-images", skip_images, "Number of images to skip");
   app.add_option("--cam-types", cam_types,
-                 "Type of cameras (pinhole, pinhole-radtan8, ds, kb4, eucm, ucm)")
-      ->required();
+                 "Type of cameras (pinhole, pinhole-radtan8, ds, kb4, eucm, ucm)");
   app.add_option("--cam-topics", cam_topics,
                  "ROS 2 bag only: image topics to calibrate, camera ids in "
                  "this order (default: every image topic, alphabetical).");
@@ -195,11 +227,28 @@ int main(int argc, char **argv) {
 
   addRunOptions(app, holdout_every, radtan8_terms, reject_px);
   addGuiScriptOptions(app, gui_press, gui_quit);
+  app.add_flag("--pangolin", pangolin,
+               "Open the old Pangolin window instead of the browser app.");
+  app.add_flag("--no-browser", no_browser,
+               "Start the browser app without opening a browser; open the "
+               "printed address yourself, for example over SSH.");
+  app.add_option("--accel-noise-std", imu_noise[0],
+                 "Browser app, camera-IMU step: accelerometer noise std");
+  app.add_option("--gyro-noise-std", imu_noise[1],
+                 "Browser app, camera-IMU step: gyroscope noise std");
+  app.add_option("--accel-bias-std", imu_noise[2],
+                 "Browser app, camera-IMU step: accelerometer bias random walk std");
+  app.add_option("--gyro-bias-std", imu_noise[3],
+                 "Browser app, camera-IMU step: gyroscope bias random walk std");
 
   try {
     app.parse(argc, argv);
   } catch (const CLI::ParseError &e) {
     return app.exit(e);
+  }
+  if (!runOptionsGiven(app, {"--dataset-path", "--dataset-type", "--aprilgrid", "--result-path", "--cam-types"},
+                       !no_gui && !gui_quit && !pangolin && gui_press.empty())) {
+    return 1;
   }
 
   if (!runOptionsAreValid(no_gui, holdout_every, reject_px, gui_press,
@@ -207,23 +256,64 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  // WHY: an exception from a stage, for example a file it cannot read, ended
-  // the program with an abort instead of exit 1.
+  // Without presses the app starts at once, so a second start finds the
+  // running one before reading anything.
+  const bool app_mode = !no_gui && !gui_quit && !pangolin;
+  if (!app_mode || !gui_press.empty()) {
+    // WHY: an exception from a stage, for example a file it cannot read, ended
+    // the program with an abort instead of exit 1.
+    try {
+      const bool save_yaml = (output_format == "yaml");
+      // --gui-quit never shows the window, so it opens none and needs no
+      // display.
+      basalt::CamCalib cv(dataset_path, dataset_type, aprilgrid_path, result_path,
+                          cache_dataset_name, skip_images, cam_types, !no_gui,
+                          save_yaml, /*open_window=*/pangolin && !gui_quit);
+
+      cv.setHoldoutEvery(holdout_every);
+      cv.setRadtan8Terms(radtan8_terms);
+      cv.setRejectPx(reject_px);
+      cv.setCamTopics(cam_topics);
+
+      if (no_gui) return cv.runHeadless(basalt::CamCalib::MAX_OPT_ITERATIONS);
+      if (gui_quit || pangolin) return runGui(cv, gui_press, gui_quit);
+      // The browser app: scripted presses first, as before the window.
+      if (!gui_press.empty()) (void)runGui(cv, gui_press, /*gui_quit=*/true);
+    } catch (const std::exception &e) {
+      std::cerr << "ERROR: " << e.what() << std::endl;
+      return 1;
+    }
+  }
+  basalt::CalibAppConfig config;
+  config.dataset_path = dataset_path;
+  config.dataset_type = dataset_type;
+  config.aprilgrid_path = aprilgrid_path;
+  config.result_path = result_path;
+  config.cam_types = cam_types;
+  config.cam_topics = cam_topics;
+  config.cam_cache_name = cache_dataset_name;
+  config.skip_images = skip_images;
+  config.save_yaml = (output_format == "yaml");
+  config.holdout_every = holdout_every;
+  config.radtan8_terms = radtan8_terms;
+  config.reject_px = reject_px;
+  config.imu_noise = imu_noise;
+  config.start_tab = 1;
+  // The page takes absolute paths only; the command line may be relative.
+  for (std::string *path : {&config.dataset_path, &config.aprilgrid_path,
+                            &config.result_path}) {
+    if (!path->empty()) *path = std::filesystem::absolute(*path).string();
+  }
+  // Same rules as the page and basalt_calibrate_imu: zero, inf or NaN noise
+  // values switch IMU terms off and give a result that looks finished.
+  std::string config_error;
+  if (!basalt::configFromJson(basalt::configToJson(config), config,
+                              config_error)) {
+    std::cerr << "ERROR: " << config_error << std::endl;
+    return 1;
+  }
   try {
-    const bool save_yaml = (output_format == "yaml");
-    // --gui-quit never shows the window, so it opens none and needs no
-    // display.
-    basalt::CamCalib cv(dataset_path, dataset_type, aprilgrid_path, result_path,
-                        cache_dataset_name, skip_images, cam_types, !no_gui,
-                        save_yaml, /*open_window=*/!gui_quit);
-
-    cv.setHoldoutEvery(holdout_every);
-    cv.setRadtan8Terms(radtan8_terms);
-    cv.setRejectPx(reject_px);
-    cv.setCamTopics(cam_topics);
-
-    if (no_gui) return cv.runHeadless(basalt::CamCalib::MAX_OPT_ITERATIONS);
-    return runGui(cv, gui_press, gui_quit);
+    return basalt::runCalibAppFromCli(config, !no_browser);
   } catch (const std::exception &e) {
     std::cerr << "ERROR: " << e.what() << std::endl;
     return 1;

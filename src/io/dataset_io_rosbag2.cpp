@@ -45,6 +45,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <set>
 
 #include <rmw/types.h>
@@ -305,6 +306,70 @@ void Rosbag2IO::read(const std::string& path) {
   std::cout << "Total IMU samples: " << data->accel_data.size() << std::endl;
   std::cout << "Total mocap poses: " << data->gt_timestamps.size()
             << std::endl;
+}
+
+ImageMemoryEstimate Rosbag2IO::estimateImageMemory(const std::string& path) {
+  // Bounds the search for the first image of each topic.
+  constexpr size_t MAX_MESSAGES = 100000;
+  ImageMemoryEstimate estimate;
+  std::error_code exists_error;
+  if (!fs::exists(path, exists_error)) return estimate;
+  try {
+    // The detector's filesystem calls throw on an unreadable folder.
+    const Rosbag2Info bag_info = Rosbag2Detector::detectBagFormat(path);
+    if (bag_info.format == Rosbag2StorageFormat::UNKNOWN) return estimate;
+    rosbag2_cpp::readers::SequentialReader reader;
+    reader.open(createStorageOptions(bag_info), createConverterOptions());
+    std::set<std::string> found;
+    std::string imu_topic, mocap_topic, point_topic;
+    discoverTopics(reader, found, imu_topic, mocap_topic, point_topic);
+    std::vector<std::string> topics;
+    if (!selectCamTopics(found, wanted_cam_topics_, topics)) return estimate;
+
+    std::map<std::string, uint64_t> counts;
+    for (const auto& t : reader.get_metadata().topics_with_message_count) {
+      counts[t.topic_metadata.name] = t.message_count;
+    }
+    std::set<std::string> sized;
+    for (const std::string& topic : topics) {
+      // WHY: a stale metadata.yaml, or an MCAP without a Statistics record,
+      // gives a count of 0, and the topic was sized at 0 bytes.
+      if (counts.count(topic) == 0 || counts[topic] == 0) return estimate;
+    }
+    rosbag2_storage::StorageFilter filter;
+    filter.topics = topics;
+    reader.set_filter(filter);
+    for (size_t i = 0; i < MAX_MESSAGES && sized.size() < topics.size() &&
+                       reader.has_next();
+         ++i) {
+      const auto bag_message = reader.read_next();
+      const std::string& topic = bag_message->topic_name;
+      if (sized.count(topic) != 0) continue;
+      const auto serialized = createSerializedMessage(bag_message->serialized_data);
+      const auto img = deserializeMessage<sensor_msgs::msg::Image>(serialized);
+      if (!img) continue;
+      const size_t bpp = bytesPerPixel(img->encoding);
+      // An encoding the reader cannot convert makes the size unknown; a
+      // damaged frame says nothing about the topic's size.
+      if (bpp == 0) return ImageMemoryEstimate{};
+      if (!imageFitsData(*img, bpp)) continue;
+      const uint64_t pixels = static_cast<uint64_t>(img->width) * img->height;
+      if (pixels > MAX_ESTIMATE_FRAME_PIXELS) return ImageMemoryEstimate{};
+      sized.insert(topic);
+      const uint64_t kept_bytes = (bpp == 2) ? 2 : 1;  // mono16 keeps 16 bits
+      estimate.stored_bytes = saturatingAdd(
+          estimate.stored_bytes,
+          saturatingMul(counts[topic], saturatingMul(pixels, kept_bytes)));
+      estimate.frames = saturatingAdd(estimate.frames, counts[topic]);
+      estimate.largest_frame_pixels =
+          std::max(estimate.largest_frame_pixels, pixels);
+    }
+    estimate.known = sized.size() == topics.size();
+  } catch (const std::exception&) {
+    // The read that follows reports a bag it cannot open.
+    return ImageMemoryEstimate{};
+  }
+  return estimate;
 }
 
 bool Rosbag2IO::selectCamTopics(const std::set<std::string>& found,

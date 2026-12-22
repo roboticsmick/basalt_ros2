@@ -117,6 +117,36 @@ class CamImuCalib {
    */
   int pressButton(const std::string &name);
 
+  /**
+   * @brief The guide's camera-IMU steps in one call: load_dataset,
+   * detect_corners (skipped when corners for this recording are cached or
+   * shared), init_cam_poses, init_cam_imu, init_opt, optimize, then
+   * save_calib only when optimize converged.
+   *
+   * The solver options are set back to their defaults first, so opt_intr is
+   * off. optimize is optimizeToConvergence, which also runs the second solve
+   * with the camera time offset free after setOptCamTimeOffset(true).
+   *
+   * @return 0 saved, 1 a step failed, was cancelled or the result folder
+   * cannot be written, 2 optimize did not converge (nothing saved).
+   */
+  int runAll();
+
+  /**
+   * @brief Use the recording and corners of the camera step in this process
+   * instead of reading and detecting again (one session for both steps).
+   *
+   * load_dataset then takes this recording, and writes these corners to this
+   * step's cache when it has none for the recording. Call with the camera
+   * step's own topics and skip_images.
+   *
+   * @param dataset the camera step's recording, not null.
+   * @param corners its detected corners.
+   * @param rejected its rejected corners.
+   */
+  void shareCameraStep(VioDatasetPtr dataset, const CalibCornerMap &corners,
+                       const CalibCornerMap &rejected);
+
   void setNumCameras(size_t n);
 
   void renderingLoop();
@@ -177,6 +207,11 @@ class CamImuCalib {
   /// basalt_calibrate_imu turns it on. No effect on the optimize button and
   /// opt_until_converge of the window.
   void setOptCamTimeOffset(bool opt) { free_time_offset_ = opt; }
+
+  /// @brief Refuse a load that needs more than the free RAM, as a window
+  /// does, also without a window (the browser app).
+  /// @param refuse true to refuse, false to warn only.
+  void setRefuseLowRam(bool refuse) { refuse_low_ram_ = refuse; }
 
   /**
    * @brief Choose the image topics of a ROS 2 bag to calibrate.
@@ -356,6 +391,23 @@ class CamImuCalib {
   bool window_;
   bool save_yaml_;
   bool free_time_offset_ = false;  //!< set by setOptCamTimeOffset()
+
+  bool refuse_low_ram_ = false;  //!< set by setRefuseLowRam()
+  VioDatasetPtr shared_dataset_;  //!< from shareCameraStep, else null
+  CalibCornerMap shared_corners_;  //!< from shareCameraStep
+  CalibCornerMap shared_rejected_;  //!< from shareCameraStep
+
+  /// @brief Write the corner maps and the dataset stamp to this step's cache.
+  /// @return false, after a message, when either cannot be written.
+  bool writeCornerCache(const std::string &prefix);
+
+  /// @brief One button other than run_all: what pressButton does for it.
+  /// @param name one of buttonNames().
+  /// @return as for pressButton.
+  int pressStep(const std::string &name);
+
+  /// @brief run_all as a window button; the result goes to action_ok_.
+  void runAllButton();
 
   const size_t MIN_CORNERS = 15;
 

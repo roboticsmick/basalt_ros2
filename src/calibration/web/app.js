@@ -1,0 +1,747 @@
+// ORCA calibration app page. Talks only to the program that served it, with
+// the token from the page address. Text from the server is always set with
+// textContent, never as HTML. Layout follows the approved mockup.
+'use strict';
+
+// NOTE: the token stays in the address: the page itself needs it, so
+// removing it would make a reload fail.
+const TOKEN = new URLSearchParams(location.search).get('t') || '';
+const $ = (id) => document.getElementById(id);
+const MAX_LOG = 2000;
+
+let S = null;          // last state from the server
+let tab = null;        // 'open', 'cam' or 'imu'
+let rec = null;        // the inspected recording
+let gridInfo = null;   // the inspected grid
+let folder = null;     // folder listed under Open recording
+let formLoaded = false;
+let plotKind = { cam: 'solver', imu: 'solver' };
+let plot = null;
+let report = null;     // per-image errors of the camera step
+let reportTime = null;
+const histories = { camera: [], imu: [] };
+const logLines = [];
+let lastEvent = Date.now();
+// WHY: every form change resent one lens model for all cameras and the
+// recording's topic order, which replaced a mixed --cam-types or a
+// --cam-topics order from the command line. Sent only after a change here.
+let camerasTouched = false;
+let drawSeq = 0;
+
+/** Make an element; children are nodes or text. */
+function el(tag, attrs, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === 'class') e.className = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (v !== false && v !== null && v !== undefined) e.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of children) e.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  return e;
+}
+
+async function api(path, body) {
+  const opt = { headers: { 'X-Calib-Token': TOKEN } };
+  if (body !== undefined) {
+    opt.method = 'POST';
+    opt.headers['Content-Type'] = 'application/json';
+    opt.body = JSON.stringify(body);
+  }
+  try {
+    const r = await fetch(path, opt);
+    const j = await r.json();
+    if (!r.ok && j.ok === undefined) j.ok = false;
+    return j;
+  } catch (e) {
+    return { ok: false, error: 'the calibration program did not answer' };
+  }
+}
+
+function toast(text) {
+  const t = el('div', { class: 'toast' }, text);
+  document.body.append(t);
+  setTimeout(() => t.remove(), 4000);
+}
+
+const gb = (n) => (n / 1e9).toFixed(1) + ' GB';
+const fmt = (v, d = 3) => (typeof v === 'number' && isFinite(v) ? v.toFixed(d) : '-');
+const baseName = (p) => (p || '').split('/').filter(Boolean).pop() || p || '';
+const parentOf = (p) => (p || '').replace(/\/[^/]*\/?$/, '') || '/';
+const plural = (n, one, many) => (n === 1 ? '1 ' + one : n + ' ' + many);
+const setValue = (id, v) => { if (document.activeElement !== $(id)) $(id).value = v; };
+
+// ---------- state names ----------
+
+const STATE_TEXT = {
+  not_run: ['NOT RUN', 's-off'], running: ['RUNNING, NOT SAVED', 's-run'],
+  saved: ['SAVED', 's-ok'], saved_missed_limit: ['SAVED, MISSED A LIMIT', 's-warn'],
+  finished_not_saved: ['FINISHED, NOT SAVED', 's-warn'], failed: ['FAILED', 's-err'],
+  cancelled: ['CANCELLED, NOT SAVED', 's-warn'], earlier: ['SAVED EARLIER', 's-ok'],
+};
+const TAB_BADGE = { saved: ['SAVED', 's-ok'], earlier: ['SAVED', 's-ok'], running: ['RUNNING', 's-run'],
+  failed: ['FAILED', 's-err'], finished_not_saved: ['NOT SAVED', 's-warn'], saved_missed_limit: ['CHECK', 's-warn'] };
+
+/** State of a step, counting a result already on disk from an earlier run. */
+function stepState(step) {
+  const p = S.progress;
+  const st = p[step + '_state'];
+  if (st === 'not_run' && S.results[step === 'camera' ? 'camera' : 'imu']) return 'earlier';
+  return st;
+}
+
+// ---------- tabs ----------
+
+function setTab(t) {
+  tab = t;
+  for (const b of document.querySelectorAll('nav button')) b.classList.toggle('on', b.dataset.tab === t);
+  $('view-open').hidden = t !== 'open';
+  $('view-step').hidden = t === 'open';
+  if (t === 'open' && folder === null) loadFolder(S.config.dataset_path ? parentOf(S.config.dataset_path) : '');
+  render();
+  if (t !== 'open') drawPlot();
+}
+
+function imuTabBlock() {
+  if (rec && !rec.has_imu) return 'This recording has no IMU data';
+  return '';
+}
+
+/** Cameras the run uses: ticked topics, or every usable one. */
+function cameraNames() {
+  if (!rec) return S.config.cam_topics.length ? S.config.cam_topics : S.config.cam_types.map((_, i) => 'cam' + i);
+  const usable = rec.image_topics.filter((t) => t.usable).map((t) => t.name);
+  const chosen = S.config.cam_topics;
+  return rec.dataset_type === 'euroc' || !chosen.length ? usable : usable.filter((n) => chosen.includes(n));
+}
+
+function frameCount() {
+  return rec ? Math.max(0, ...rec.image_topics.filter((t) => t.usable).map((t) => t.count)) : 0;
+}
+
+// ---------- the open-recording form ----------
+
+function fillForm() {
+  const c = S.config;
+  $('f-grid').textContent = c.aprilgrid_path || 'none chosen';
+  $('f-grid').title = c.aprilgrid_path;
+  setValue('f-result', c.result_path);
+  $('f-result').title = c.result_path;
+  $('f-gridok').checked = c.grid_confirmed;
+  $('f-yaml').checked = c.save_yaml;
+  $('f-continue').checked = c.continue_to_imu;
+  $('f-terms').value = String(c.radtan8_terms);
+  if (c.cam_types.length) $('f-lens').value = c.cam_types[0];
+  c.imu_noise.forEach((v, i) => { setValue('n' + i, v); setValue('s' + i, v); });
+  setValue('o-reject', c.reject_px || '');
+  setValue('o-holdout', c.holdout_every || '');
+  $('o-terms').value = String(c.radtan8_terms);
+}
+
+function renderTopics() {
+  const box = $('f-topics');
+  box.replaceChildren();
+  if (!rec) { box.append(el('span', { class: 'dim' }, '-')); return; }
+  const chosen = S.config.cam_topics;
+  for (const t of rec.image_topics) {
+    const euroc = rec.dataset_type === 'euroc';
+    const on = t.usable && (euroc || chosen.length === 0 || chosen.includes(t.name));
+    const tick = el('input', { type: 'checkbox', 'data-topic': t.name, disabled: !t.usable || euroc, onchange: () => { camerasTouched = true; sendForm(); } });
+    tick.checked = on;
+    const name = t.usable ? el('span', { class: 'cut' }, t.name)
+      : el('span', {}, el('span', { class: 'cut block' }, t.name), el('span', { class: 'note' }, t.why));
+    box.append(el('label', { class: 'topic' + (t.usable ? '' : ' off'), title: t.why || t.type }, tick, name, el('span', { class: 'num dim' }, t.count)));
+  }
+  if (!rec.image_topics.length) box.append(el('span', { class: 'note warn' }, 'No image topics in this recording.'));
+}
+
+function renderRecInfo() {
+  const c = S.config;
+  $('f-name').textContent = c.dataset_path ? baseName(c.dataset_path) : 'No recording chosen';
+  $('f-name').title = c.dataset_path;
+  const imu = $('f-imu');
+  imu.replaceChildren();
+  if (!rec) {
+    $('f-recinfo').textContent = c.dataset_path ? 'Cannot read this recording.' : 'Choose one on the left, or Browse.';
+    imu.append(el('span', { class: 'dim' }, '-'));
+  } else {
+    const dur = rec.duration_s ? `, ${rec.duration_s.toFixed(0)} s` : '';
+    const unit = rec.dataset_type === 'euroc' ? 'images' : 'frames';
+    $('f-recinfo').textContent = `${frameCount()} ${unit}${dur}, ${gb(rec.size_bytes)}`;
+    if (rec.has_imu) imu.append(el('span', { class: 'cut' }, rec.imu_topic), el('span', { class: 'num dim' }, rec.imu_count));
+    else imu.append(el('span', { class: 'dim' }, 'None in this recording. Only the camera step will run.'));
+  }
+  const noImu = !!rec && !rec.has_imu;
+  $('line-noise').hidden = noImu;
+  $('l-continue').hidden = noImu || !rec;
+}
+
+function renderGridInfo() {
+  const mm = gridInfo ? gridInfo.tag_size_mm.toFixed(1) : '';
+  $('f-tag').textContent = gridInfo ? mm + ' mm tags' : '';
+  $('f-gridinfo').textContent = gridInfo ? `${gridInfo.tag_cols} x ${gridInfo.tag_rows} tags, spacing ${gridInfo.tag_spacing}` : '';
+  $('f-gridok-text').textContent = gridInfo ? `This is the board I filmed, and one tag measures ${mm} mm` : 'This is the board I filmed';
+}
+
+function renderRam() {
+  const r = S.ram || {};
+  const box = $('f-ram');
+  box.classList.toggle('s-warn', !!r.known && r.needed > r.available);
+  if (!S.config.dataset_path) box.textContent = '-';
+  else if (!r.known) box.textContent = 'cannot estimate this recording; it is treated as a large run';
+  else box.textContent = `needs about ${gb(r.needed)}, ${gb(r.available)} free` + (r.needed > r.available ? '. Close other programs first.' : '');
+  $('f-resultnote').textContent = S.results.camera ? 'This folder has earlier results. Each new run gets its own folder inside it.' : '';
+}
+
+/** The form as settings for the server. */
+function formConfig() {
+  const c = { grid_confirmed: $('f-gridok').checked, save_yaml: $('f-yaml').checked,
+    continue_to_imu: $('f-continue').checked, radtan8_terms: Number($('f-terms').value),
+    imu_noise: [0, 1, 2, 3].map((i) => Number($('n' + i).value)) };
+  if (rec && camerasTouched) {
+    const boxes = [...document.querySelectorAll('#f-topics input')];
+    const ticked = boxes.filter((b) => b.checked).map((b) => b.dataset.topic);
+    const usable = rec.image_topics.filter((t) => t.usable).map((t) => t.name);
+    // Every usable topic ticked is the programs' default, an empty list.
+    c.cam_topics = rec.dataset_type === 'euroc' || ticked.length === usable.length ? [] : ticked;
+    c.cam_types = ticked.map(() => $('f-lens').value);
+  }
+  return c;
+}
+
+async function sendForm() {
+  const r = await api('/api/config', formConfig());
+  if (!r.ok) toast(r.error);
+  await refresh();
+  return r.ok;
+}
+
+/** Settings from the step view's sidebar. */
+async function sendSide(fields) {
+  const r = await api('/api/config', fields);
+  if (!r.ok) toast(r.error);
+  await refresh();
+}
+
+/** Why RUN ALL cannot start yet, or '' when it can. */
+function goBlock() {
+  const c = formConfig();
+  if (!S.config.dataset_path) return 'Choose a recording.';
+  if (rec && camerasTouched && !c.cam_types.length) return 'Tick at least one camera.';
+  if (!S.config.aprilgrid_path) return 'Choose the grid.';
+  if (!S.config.grid_confirmed) return 'Tick the grid box to confirm the board you filmed: the wrong one scales the baseline with no error.';
+  if (!S.config.result_path) return 'Choose where to save.';
+  return '';
+}
+
+function renderGo() {
+  const why = goBlock();
+  $('go-note').textContent = why || 'Ready.';
+  $('go-note').classList.toggle('warn', !!why);
+  $('b-runall').disabled = !!why || S.running;
+}
+
+async function chooseRecording(path) {
+  const info = await api('/api/inspect?path=' + encodeURIComponent(path));
+  if (info.ok === false) { toast(info.error); return; }
+  const r = await api('/api/config', { dataset_path: info.path, dataset_type: info.dataset_type, cam_topics: [],
+    cam_types: info.image_topics.filter((t) => t.usable).map(() => $('f-lens').value) });
+  // WHY: kept from a refused request, rec described another recording than
+  // the server's, and the tabs drew its cameras.
+  if (!r.ok) { toast(r.error); return; }
+  rec = info;
+  camerasTouched = false;
+  await refresh();
+  if (parentOf(info.path) !== folder) await loadFolder(parentOf(info.path));
+  else renderFolder();
+}
+
+async function chooseGrid(path) {
+  const info = await api('/api/grid?path=' + encodeURIComponent(path));
+  if (info.ok === false) { toast(info.error); return; }
+  gridInfo = info;
+  // Another grid clears the confirmation.
+  const r = await api('/api/config', { aprilgrid_path: info.path, grid_confirmed: false });
+  if (!r.ok) toast(r.error);
+  await refresh();
+}
+
+async function chooseResult(path, create) {
+  const r = await api('/api/result_folder', { path, create });
+  if (!r.ok) { toast(r.error); fillForm(); return; }
+  const c = await api('/api/config', { result_path: r.path });
+  if (!c.ok) toast(c.error);
+  await refresh();
+}
+
+async function refresh() {
+  S = await api('/api/state');
+  fillForm();
+  renderTopics();
+  renderRecInfo();
+  renderGridInfo();
+  render();
+}
+
+// ---------- recordings list ----------
+
+const RECORDING_KINDS = ['bag', 'mcap', 'db3', 'euroc'];
+let folderEntries = [];
+let recentPaths = [];
+
+async function loadFolder(path) {
+  const list = await api('/api/browse?path=' + encodeURIComponent(path || ''));
+  if (list.ok === false) { toast(list.error); return; }
+  folder = list.path;
+  folderEntries = list.entries.filter((e) => RECORDING_KINDS.includes(e.kind));
+  renderFolder();
+}
+
+function recButton(path, size) {
+  return el('button', { class: 'rec' + (path === S.config.dataset_path ? ' on' : ''), title: path, onclick: () => chooseRecording(path) },
+    el('span', { class: 'cut' }, baseName(path)), el('span', { class: 'dim num' }, size));
+}
+
+/** Re-read the recent recordings; a run adds its recording to them. */
+async function loadRecent() {
+  const places = await api('/api/places');
+  if (places.ok === false) return;
+  recentPaths = places.recent || [];
+  renderFolder();
+}
+
+function renderFolder() {
+  $('f-folder').value = folder || '';
+  $('f-folder').title = folder || '';
+  const join = (n) => (folder === '/' ? '' : folder) + '/' + n;
+  const rows = folderEntries.map((e) => recButton(join(e.name), e.size ? gb(e.size) : e.kind));
+  $('folder-list').replaceChildren(...(rows.length ? rows : [el('div', { class: 'note pad' }, 'No recordings in this folder.')]));
+  const recent = recentPaths.map((p) => recButton(p, ''));
+  $('recent').replaceChildren(...(recent.length ? recent : [el('div', { class: 'note pad' }, 'None yet.')]));
+}
+
+// ---------- step view ----------
+
+const CAM_STEPS = [['load', 'Load'], ['detect', 'Detect'], ['init', 'Initialise'], ['solve', 'Solve'], ['save', 'Save']];
+const IMU_STEPS = [['load', 'Load'], ['detect', 'Corners'], ['init', 'Camera poses, align IMU'], ['solve', 'Solve'], ['save', 'Save']];
+const END_WORD = { failed: 'failed', finished_not_saved: 'not saved', cancelled: 'cancelled' };
+
+function stepNote(key, step) {
+  const p = S.progress;
+  if (p.step !== step) return '';
+  if (key === 'detect' && p.corners_reused) return 'reused';
+  if (key === 'detect' && S.running && p.stage === 'detect' && p.detect_total) return `${p.detect_done} / ${p.detect_total}`;
+  if (key === 'solve' && p.iteration) return `${p.pass === 2 ? 'pass 2, ' : ''}iter ${p.iteration}`;
+  return '';
+}
+
+function renderSteps(step) {
+  const p = S.progress;
+  const list = step === 'camera' ? CAM_STEPS : IMU_STEPS;
+  const live = p.step === step && S.running;
+  const st = stepState(step);
+  const at = list.findIndex(([k]) => k === p.stage);
+  const ul = $('steps');
+  ul.replaceChildren();
+  list.forEach(([key, name], i) => {
+    let word = '-', cls = '';
+    const last = i === list.length - 1;
+    if (live) {
+      if (i < at) word = 'done';
+      else if (i === at) { word = 'running'; cls = 'now'; }
+    } else if (st === 'saved' || st === 'saved_missed_limit' || st === 'earlier') word = 'done';
+    else if (END_WORD[st] && p.step === step) { word = last ? END_WORD[st] : 'done'; cls = last ? 'bad' : ''; }
+    const note = stepNote(key, step);
+    ul.append(el('li', { class: cls }, el('span', {}, i + 1), el('span', {}, name), el('span', { class: 'num' }, note || word)));
+    if (cls === 'now' && key === 'detect' && p.detect_total) {
+      ul.append(el('div', { class: 'bar' }, el('i', { style: `width:${Math.min(100, (100 * p.detect_done) / p.detect_total)}%` })));
+    }
+  });
+}
+
+function resultRows(step) {
+  const r = S.results[step];
+  const rows = [];
+  if (!r) return rows;
+  for (const g of r.grade.rows) {
+    const value = g.name === 'Converged' ? (g.value ? 'yes' : 'no') : fmt(g.value, g.unit === 'px' ? 3 : 2) + ' ' + g.unit;
+    rows.push([g.name, value, g.target, g.grade]);
+  }
+  const cal = r.calibration;
+  if (cal) {
+    if (step === 'camera') {
+      cal.cameras.forEach((c, i) => {
+        const k = c.intrinsics;
+        rows.push([`cam ${i} lens`, [`fx ${fmt(k.fx, 1)} fy ${fmt(k.fy, 1)}`, c.resolution.join(' x ') + ' px'], c.type, 'info']);
+      });
+      if (cal.baseline_mm !== null) rows.push(['Baseline', fmt(cal.baseline_mm, 2) + ' mm', 'check on the rig', 'measure']);
+    } else {
+      cal.T_imu_cam_mm.forEach((t, i) => rows.push([`Camera ${i} to IMU`, t.map((v) => v.toFixed(1)).join(' ') + ' mm', 'check on the rig', 'measure']));
+      rows.push(['Time offset', fmt(cal.cam_time_offset_ns / 1e6, 3) + ' ms', '', 'info']);
+    }
+  }
+  rows.push(['Saved', new Date(r.time * 1000).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }), 'result folder', 'info']);
+  return rows;
+}
+
+const VERDICT = { pass: ['\u2713 PASS', 's-ok'], amber: ['! CHECK', 's-warn'], fail: ['\u2715 FAIL', 's-err'], measure: ['? MEASURE', 's-off'], info: ['', 'dim'] };
+
+function renderResults(step) {
+  const body = $('results');
+  body.replaceChildren();
+  const rows = resultRows(step);
+  if (!rows.length) {
+    const st = stepState(step);
+    const text = st === 'running' ? 'Numbers appear when the step ends.' : st === 'failed' ? 'No result from this run.' : `Press ${step === 'imu' ? 'RUN IMU STEP' : 'RUN ALL'} to start.`;
+    body.append(el('tr', {}, el('td', { colspan: 4, class: 'dim' }, text)));
+  }
+  for (const [name, value, target, grade] of rows) {
+    const [w, cls] = VERDICT[grade] || ['', ''];
+    // A value may carry a second, smaller line.
+    const cell = Array.isArray(value) ? [value[0], el('span', { class: 'why' }, value[1])] : [value];
+    body.append(el('tr', {}, el('td', {}, name), el('td', { class: 'num' }, ...cell), el('td', { class: 'dim' }, target), el('td', { class: cls + ' verdict' }, w)));
+  }
+}
+
+function renderBanner(step) {
+  const p = S.progress;
+  const st = stepState(step);
+  let title = '', text = '', warn = true, info = false;
+  if (step === 'camera' && st === 'saved_missed_limit') { title = 'Saved, but a limit was missed'; text = 'RUN ALL stopped before the IMU step. Check the results; you can still run the IMU step on tab 2.'; }
+  else if (step === 'imu' && st === 'finished_not_saved' && p.job === 'failed' && p.last_error) { title = 'SAVE did not save'; text = p.last_error; warn = false; }
+  else if (step === 'imu' && st === 'finished_not_saved') {
+    title = 'The IMU step did not converge; nothing was saved';
+    text = 'The camera result is unchanged. SAVE keeps this result, marked not converged; ' + (p.pass === 2
+      ? 'the second solve, which frees the camera time offset, stopped before converging.'
+      : 'its camera time offset is the starting value, because the second solve runs only after the first converges.');
+    warn = false;
+  }
+  else if (st === 'failed' && p.step === step) { title = 'The step failed'; text = p.last_error || 'See the log.'; warn = false; }
+  else if (st === 'cancelled' && p.step === step) { title = 'Cancelled'; text = 'Nothing was saved by this step.'; }
+  else if (step === 'camera' && p.stopped_reason === 'the recording has no IMU data' && !S.running) { title = 'Done: this recording has no IMU data'; text = 'There is no camera + IMU step for it.'; warn = false; info = true; }
+  else if (step === 'camera' && p.stopped_reason && !S.running) { title = 'RUN ALL stopped after the cameras'; text = 'Because ' + p.stopped_reason + '.'; }
+  else if (step === 'imu' && imuTabBlock()) { title = imuTabBlock(); text = 'Tab 2 needs a recording with IMU samples.'; }
+  $('banner').hidden = !title;
+  $('banner').classList.toggle('warn', warn);
+  $('banner').classList.toggle('info', info);
+  $('banner-title').textContent = title;
+  $('banner-text').textContent = text;
+}
+
+function renderSideTop(step) {
+  const c = S.config;
+  if (step === 'camera') {
+    $('side-title').textContent = 'Recording';
+    $('side-rec').textContent = c.dataset_path ? baseName(c.dataset_path) : 'No recording chosen';
+    $('side-rec').title = c.dataset_path;
+    // WHY: with no recording chosen there are no cameras and no lens model,
+    // and this line read "0 camera(s), ".
+    const n = cameraNames().length;
+    $('side-recinfo').textContent = !c.dataset_path ? 'Choose one on Open recording.'
+      : rec ? `${plural(n, 'camera', 'cameras')}, ${frameCount()} ${rec.dataset_type === 'euroc' ? 'images' : 'frames'}`
+        : plural(n, 'camera', 'cameras');
+  } else {
+    const cam = S.results.camera;
+    $('side-title').textContent = 'Starts from';
+    $('side-rec').textContent = cam ? 'Camera run ' + new Date(cam.time * 1000).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : 'No camera result yet';
+    $('side-rec').title = c.result_path;
+    $('side-recinfo').textContent = cam ? `${c.radtan8_terms}-term lens` : 'Run tab 1 first.';
+  }
+}
+
+function renderSide(step) {
+  renderSideTop(step);
+  const why = step === 'camera' ? goBlock() : '';
+  const run = $('b-run');
+  run.textContent = step === 'camera' ? 'RUN ALL' : 'RUN IMU STEP';
+  run.disabled = S.running || !!why || (step === 'imu' && (!!imuTabBlock() || !S.results.camera));
+  $('b-cancel').disabled = !S.running;
+  $('b-save').hidden = step !== 'imu' || S.running || stepState('imu') !== 'finished_not_saved';
+  const p = S.progress;
+  $('side-note').textContent = S.running && p.step === step && p.mean_px !== null ? `Mean reprojection ${fmt(p.mean_px, 4)} px` : why;
+  $('side-note').classList.toggle('warn', !S.running && !!why);
+  $('opt-cam').hidden = step !== 'camera';
+  $('opt-imu').hidden = step !== 'imu';
+  $('d-noise').hidden = step !== 'imu';
+  for (const id of ['o-reject', 'o-holdout', 'o-terms', 's0', 's1', 's2', 's3']) $(id).disabled = S.running;
+}
+
+let imagesKey = '';
+
+/** One empty image slot per camera, until the image view is built. */
+function renderImages() {
+  const names = cameraNames();
+  const key = [...names, frameCount(), rec ? rec.dataset_type : ''].join('\n');
+  if (key === imagesKey && $('images').children.length) return;
+  imagesKey = key;
+  const slot = (title, sub) => el('div', { class: 'panel cam' },
+    el('div', { class: 'cap' }, el('b', {}, title), el('span', { class: 'dim cut' }, sub)),
+    el('div', { class: 'pic' }, el('div', { class: 'empty' }, 'Images with corners: not built yet')));
+  const slots = names.map((n, i) => slot('cam ' + i, n));
+  $('images').replaceChildren(...(slots.length ? slots : [slot('No camera', 'Choose a recording on Open recording')]));
+  const frames = frameCount();
+  $('frame').max = Math.max(0, frames - 1);
+  $('frameno').textContent = frames ? `- / ${frames - 1}` : '-';
+  $('scrub-label').textContent = rec && rec.dataset_type === 'euroc' ? 'Photo' : 'Frame';
+}
+
+function renderHeader() {
+  const step = tab === 'imu' ? 'imu' : 'camera';
+  const open = tab === 'open';
+  $('nav').hidden = open;
+  $('tab-open').hidden = open;
+  $('logbar').hidden = open;
+  if (open) $('log').hidden = true;
+  $('b-log').textContent = $('log').hidden ? 'Show log' : 'Hide log';
+  const [text, cls] = STATE_TEXT[stepState(step)] || STATE_TEXT.not_run;
+  $('status-text').textContent = open ? 'Open recording' : text;
+  $('status-text').className = open ? 'dim' : cls;
+  const st = stepState(step);
+  $('status-path').textContent = !open && (st === 'saved' || st === 'earlier' || st === 'saved_missed_limit') ? S.config.result_path : '';
+  $('status-path').title = $('status-path').textContent;
+  const block = imuTabBlock();
+  for (const [s, id] of [['camera', 'tab-cam-state'], ['imu', 'tab-imu-state']]) {
+    const [word, c] = s === 'imu' && block ? ['NO IMU DATA', 's-off'] : TAB_BADGE[stepState(s)] || ['', ''];
+    $(id).textContent = word;
+    $(id).className = c;
+  }
+  $('tab-imu').disabled = !!block;
+  $('tab-imu').title = block;
+}
+
+function render() {
+  if (!S) return;
+  renderHeader();
+  renderRam();
+  if (tab === 'open') { renderGo(); return; }
+  const step = tab === 'imu' ? 'imu' : 'camera';
+  renderSide(step);
+  renderSteps(step);
+  renderImages();
+  renderResults(step);
+  renderBanner(step);
+  renderPlotTabs(step);
+}
+
+// ---------- plots ----------
+
+function renderPlotTabs(step) {
+  const tabs = $('plottabs');
+  const kinds = step === 'camera' ? [['solver', 'Solver error'], ['image', 'Error per image']] : [['solver', 'Solver error']];
+  if (tabs.dataset.step === step) return;
+  tabs.dataset.step = step;
+  tabs.replaceChildren(...kinds.map(([k, name]) => el('button', { 'data-kind': k, class: plotKind[tab] === k ? 'on' : '',
+    onclick: () => { plotKind[tab] = k; tabs.dataset.step = ''; render(); drawPlot(); } }, name)),
+  el('button', { class: 'reset', onclick: drawPlot }, 'Reset view'));
+}
+
+async function loadReport() {
+  const r = S.results.camera;
+  if (!r || r.time === reportTime) return;
+  const rep = await api('/api/report');
+  if (rep.ok === false) return;  // tried again next time
+  report = rep;
+  reportTime = r.time;
+}
+
+/** Data and series for the chosen plot, or null when there is none. */
+async function plotData(step) {
+  const colours = ['#3399f3', '#ff0083', '#0CFFE1', '#ffd93d'];
+  if (plotKind[tab] === 'image' && step === 'camera') {
+    await loadReport();
+    const cams = report && report.cams ? Object.keys(report.cams).sort() : [];
+    if (!cams.length) return null;
+    const n = Math.max(...cams.map((c) => report.cams[c].mean_px.length));
+    const data = [Array.from({ length: n }, (_, i) => i)];
+    const series = [{}];
+    cams.forEach((c, i) => {
+      const v = report.cams[c].mean_px;
+      data.push(Array.from({ length: n }, (_, j) => (j < v.length ? v[j] : null)));
+      series.push({ label: 'cam ' + c, stroke: colours[i % 4], width: 0, points: { show: true, size: 3, fill: colours[i % 4] } });
+    });
+    return { data, series, xLabel: 'image' };
+  }
+  const h = histories[step];
+  if (!h.length) return null;
+  return { data: [h.map((p) => p[0]), h.map((p) => p[1])], series: [{}, { label: 'mean reprojection px', stroke: colours[0], width: 2 }], xLabel: 'iteration' };
+}
+
+async function drawPlot() {
+  if (!S || tab === 'open') return;
+  const seq = ++drawSeq;
+  const step = tab === 'imu' ? 'imu' : 'camera';
+  if (plot) { plot.destroy(); plot = null; }
+  const d = await plotData(step);
+  // A newer draw started meanwhile; it owns the plot.
+  if (seq !== drawSeq) return;
+  $('plot-empty').hidden = !!d;
+  if (!d) return;
+  if (plot) { plot.destroy(); plot = null; }
+  const rect = $('plot').getBoundingClientRect();
+  plot = new uPlot({
+    width: Math.max(200, rect.width), height: Math.max(120, rect.height - 30),
+    series: d.series, axes: [{ stroke: '#a9adc4', grid: { stroke: '#333344' }, label: d.xLabel }, { stroke: '#a9adc4', grid: { stroke: '#333344' }, label: 'px' }],
+    // Auto range: the axes always hold every point (checklist 12a).
+    scales: { x: { time: false }, y: { auto: true } }, legend: { show: d.series.length > 2 },
+  }, d.data, $('plot'));
+}
+
+new ResizeObserver(() => { if (plot) { const r = $('plot').getBoundingClientRect(); plot.setSize({ width: Math.max(200, r.width), height: Math.max(120, r.height - 30) }); } }).observe($('plot'));
+
+// ---------- folder browser ----------
+
+let dlgMode = null;
+let dlgPick = null;
+
+async function openDialog(mode) {
+  dlgMode = mode;
+  dlgPick = null;
+  $('dlg-title').textContent = { recording: 'Choose a folder or recording: a .mcap or .db3 file, a bag folder or a EuRoC folder', grid: 'Choose the grid file', result: 'Choose the folder to save results in' }[mode];
+  $('dlg-new').hidden = mode !== 'result';
+  $('dlg').hidden = false;
+  const places = await api('/api/places');
+  $('dlg-places').replaceChildren(el('h3', { class: 'pad' }, 'Go to'), ...(places.places || []).map((p) => el('button', { class: 'rec', onclick: () => browse(p.path) }, p.name)));
+  const c = S.config;
+  const start = mode === 'recording' ? (folder || c.dataset_path) : mode === 'grid' ? parentOf(c.aprilgrid_path) : c.result_path;
+  await browse(start || '');
+}
+
+const PICKABLE = { recording: RECORDING_KINDS, grid: ['grid', 'file'], result: [] };
+
+function okText() {
+  $('dlg-ok').textContent = dlgMode === 'recording' ? (dlgPick ? 'Open' : 'Use folder') : dlgMode === 'result' ? 'Save here' : 'Use grid';
+  $('dlg-ok').disabled = dlgMode === 'grid' && !dlgPick;
+}
+
+async function browse(path) {
+  const list = await api('/api/browse?path=' + encodeURIComponent(path || ''));
+  if (list.ok === false) { $('dlg-note').textContent = list.error; return; }
+  $('dlg-path').value = list.path;
+  dlgPick = dlgMode === 'result' ? list.path : null;
+  const parts = list.path.split('/').filter(Boolean);
+  $('crumbs').replaceChildren(el('button', { onclick: () => browse('/') }, '/'),
+    ...parts.map((p, i) => el('button', { onclick: () => browse('/' + parts.slice(0, i + 1).join('/')) }, p + '/')));
+  const files = $('files');
+  files.replaceChildren();
+  for (const e of list.entries) {
+    const full = list.path.replace(/\/$/, '') + '/' + e.name;
+    const pick = PICKABLE[dlgMode].includes(e.kind) && !(dlgMode === 'grid' && !e.name.endsWith('.json'));
+    const enter = e.kind === 'dir' || e.kind === 'bag' || e.kind === 'euroc';
+    if (!pick && !enter && dlgMode !== 'grid') continue;
+    const label = el('button', { class: 'rec', disabled: !pick && !enter, onclick: () => {
+      if (pick) { dlgPick = full; $('dlg-path').value = full; $('dlg-note').textContent = 'Chosen: ' + e.name; okText(); }
+      else browse(full);
+    }, ondblclick: () => { if (enter) browse(full); } }, el('span', { class: 'cut' }, e.name + (enter ? '/' : '')), el('span', { class: 'dim num' }, e.kind === 'dir' ? '' : e.kind === 'file' ? gb(e.size) : e.kind));
+    files.append(el('div', { class: 'file' + (pick && enter ? '' : ' flat') }, label,
+      ...(pick && enter ? [el('button', { class: 'into', title: 'open folder', onclick: () => browse(full) }, '>')] : [])));
+  }
+  if (list.truncated) files.append(el('div', { class: 'note' }, 'Folder cut at 5000 entries.'));
+  $('dlg-note').textContent = dlgMode === 'result' ? 'Results go in ' + list.path : '';
+  okText();
+}
+
+$('dlg-path').addEventListener('keydown', (e) => { if (e.key === 'Enter') { if (dlgMode === 'result') dlgPick = $('dlg-path').value; else browse($('dlg-path').value); } });
+$('dlg-cancel').onclick = () => { $('dlg').hidden = true; };
+$('dlg-new').onclick = () => { dlgPick = $('dlg-path').value; $('dlg-note').textContent = 'Will be made: ' + dlgPick; };
+$('dlg-ok').onclick = async () => {
+  const pick = dlgPick || $('dlg-path').value;
+  $('dlg').hidden = true;
+  if (dlgMode === 'recording' && !dlgPick) await loadFolder(pick);
+  else if (dlgMode === 'recording') await chooseRecording(pick);
+  else if (dlgMode === 'grid') await chooseGrid(pick);
+  else await chooseResult(pick, true);
+};
+
+// ---------- runs ----------
+
+async function run(step) {
+  if (tab === 'open' && !(await sendForm())) return;
+  const r = await api('/api/run', { step });
+  if (!r.ok) { toast(r.error); return; }
+  if (step !== 'save') { histories.camera = []; histories.imu = []; }
+  setTab(step === 'imu' || step === 'save' ? 'imu' : 'cam');
+}
+
+$('b-runall').onclick = () => run('all');
+$('b-open').onclick = () => setTab('cam');
+$('b-run').onclick = () => run(tab === 'imu' ? 'imu' : 'all');
+$('b-save').onclick = () => run('save');
+$('b-cancel').onclick = async () => { await api('/api/cancel', {}); toast('Cancelling: the run stops after the current frame or iteration and saves nothing.'); };
+$('b-dataset').onclick = () => openDialog('recording');
+$('b-grid').onclick = () => openDialog('grid');
+$('b-result').onclick = () => openDialog('result');
+$('f-result').addEventListener('change', () => chooseResult($('f-result').value, false));
+$('f-lens').addEventListener('change', () => { camerasTouched = true; });
+for (const id of ['f-gridok', 'f-yaml', 'f-continue', 'f-terms', 'f-lens', 'n0', 'n1', 'n2', 'n3']) $(id).addEventListener('change', sendForm);
+$('o-reject').addEventListener('change', () => sendSide({ reject_px: Number($('o-reject').value) || 0 }));
+$('o-holdout').addEventListener('change', () => sendSide({ holdout_every: Number($('o-holdout').value) || 0 }));
+$('o-terms').addEventListener('change', () => sendSide({ radtan8_terms: Number($('o-terms').value) }));
+for (const i of [0, 1, 2, 3]) $('s' + i).addEventListener('change', () => sendSide({ imu_noise: [0, 1, 2, 3].map((k) => Number($('s' + k).value)) }));
+for (const b of document.querySelectorAll('[data-tab]')) b.addEventListener('click', () => setTab(b.dataset.tab));
+$('b-log').onclick = () => { $('log').hidden = !$('log').hidden; $('b-log').textContent = $('log').hidden ? 'Show log' : 'Hide log'; if (!$('log').hidden) addLog([]); };
+
+// ---------- events ----------
+
+function addLog(lines) {
+  if (lines && lines.length) {
+    logLines.push(...lines);
+    if (logLines.length > MAX_LOG) logLines.splice(0, logLines.length - MAX_LOG);
+    $('lastline').textContent = 'Last: ' + logLines[logLines.length - 1];
+  }
+  if (!$('log').hidden) { $('log').textContent = logLines.join('\n'); $('log').scrollTop = 1e9; }
+}
+
+function onState(s) {
+  const prevRunning = S && S.running;
+  S = s;
+  lastEvent = Date.now();
+  $('lost').hidden = true;
+  addLog(s.log);
+  const p = s.progress;
+  if (p.step && p.history) histories[p.step] = p.history;
+  if (!formLoaded) { formLoaded = true; fillForm(); }
+  render();
+  if (tab !== 'open' && (S.running || prevRunning)) drawPlot();
+  if (prevRunning && !S.running) loadRecent();
+  if (prevRunning && !S.running && p.job === 'done' && p.step === 'imu') setTab('imu');
+}
+
+function connect() {
+  const es = new EventSource('/api/events?t=' + encodeURIComponent(TOKEN));
+  es.onmessage = (e) => onState(JSON.parse(e.data));
+  es.onerror = () => {
+    // EventSource retries by itself; a long silence means the program is gone.
+    setTimeout(async () => {
+      if (Date.now() - lastEvent < 8000) return;
+      const ping = await api('/api/ping');
+      if (ping.ok) return;
+      $('lost-log').textContent = logLines.slice(-30).join('\n') || '(no output received)';
+      $('lost').hidden = false;
+    }, 8000);
+  };
+}
+
+async function start() {
+  if (!TOKEN) { document.body.textContent = 'Open the address the calibration program printed; it holds the token.'; return; }
+  S = await api('/api/state');
+  if (S.ok === false) { document.body.textContent = S.error; return; }
+  formLoaded = true;
+  fillForm();
+  if (S.config.dataset_path) {
+    const info = await api('/api/inspect?path=' + encodeURIComponent(S.config.dataset_path));
+    if (info.ok !== false) rec = info;
+  }
+  if (S.config.aprilgrid_path) {
+    const g = await api('/api/grid?path=' + encodeURIComponent(S.config.aprilgrid_path));
+    if (g.ok !== false) gridInfo = g;
+  }
+  renderTopics();
+  renderRecInfo();
+  renderGridInfo();
+  const places = await api('/api/places');
+  recentPaths = places.recent || [];
+  renderFolder();
+  setTab(S.config.start_tab === 2 && !imuTabBlock() ? 'imu' : S.results.camera ? 'cam' : 'open');
+  connect();
+}
+
+start();

@@ -198,7 +198,8 @@ CamImuCalib::buttons() {
       {"optimize", &CamImuCalib::optimize},
       {"init_mocap", &CamImuCalib::initMocap},
       {"save_calib", &CamImuCalib::saveCalib},
-      {"save_mocap_calib", &CamImuCalib::saveMocapCalib}};
+      {"save_mocap_calib", &CamImuCalib::saveMocapCalib},
+      {"run_all", &CamImuCalib::runAllButton}};
   return table;
 }
 
@@ -212,12 +213,21 @@ const std::vector<std::string> &CamImuCalib::buttonNames() {
 }
 
 int CamImuCalib::pressButton(const std::string &name) {
+  if (name == "run_all") return runAll();
+  return pressStep(name);
+}
+
+int CamImuCalib::pressStep(const std::string &name) {
   const auto &table = buttons();
   const auto it =
       std::find_if(table.begin(), table.end(),
                    [&name](const auto &button) { return button.first == name; });
   if (it == table.end()) {
     std::cerr << "ERROR: unknown button '" << name << "'" << std::endl;
+    return 1;
+  }
+  if (name == "run_all") {
+    std::cerr << "ERROR: run_all is not one step" << std::endl;
     return 1;
   }
   if (name != "load_dataset" && !datasetReady()) return 1;
@@ -246,6 +256,58 @@ bool CamImuCalib::datasetReady() const {
   std::cerr << "ERROR: no dataset loaded. Press load_dataset first."
             << std::endl;
   return false;
+}
+
+int CamImuCalib::runAll() {
+  // Checked before the load, so a run that cannot be saved reads nothing.
+  if (!resultFolderIsWritable(cache_path)) return 1;
+  // WHY: a ticked opt_intr turned a four-term camera result into an
+  // eight-term one fitted to IMU motion; run_all never frees it.
+  if (solver_opts_.opt_intr) {
+    std::cerr << "WARNING: run_all switches opt_intr off" << std::endl;
+  }
+  solver_opts_ = CamImuSolverOptions{};
+  int code = pressStep("load_dataset");
+  if (code == 0 && !calib_corners.empty()) {
+    std::cout << "Corners: from the cache or the camera step, not detected "
+                 "again"
+              << std::endl;
+  } else if (code == 0) {
+    code = pressStep("detect_corners");
+  }
+  for (const char *step : {"init_cam_poses", "init_cam_imu", "init_opt"}) {
+    if (code != 0) break;
+    if (cancelRequested()) {
+      std::cerr << "Cancelled; nothing saved" << std::endl;
+      code = 1;
+      break;
+    }
+    code = pressStep(step);
+  }
+  if (code == 0) code = optimizeToConvergence();
+  if (code == 2) {
+    std::cerr << "ERROR: run_all: optimize did not converge; nothing saved"
+              << std::endl;
+  }
+  if (code == 0 && cancelRequested()) {
+    std::cerr << "Cancelled; nothing saved" << std::endl;
+    code = 1;
+  }
+  if (code == 0) code = pressStep("save_calib");
+  std::cout << "run_all finished with exit code " << code
+            << " (0 saved, 1 a step failed, 2 not converged)" << std::endl;
+  return code;
+}
+
+void CamImuCalib::runAllButton() { action_ok_ = runAll() == 0; }
+
+void CamImuCalib::shareCameraStep(VioDatasetPtr dataset,
+                                  const CalibCornerMap &corners,
+                                  const CalibCornerMap &rejected) {
+  BASALT_ASSERT(dataset);
+  shared_dataset_ = std::move(dataset);
+  shared_corners_ = corners;
+  shared_rejected_ = rejected;
 }
 
 int CamImuCalib::optimizeToConvergence() {
@@ -278,6 +340,10 @@ int CamImuCalib::optimizeToConvergence() {
 int CamImuCalib::iterateUntilConverged(bool stop_when_settled) {
   SettledAnswer settled;
   for (int i = 0; i < MAX_OPT_ITERATIONS; i++) {
+    if (cancelRequested()) {
+      std::cerr << "Cancelled; nothing saved" << std::endl;
+      return 1;
+    }
     std::map<std::string, double> stats;
     if (optimizeWithParam(true, &stats)) return 0;
     const auto cost = stats.find("energy_error");
@@ -441,19 +507,37 @@ void CamImuCalib::detectCorners() {
 
 void CamImuCalib::detectAndCacheCorners(const std::string &prefix) {
   std::cout << "Started detecting corners" << std::endl;
-  const std::string path = prefix + "_detected_corners.cereal";
-  bool written = false;
   // WHY: an exception that leaves a thread ends the program.
   try {
     CalibHelper::detectCorners(vio_dataset, april_grid, calib_corners,
                                calib_corners_rejected);
-    written = replaceFile(path, [this](std::ofstream &os) {
-      cereal::BinaryOutputArchive archive(os);
-      archive(calib_corners);
-      archive(calib_corners_rejected);
-    });
+    if (cancelRequested()) throw std::runtime_error("cancelled");
   } catch (const std::exception &e) {
     std::cerr << "ERROR: corner detection stopped: " << e.what() << std::endl;
+    calib_corners.clear();
+    calib_corners_rejected.clear();
+    return;
+  }
+  if (!writeCornerCache(prefix)) return;
+
+  std::cout << "Done detecting corners. Saved them here: " << prefix
+            << "_detected_corners.cereal" << std::endl;
+  for (const auto &kv : calib_corners) {
+    if (!kv.second.corner_ids.empty()) action_ok_ = true;
+  }
+}
+
+bool CamImuCalib::writeCornerCache(const std::string &prefix) {
+  bool written = false;
+  try {
+    written = replaceFile(prefix + "_detected_corners.cereal",
+                          [this](std::ofstream &os) {
+                            cereal::BinaryOutputArchive archive(os);
+                            archive(calib_corners);
+                            archive(calib_corners_rejected);
+                          });
+  } catch (const std::exception &e) {
+    std::cerr << "ERROR: corner cache not written: " << e.what() << std::endl;
     calib_corners.clear();
     calib_corners_rejected.clear();
   }
@@ -464,13 +548,9 @@ void CamImuCalib::detectAndCacheCorners(const std::string &prefix) {
                                })) {
     std::cerr << "ERROR: cannot write the corner cache or its stamp in "
               << cache_path << std::endl;
-    return;
+    return false;
   }
-
-  std::cout << "Done detecting corners. Saved them here: " << path << std::endl;
-  for (const auto &kv : calib_corners) {
-    if (!kv.second.corner_ids.empty()) action_ok_ = true;
-  }
+  return true;
 }
 
 void CamImuCalib::initCamPoses() {
@@ -833,6 +913,11 @@ void CamImuCalib::initMocap() {
 }
 
 VioDatasetPtr CamImuCalib::readDataset() const {
+  // The refusal has printed its own reason.
+  if (!reserveMemoryForRun(dataset_type, dataset_path, cam_topics_,
+                           window_ || refuse_low_ram_)) {
+    return nullptr;
+  }
   basalt::DatasetIoInterfacePtr dataset_io =
       basalt::DatasetIoFactory::getDatasetIo(dataset_type, false, cam_topics_);
   VioDatasetPtr dataset;
@@ -1008,7 +1093,14 @@ void CamImuCalib::loadDataset() {
   calib_init_poses.clear();
   reprojected_corners.clear();
 
-  const VioDatasetPtr dataset = readDataset();
+  // WHY: as in CamCalib::loadDataset, the lock of an earlier large load
+  // stayed with nothing large in memory. A shared recording keeps it.
+  if (!shared_dataset_) releaseLargeRunLock();
+  // Releases the one-large-run lock on every refusal below.
+  LargeRunLockGuard lock_guard;
+  // A shared recording is the camera step's, which keeps the lock.
+  if (shared_dataset_) lock_guard.keep();
+  const VioDatasetPtr dataset = shared_dataset_ ? shared_dataset_ : readDataset();
   if (!dataset) return;
   if (!cameraResultFolder(cache_path, camera_folder_)) return;
   const std::shared_ptr<SplineOptimization<5, double>> opt =
@@ -1038,6 +1130,29 @@ void CamImuCalib::loadDataset() {
   calib_opt->resetMocapCalib();
   setNumCameras(vio_dataset->get_num_cams());
   loadCaches();
+  if (calib_corners.empty() && !shared_corners_.empty()) {
+    // Swapped out of the shared copy, so only one copy stays for the solve.
+    calib_corners.swap(shared_corners_);
+    calib_corners_rejected.swap(shared_rejected_);
+    shared_corners_.clear();
+    shared_rejected_.clear();
+    // WHY: as in detectCorners, poses on disk belong to other corners, and
+    // the new stamp would make them pass as this recording's; the old stamp
+    // goes first, so a failed write leaves no stamp on these corners.
+    std::error_code pose_ec;
+    fs::remove(cache_path + cache_dataset_name + "_dataset_stamp.txt", pose_ec);
+    if (!pose_ec) {
+      fs::remove(cache_path + cache_dataset_name + "_init_poses.cereal", pose_ec);
+    }
+    calib_init_poses.clear();
+    if (pose_ec || !writeCornerCache(cache_path + cache_dataset_name)) {
+      calib_corners.clear();
+      calib_corners_rejected.clear();
+    } else {
+      std::cout << "Corners: shared by the camera step" << std::endl;
+    }
+  }
+  lock_guard.keep();
 
   if (window_) {
     show_frame = 0;

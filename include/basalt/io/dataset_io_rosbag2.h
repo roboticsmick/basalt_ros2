@@ -47,6 +47,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <rosbag2_cpp/converter_options.hpp>
 #include <rosbag2_cpp/readers/sequential_reader.hpp>
+#include <rosbag2_storage/storage_filter.hpp>
 #include <rosbag2_storage/storage_options.hpp>
 
 #include <rclcpp/serialization.hpp>
@@ -152,6 +153,13 @@ class Rosbag2IO : public DatasetIoInterface {
   /// @brief Read the bag; get_data() is null afterwards when it failed.
 
   void read(const std::string& path);
+
+  /// @brief Image memory of the bag at path, from the message count of each
+  /// selected image topic and the size of its first image.
+  /// @param path a .mcap or .db3 file, or a bag folder.
+  /// @return known is false when the bag cannot be opened or a topic cannot
+  /// be sized.
+  [[nodiscard]] ImageMemoryEstimate estimateImageMemory(const std::string& path);
 
   void reset() { data.reset(); }
 

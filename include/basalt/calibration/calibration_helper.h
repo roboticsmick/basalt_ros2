@@ -214,6 +214,100 @@ inline constexpr const char* IMU_STATUS_FILE = "run_status_imu.json";
 /// it, or the folder or a result file that is already there cannot be written.
 [[nodiscard]] bool resultFolderIsWritable(const std::string& result_folder);
 
+/// @brief Threads corner detection uses: half the cores, at least one.
+[[nodiscard]] unsigned detectionThreads();
+
+/// @brief Peak RAM a calibration run is expected to need.
+/// @param images the reader's image memory, from
+/// DatasetIoFactory::estimateImageMemory.
+/// @param detect_threads threads detecting corners at the same time.
+/// @return bytes: stored images, plus detector buffers for the largest image
+/// on each thread, plus a fixed part for corners, poses and the solver.
+[[nodiscard]] uint64_t runMemoryBytes(const ImageMemoryEstimate& images,
+                                      unsigned detect_threads);
+
+/// @brief Runs estimated above this many bytes take the one-large-run lock.
+/// @return 2000000000, or BASALT_CALIB_LARGE_RUN_BYTES when it is set to a
+/// number that starts with a digit.
+[[nodiscard]] uint64_t largeRunBytes();
+
+/// @brief MemAvailable from /proc/meminfo.
+/// @return bytes, or 0 when it cannot be read.
+[[nodiscard]] uint64_t availableRamBytes();
+
+/// @brief The one-large-run lock file: BASALT_CALIB_LOCK_DIR/basalt_calib.lock
+/// when that is set (tests), else in /run/user/<uid> when that folder is the
+/// user's own with mode 0700, else /tmp/basalt_calib-<uid>.lock.
+[[nodiscard]] std::string largeRunLockPath();
+
+/// @brief What reserveMemoryForRun decides from the numbers alone.
+struct RamDecision {
+  bool refuse = false;  ///< larger than the free RAM, and refuse_low_ram
+  bool warn = false;    ///< larger than the free RAM, run anyway
+  bool lock = false;    ///< large, or size unknown: take the lock first
+};
+
+/// @brief Decide from the estimate and the free RAM.
+/// @param needed bytes from runMemoryBytes, 0 when unknown.
+/// @param available bytes free, 0 when unknown.
+/// @param large_bytes from largeRunBytes.
+/// @param refuse_low_ram as for reserveMemoryForRun.
+/// @return refuse, warn and lock; refuse and warn are never both set.
+[[nodiscard]] RamDecision decideRam(uint64_t needed, uint64_t available,
+                                    uint64_t large_bytes, bool refuse_low_ram);
+
+/// @brief Check RAM and take the one-large-run lock before a recording is
+/// read. A large run, or one whose size cannot be estimated, holds the lock
+/// until releaseLargeRunLock or the end of the program; the kernel drops it
+/// when the program is killed.
+/// @param dataset_type the --dataset-type.
+/// @param path the --dataset-path.
+/// @param cam_topics the --cam-topics.
+/// @param refuse_low_ram true when a person started the load and can close
+/// other programs: a run that needs more than the free RAM is refused. False
+/// only warns; the run continues.
+/// @return false, after printing an error, when another large run holds the
+/// lock, the lock file cannot be used, or refuse_low_ram and the free RAM is
+/// too small. The lock is not held after false.
+[[nodiscard]] bool reserveMemoryForRun(const std::string& dataset_type,
+                                       const std::string& path,
+                                       const std::vector<std::string>& cam_topics,
+                                       bool refuse_low_ram);
+
+/// @brief Ask the running calibration step to stop between frames or solver
+/// iterations. It then saves nothing. Cleared by clearCancel.
+void requestCancel();
+
+/// @brief Forget an earlier requestCancel, before a new step starts.
+void clearCancel();
+
+/// @brief True after requestCancel until clearCancel.
+[[nodiscard]] bool cancelRequested();
+
+/// @brief Drop the one-large-run lock if this program holds it, for a load
+/// that was refused after reserveMemoryForRun and keeps no recording.
+void releaseLargeRunLock();
+
+/// @brief Releases the one-large-run lock at the end of a load unless the
+/// load kept its recording.
+/// @note The lock belongs to the whole process, so this is right only while
+/// the process holds one recording at a time; both programs and the app
+/// release the old recording before loading another.
+class LargeRunLockGuard {
+ public:
+  LargeRunLockGuard() = default;
+  LargeRunLockGuard(const LargeRunLockGuard&) = delete;
+  LargeRunLockGuard& operator=(const LargeRunLockGuard&) = delete;
+  ~LargeRunLockGuard() {
+    if (!kept_) releaseLargeRunLock();
+  }
+  /// @brief The load kept its recording, so the lock stays held.
+  void keep() { kept_ = true; }
+
+ private:
+  bool kept_ = false;
+};
+
 /// @brief The folder that keeps one finished calibration step,
 /// runs/yyyymmddhhmmss_step/ in the result folder.
 ///

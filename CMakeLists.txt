@@ -278,17 +278,41 @@ endif()
 option(BASALT_BUILD_CALIBRATION_TOOLS "Build basalt_calibrate and basalt_calibrate_imu" ON)
 
 if(BASALT_BUILD_CALIBRATION_TOOLS)
-  add_executable(basalt_calibrate
-    src/calibrate.cpp
-    src/calibration/cam_calib.cpp
-  )
-  target_link_libraries(basalt_calibrate basalt pangolin basalt::cli11 yaml-cpp)
+  # Both calibration steps and the browser app, shared by both programs so
+  # one process can run the camera step and then the camera-IMU step.
+  # The page, styles, scripts and font of the app, built into the program so
+  # it works offline and from the build folder.
+  file(GLOB_RECURSE CALIB_WEB_FILES CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/calibration/web/*)
+  set(CALIB_WEB_CPP ${CMAKE_CURRENT_BINARY_DIR}/calib_web_assets.cpp)
+  add_custom_command(OUTPUT ${CALIB_WEB_CPP}
+    COMMAND ${CMAKE_COMMAND}
+      -DWEB_DIR=${CMAKE_CURRENT_SOURCE_DIR}/src/calibration/web
+      -DOUT=${CALIB_WEB_CPP}
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_web.cmake
+    DEPENDS ${CALIB_WEB_FILES} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_web.cmake
+    COMMENT "Embedding the calibration app's web files")
 
-  add_executable(basalt_calibrate_imu
-    src/calibrate_imu.cpp
+  add_library(basalt_calib_app STATIC
+    src/calibration/cam_calib.cpp
     src/calibration/cam_imu_calib.cpp
+    src/calibration/calib_app.cpp
+    src/calibration/calib_browse.cpp
+    src/calibration/calib_server.cpp
+    ${CALIB_WEB_CPP}
   )
-  target_link_libraries(basalt_calibrate_imu basalt pangolin basalt::cli11 yaml-cpp)
+  # cpp-httplib 0.20.1 (MIT, thirdparty/cpp-httplib/LICENSE), one header,
+  # included by calib_server.cpp only.
+  target_include_directories(basalt_calib_app PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/cpp-httplib)
+  target_link_libraries(basalt_calib_app PUBLIC basalt pangolin yaml-cpp
+    nlohmann::json ${rosbag2_cpp_LIBRARIES} ${rosbag2_storage_LIBRARIES})
+
+  add_executable(basalt_calibrate src/calibrate.cpp)
+  target_link_libraries(basalt_calibrate basalt_calib_app basalt::cli11)
+
+  add_executable(basalt_calibrate_imu src/calibrate_imu.cpp)
+  target_link_libraries(basalt_calibrate_imu basalt_calib_app basalt::cli11)
 
   # Guards that cannot be reached through basalt_calibrate. Run by
   # scripts/test_mono_euroc_calibrate.py; not installed.

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ORCA Calibration
+Comment=Calibrate cameras and camera + IMU in the browser
+# Install: copy to ~/.local/share/applications/ and set Exec to this
+# workspace's scripts/calibration_app.sh.
+Exec=/path/to/ros2_ws/src/basalt_ros2/scripts/calibration_app.sh
+Terminal=false
+Categories=Science;Development;

@@ -1,0 +1,817 @@
+/**
+ * @file calib_app.cpp
+ * @brief The browser app's session: settings, jobs on a worker thread,
+ * progress parsed from the calibrators' own output, graded results.
+ */
+#include <basalt/calibration/calib_app.h>
+
+#include <basalt/calibration/calib_browse.h>
+#include <basalt/calibration/calibration_helper.h>
+#include <basalt/calibration/cam_calib.h>
+#include <basalt/calibration/cam_imu_calib.h>
+#include <basalt/io/dataset_io.h>
+#include <basalt/utils/assert.h>
+#include <basalt/utils/filesystem.h>
+
+#include <cmath>
+#include <cstdlib>
+#include <ctime>
+#include <fstream>
+#include <iostream>
+
+#include <sys/stat.h>
+
+namespace basalt {
+
+namespace {
+
+/// Longest line kept in the log; the solver prints matrices on many short
+/// lines, so this only bounds a damaged stream.
+constexpr size_t MAX_LINE_CHARS = 4000;
+
+/// Lens models the camera step knows, from --cam-types.
+const std::vector<std::string> &knownCamTypes() {
+  static const std::vector<std::string> types = {
+      "pinhole", "pinhole-radtan8", "ds", "kb4", "eucm", "ucm"};
+  return types;
+}
+
+/// @brief Read a JSON file.
+/// @return the object, or null when the file is missing or not JSON.
+nlohmann::json readJsonFile(const std::string &path) {
+  // Status files are a few hundred bytes; a larger one is not ours.
+  constexpr uintmax_t MAX_BYTES = 64 * 1024;
+  std::error_code ec;
+  if (!fs::is_regular_file(path, ec) || fs::file_size(path, ec) > MAX_BYTES) {
+    return nullptr;
+  }
+  std::ifstream is(path);
+  if (!is.good()) return nullptr;
+  try {
+    return nlohmann::json::parse(is);
+  } catch (const std::exception &) {
+    return nullptr;
+  }
+}
+
+/// @brief The number after key in line, e.g. "mean reprojection 0.27".
+/// @return NAN when key is not in line.
+double numberAfter(const std::string &line, const std::string &key) {
+  const size_t at = line.find(key);
+  if (at == std::string::npos) return NAN;
+  return std::strtod(line.c_str() + at + key.size(), nullptr);
+}
+
+/// @brief A number field, NaN when it is missing, null or not a number.
+// WHY: a run with no usable corners writes "mean_px": null, and value()
+// threw on it, which ended the app at its start.
+double num(const nlohmann::json &j, const char *key) {
+  if (!j.is_object() || !j.contains(key) || !j[key].is_number()) return NAN;
+  return j[key].get<double>();
+}
+
+/// @brief One row of the results table.
+nlohmann::json row(const std::string &name, double value,
+                   const std::string &unit, const std::string &target,
+                   const std::string &grade) {
+  return {{"name", name},     {"value", value}, {"unit", unit},
+          {"target", target}, {"grade", grade}};
+}
+
+/// @brief Settings that decide which recording and corners the camera step
+/// holds, so the IMU step shares them only when they match.
+std::string sessionKey(const CalibAppConfig &c) {
+  std::string key = c.dataset_path + '\n' + c.dataset_type + '\n' +
+                    c.aprilgrid_path + '\n' + std::to_string(c.skip_images);
+  for (const std::string &topic : c.cam_topics) key += '\n' + topic;
+  return key;
+}
+
+/// @brief Modification time of a file in seconds since 1970, 0 when it is
+/// missing.
+// WHY: fs::last_write_time counts from the file clock's own epoch, which the
+// page showed as a date in 1822.
+int64_t fileTime(const std::string &path) {
+  struct stat st {};
+  if (stat(path.c_str(), &st) != 0) return 0;
+  return static_cast<int64_t>(st.st_mtime);
+}
+
+}  // namespace
+
+nlohmann::json configToJson(const CalibAppConfig &c) {
+  return {{"dataset_path", c.dataset_path},
+          {"dataset_type", c.dataset_type},
+          {"aprilgrid_path", c.aprilgrid_path},
+          {"result_path", c.result_path},
+          {"cam_types", c.cam_types},
+          {"cam_topics", c.cam_topics},
+          {"skip_images", c.skip_images},
+          {"save_yaml", c.save_yaml},
+          {"holdout_every", c.holdout_every},
+          {"radtan8_terms", c.radtan8_terms},
+          {"reject_px", c.reject_px},
+          {"imu_noise", c.imu_noise},
+          {"continue_to_imu", c.continue_to_imu},
+          {"grid_confirmed", c.grid_confirmed},
+          {"start_tab", c.start_tab}};
+}
+
+namespace {
+
+/// @brief Copy the string fields the page may set.
+bool stringsFromJson(const nlohmann::json &j, CalibAppConfig &c) {
+  for (const char *key : {"dataset_path", "dataset_type", "aprilgrid_path",
+                          "result_path"}) {
+    if (j.contains(key) && !j[key].is_string()) return false;
+  }
+  for (const char *key : {"dataset_path", "aprilgrid_path", "result_path"}) {
+    if (!j.contains(key)) continue;
+    const std::string v = j[key];
+    // Relative paths would resolve against wherever the program started.
+    if (!v.empty() && (v[0] != '/' || v.find('\0') != std::string::npos)) {
+      return false;
+    }
+  }
+  if (j.contains("dataset_path")) c.dataset_path = j["dataset_path"];
+  if (j.contains("dataset_type")) {
+    // WHY: the reader factory aborts on an unknown type, which ended the app
+    // at the next run.
+    static const std::vector<std::string> types = {
+        "euroc", "bag2", "rosbag2", "mcap", "db3", "uzh", "kitti"};
+    const std::string t = j["dataset_type"];
+    // Empty: nothing chosen yet, the app started with no arguments.
+    if (!t.empty() && std::find(types.begin(), types.end(), t) == types.end()) {
+      return false;
+    }
+    c.dataset_type = t;
+  }
+  if (j.contains("aprilgrid_path") && j["aprilgrid_path"] != c.aprilgrid_path) {
+    c.aprilgrid_path = j["aprilgrid_path"];
+    // WHY: the wrong grid scales the baseline with no error, so another grid
+    // must be confirmed again; the page did this, other clients did not.
+    c.grid_confirmed = false;
+  }
+  if (j.contains("result_path")) {
+    c.result_path = j["result_path"];
+    if (!c.result_path.empty() && c.result_path.back() != '/') {
+      c.result_path += '/';
+    }
+  }
+  return true;
+}
+
+/// @brief Copy a list of strings, at most 16.
+bool stringListFromJson(const nlohmann::json &j, const char *key,
+                        std::vector<std::string> &out) {
+  if (!j.contains(key)) return true;
+  constexpr size_t MAX_CAMS = 16;
+  if (!j[key].is_array() || j[key].size() > MAX_CAMS) return false;
+  std::vector<std::string> list;
+  for (const auto &item : j[key]) {
+    if (!item.is_string()) return false;
+    list.push_back(item);
+  }
+  out = list;
+  return true;
+}
+
+/// @brief A whole number from j[key] into out; false for a float or another
+/// type. WHY: get<int>() truncated 2.7 to 2, and a cast of 1e20 is undefined.
+bool intFromJson(const nlohmann::json &j, const char *key, int &out) {
+  if (!j.contains(key)) return true;
+  const nlohmann::json &v = j.at(key);
+  if (!v.is_number_integer() || v.get<int64_t>() < INT32_MIN ||
+      v.get<int64_t>() > INT32_MAX) {
+    return false;
+  }
+  out = static_cast<int>(v.get<int64_t>());
+  return true;
+}
+
+/// @brief The range checks of configFromJson.
+bool configInRange(const CalibAppConfig &c, std::string &error) {
+  for (const std::string &type : c.cam_types) {
+    const auto &known = knownCamTypes();
+    if (std::find(known.begin(), known.end(), type) == known.end()) {
+      error = "unknown lens model '" + type + "'";
+      return false;
+    }
+  }
+  if (c.radtan8_terms != 4 && c.radtan8_terms != 8) {
+    error = "radtan8_terms must be 4 or 8";
+    return false;
+  }
+  if (!(c.reject_px >= 0 && c.reject_px <= 1000)) {
+    error = "reject_px must be 0 to 1000";
+    return false;
+  }
+  // Same rule as --holdout-every: one frame in one is every frame.
+  if (c.holdout_every < 0 || c.holdout_every == 1 || c.holdout_every > 100000) {
+    error = "holdout_every must be 0, or 2 to 100000";
+    return false;
+  }
+  if (c.imu_noise.size() != 4) {
+    error = "imu_noise needs four values";
+    return false;
+  }
+  for (const double v : c.imu_noise) {
+    // Same rule as basalt_calibrate_imu: zero, inf or NaN switch terms off.
+    if (!std::isfinite(v) || v <= 0) {
+      error = "the IMU noise values must be finite and above 0";
+      return false;
+    }
+  }
+  return true;
+}
+
+/// @brief Settings that made a camera-IMU result; SAVE keeps it only while
+/// they are unchanged.
+std::string stallKey(const CalibAppConfig &c) {
+  std::string key = sessionKey(c) + '\n' + c.result_path + '\n' +
+                    (c.save_yaml ? "yaml" : "json");
+  for (const double v : c.imu_noise) key += '\n' + std::to_string(v);
+  return key;
+}
+
+}  // namespace
+
+bool configFromJson(const nlohmann::json &j, CalibAppConfig &config,
+                    std::string &error) {
+  CalibAppConfig c = config;
+  error = "a setting has the wrong type, or a path is not absolute";
+  if (!j.is_object() || !stringsFromJson(j, c) ||
+      !stringListFromJson(j, "cam_types", c.cam_types) ||
+      !stringListFromJson(j, "cam_topics", c.cam_topics)) {
+    return false;
+  }
+  try {
+    if (j.contains("save_yaml")) c.save_yaml = j.at("save_yaml").get<bool>();
+    if (j.contains("continue_to_imu"))
+      c.continue_to_imu = j.at("continue_to_imu").get<bool>();
+    if (j.contains("grid_confirmed"))
+      c.grid_confirmed = j.at("grid_confirmed").get<bool>();
+    if (!intFromJson(j, "radtan8_terms", c.radtan8_terms) ||
+        !intFromJson(j, "holdout_every", c.holdout_every)) {
+      return false;
+    }
+    if (j.contains("reject_px")) c.reject_px = j.at("reject_px").get<double>();
+    if (j.contains("imu_noise"))
+      c.imu_noise = j.at("imu_noise").get<std::vector<double>>();
+    // A new grid is never confirmed in the request that sets it.
+    if (j.contains("aprilgrid_path") && c.aprilgrid_path != config.aprilgrid_path) {
+      c.grid_confirmed = false;
+    }
+  } catch (const std::exception &) {
+    return false;
+  }
+  if (!configInRange(c, error)) return false;
+  config = c;
+  error.clear();
+  return true;
+}
+
+nlohmann::json gradeResult(const nlohmann::json &status, bool imu) {
+  using L = ResultLimits;
+  nlohmann::json rows = nlohmann::json::array();
+  if (!status.is_object()) return {{"rows", rows}, {"pass", false}};
+  const nlohmann::json stats =
+      imu ? status
+          : (status.contains("train") ? status["train"] : nlohmann::json::object());
+  const double mean = num(stats, "mean_px");
+  bool pass = std::isfinite(mean);
+  if (imu) {
+    const std::string grade = !(mean < L::IMU_MEAN_PX) ? "fail"
+                              : mean >= L::IMU_AMBER_PX ? "amber"
+                                                        : "pass";
+    rows.push_back(row("Mean error", mean, "px", "< 2.0", grade));
+    const double g = num(status, "gravity_m_s2");
+    const bool g_ok = std::fabs(g - L::GRAVITY) <= L::GRAVITY_TOL;
+    rows.push_back(row("Gravity", g, "m/s2", "9.81 +- 0.15", g_ok ? "pass" : "fail"));
+    pass = pass && grade != "fail" && g_ok;
+  } else {
+    const bool mean_ok = mean < L::CAMERA_MEAN_PX;
+    rows.push_back(row("Mean error", mean, "px", "< 1.0",
+                       mean_ok ? "pass" : "fail"));
+    const double rms = num(stats, "rms_px");
+    rows.push_back(row("RMS error", rms, "px", "not a gate",
+                       rms > L::CAMERA_RMS_PX ? "amber" : "info"));
+    pass = pass && mean_ok;
+  }
+  const bool converged =
+      status.contains("converged") && status["converged"].is_boolean() &&
+      status["converged"].get<bool>();
+  rows.push_back(row("Converged", converged ? 1 : 0, "", "yes",
+                     converged ? "pass" : "fail"));
+  return {{"rows", rows}, {"pass", pass && converged}};
+}
+
+/// Copies one standard stream into CalibApp::addLogLine, line by line, and
+/// still writes everything to the terminal.
+class CalibApp::Tee : public std::streambuf {
+ public:
+  Tee(std::ostream &stream, CalibApp &app)
+      : stream_(stream), app_(app), original_(stream.rdbuf()) {
+    stream_.rdbuf(this);
+  }
+  ~Tee() override { stream_.rdbuf(original_); }
+  Tee(const Tee &) = delete;
+  Tee &operator=(const Tee &) = delete;
+
+ protected:
+  int overflow(int c) override {
+    if (c == traits_type::eof()) return 0;
+    const std::lock_guard<std::mutex> lock(mutex_);
+    original_->sputc(static_cast<char>(c));
+    put(static_cast<char>(c));
+    return c;
+  }
+  std::streamsize xsputn(const char *s, std::streamsize n) override {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    original_->sputn(s, n);
+    for (std::streamsize i = 0; i < n; ++i) put(s[i]);
+    return n;
+  }
+  int sync() override {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return original_->pubsync();
+  }
+
+ private:
+  void put(char c) {
+    // "\r" ends the detector's progress lines, which overwrite each other.
+    if (c == '\n' || c == '\r') {
+      if (!line_.empty()) app_.addLogLine(line_);
+      line_.clear();
+    } else if (line_.size() < MAX_LINE_CHARS) {
+      line_ += c;
+    }
+  }
+
+  std::ostream &stream_;
+  CalibApp &app_;
+  std::streambuf *original_;
+  std::mutex mutex_;  ///< several threads print at once during detection
+  std::string line_;
+};
+
+CalibApp::CalibApp(CalibAppConfig config) : config_(std::move(config)) {
+  progress_ = {{"job", "idle"},           {"step", ""},
+               {"stage", ""},             {"camera_state", "not_run"},
+               {"imu_state", "not_run"},  {"exit_code", nullptr},
+               {"detect_done", 0},        {"detect_total", 0},
+               {"iteration", 0},          {"pass", 1},
+               {"mean_px", nullptr},      {"last_error", ""},
+               {"stopped_reason", ""},    {"started_at", 0},
+               {"history", nlohmann::json::array()}};
+  results_ = {{"camera", nullptr}, {"imu", nullptr}};
+  ram_ = {{"known", false}, {"needed", 0}, {"available", 0}};
+  refreshResults(config_);
+  out_tee_ = std::make_unique<Tee>(std::cout, *this);
+  err_tee_ = std::make_unique<Tee>(std::cerr, *this);
+  refreshRam(config_);
+}
+
+CalibApp::~CalibApp() {
+  cancel();
+  join();
+  // The calibrators print while they are destroyed; the tees go last.
+  imu_.reset();
+  cam_.reset();
+  err_tee_.reset();
+  out_tee_.reset();
+}
+
+CalibAppConfig CalibApp::config() const {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  return config_;
+}
+
+bool CalibApp::updateConfig(const nlohmann::json &j, std::string &error) {
+  CalibAppConfig changed;
+  bool new_folder = false;
+  bool new_recording = false;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (running_) {
+      error = "a run is in progress";
+      return false;
+    }
+    const std::string folder = config_.result_path;
+    const CalibAppConfig before = config_;
+    if (!configFromJson(j, config_, error)) return false;
+    new_folder = config_.result_path != folder;
+    new_recording = config_.dataset_path != before.dataset_path ||
+                    config_.dataset_type != before.dataset_type ||
+                    config_.cam_topics != before.cam_topics;
+    if (new_folder) {
+      // The states belong to the old folder's results.
+      progress_["camera_state"] = "not_run";
+      progress_["imu_state"] = "not_run";
+    }
+    // WHY: SAVE after another recording, grid, noise or file format was
+    // chosen wrote the earlier step's result as if it were this one's.
+    if (progress_["imu_state"] == "finished_not_saved" &&
+        stallKey(config_) != stall_key_) {
+      progress_["imu_state"] = "not_run";
+    }
+    changed = config_;
+    ++version_;
+  }
+  // Outside the lock: reading the folder or the recording may print.
+  if (new_folder) refreshResults(changed);
+  if (new_recording) refreshRam(changed);
+  return true;
+}
+
+void CalibApp::cancel() {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  if (running_) requestCancel();
+}
+
+void CalibApp::join() {
+  const std::lock_guard<std::mutex> lock(worker_mutex_);
+  if (worker_.joinable()) worker_.join();
+}
+
+nlohmann::json CalibApp::state() const {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  return {{"progress", progress_},
+          {"results", results_},
+          {"config", configToJson(config_)},
+          {"ram", {{"known", ram_["known"]},
+                   {"needed", ram_["needed"]},
+                   {"available", availableRamBytes()}}},
+          {"running", running_.load()},
+          {"version", version_.load()},
+          {"log_count", log_count_}};
+}
+
+std::vector<std::string> CalibApp::logSince(uint64_t from,
+                                            uint64_t &last) const {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<std::string> lines;
+  last = from;
+  for (const auto &entry : log_) {
+    if (entry.first <= from) continue;
+    lines.push_back(entry.second);
+    last = entry.first;
+  }
+  return lines;
+}
+
+void CalibApp::addLogLine(const std::string &line) {
+  // The page's address holds the token; the log drawer and a lost-server
+  // report get pasted into bug reports, so it is masked there.
+  std::string text = line;
+  const size_t t = text.find("?t=");
+  if (t != std::string::npos) text = text.substr(0, t) + "?t=(token)";
+  const std::lock_guard<std::mutex> lock(mutex_);
+  log_.emplace_back(++log_count_, text);
+  while (log_.size() > MAX_LOG_LINES) log_.pop_front();
+  if (running_) classifyLine(text);
+  ++version_;
+}
+
+void CalibApp::classifyLine(const std::string &line) {
+  nlohmann::json &p = progress_;
+  const auto has = [&line](const char *text) {
+    return line.find(text) != std::string::npos;
+  };
+  if (has("Started detecting corners")) {
+    p["stage"] = "detect";
+    p["detect_done"] = 0;
+  } else if (has("Progress: ") && p["stage"] == "detect") {
+    const size_t slash = line.find('/');
+    if (slash != std::string::npos) {
+      p["detect_done"] = std::atoll(line.c_str() + line.find(':') + 1);
+      p["detect_total"] = std::atoll(line.c_str() + slash + 1);
+    }
+  } else if (has("Loaded detected corners") || has("Corners: reused") ||
+             has("Corners: shared")) {
+    p["corners_reused"] = true;
+  } else if (has("Started camera intrinsics initialization") ||
+             has("Computing initial poses") || has("g_a initialized")) {
+    p["stage"] = "init";
+  } else if (has("Initialized optimization")) {
+    p["stage"] = "solve";
+    p["iteration"] = 0;
+  } else if (line.rfind("Current error:", 0) == 0) {
+    p["stage"] = "solve";
+    p["iteration"] = p["iteration"].get<int>() + 1;
+    const double mean = numberAfter(line, "mean reprojection ");
+    if (std::isfinite(mean)) {
+      p["mean_px"] = mean;
+      // Points for the solver plot; both passes of the IMU step, in order.
+      constexpr size_t MAX_HISTORY = 1000;
+      if (p["history"].size() < MAX_HISTORY) {
+        p["history"].push_back({p["history"].size() + 1, mean, p["pass"]});
+      }
+    }
+  } else if (has("Solving again with the camera time offset free")) {
+    p["pass"] = 2;
+    p["iteration"] = 0;
+  } else if (line.rfind("ERROR", 0) == 0) {
+    p["last_error"] = line;
+  }
+}
+
+void CalibApp::setStage(const std::string &step, const std::string &stage) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  progress_["step"] = step;
+  progress_["stage"] = stage;
+  progress_["iteration"] = 0;
+  progress_["pass"] = 1;
+  progress_["mean_px"] = nullptr;
+  progress_["detect_done"] = 0;
+  progress_["detect_total"] = 0;
+  progress_["corners_reused"] = false;
+  progress_["history"] = nlohmann::json::array();
+  progress_[step + "_state"] = "running";
+  ++version_;
+}
+
+bool CalibApp::start(const std::string &what, std::string &error) {
+  if (what != "camera" && what != "imu" && what != "all" && what != "save") {
+    error = "unknown step '" + what + "'";
+    return false;
+  }
+  const CalibAppConfig c = config();
+  if (c.dataset_path.empty() || c.dataset_type.empty() ||
+      c.aprilgrid_path.empty() || c.result_path.empty()) {
+    error = "choose a recording, a grid and a result folder first";
+    return false;
+  }
+  if ((what == "camera" || what == "all") && c.cam_types.empty()) {
+    error = "choose at least one camera";
+    return false;
+  }
+  if (!c.grid_confirmed) {
+    error = "confirm that the grid matches the board you filmed";
+    return false;
+  }
+  {
+    // WHY: cleared on the worker thread, a Cancel pressed right after the
+    // start could come first and be lost. cancel() takes the same mutex.
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (what == "save" && progress_["imu_state"] != "finished_not_saved") {
+      error = "there is no unsaved camera + IMU result to save";
+      return false;
+    }
+    bool expected = false;
+    if (!running_.compare_exchange_strong(expected, true)) {
+      error = "a run is in progress";
+      return false;
+    }
+    clearCancel();
+  }
+  join();  // the last job's thread has ended; reap it
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    progress_["job"] = "running";
+    progress_["exit_code"] = nullptr;
+    progress_["last_error"] = "";
+    progress_["stopped_reason"] = "";
+    progress_["started_at"] = static_cast<int64_t>(std::time(nullptr));
+    ++version_;
+  }
+  {
+    // WHY: a job that failed at once could clear running_ before this
+    // assignment ended, and a second start then joined worker_ meanwhile.
+    const std::lock_guard<std::mutex> lock(worker_mutex_);
+    worker_ = std::thread([this, what, c]() { runJob(what, c); });
+  }
+  return true;
+}
+
+namespace {
+
+/// @brief Step state for the header from an exit code and its grade.
+/// @param imu true for the camera-IMU step.
+/// @param code the step's exit code.
+/// @param cancelled Cancel was pressed during the step.
+/// @param result the step's graded result, read after it ended.
+std::string stepState(bool imu, int code, bool cancelled,
+                      const nlohmann::json &result) {
+  // NOTE: called under mutex_, so no BASALT_ASSERT here: its message would go
+  // through the tee into the same mutex and hang instead of aborting.
+  if (code < 0 || code > 2) return "failed";
+  // WHY: a Cancel after the last check still saves; only a step that
+  // stopped (exit 1) was cancelled.
+  if (cancelled && code == 1) return "cancelled";
+  if (code == 1) return "failed";
+  // The camera step saves before it reports exit 2 (not converged); the
+  // camera-IMU step saves nothing then.
+  if (code == 2) return imu ? "finished_not_saved" : "saved_missed_limit";
+  const bool pass = result.is_object() && result["grade"].value("pass", false);
+  return pass ? "saved" : "saved_missed_limit";
+}
+
+}  // namespace
+
+void CalibApp::runJob(const std::string &what, CalibAppConfig c) {
+  int code = 0;
+  bool do_imu = (what == "imu");
+  // WHY: an exception that leaves a thread ends the program, and the page
+  // with it.
+  try {
+    if (what == "save") {
+      code = saveKeptImuResult(c);
+    } else if (what != "imu") {
+      code = runCameraStep(c);
+      refreshResults(c);
+      // NOTE: outside the lock: anything printed goes through the tee,
+      // which takes mutex_ too.
+      const bool has_imu = recordingHasImu(c.dataset_path, c.dataset_type);
+      const std::lock_guard<std::mutex> lock(mutex_);
+      progress_["camera_state"] =
+          stepState(false, code, cancelRequested(), results_["camera"]);
+      const bool passed = progress_["camera_state"] == "saved";
+      do_imu = what == "all" && passed && c.continue_to_imu && has_imu;
+      if (what == "all" && !do_imu) {
+        progress_["stopped_reason"] =
+            !passed ? "the camera step did not pass (" +
+                          progress_["camera_state"].get<std::string>() + ")"
+            : !c.continue_to_imu ? "Continue to the IMU step is off"
+            : !has_imu ? "the recording has no IMU data"
+                       : "";
+      }
+    }
+    if (do_imu && cancelRequested()) {
+      const std::lock_guard<std::mutex> lock(mutex_);
+      progress_["stopped_reason"] = "Cancel was pressed before the IMU step";
+      code = 1;
+    } else if (do_imu) {
+      code = runImuStep(c);
+      refreshResults(c);
+      const std::lock_guard<std::mutex> lock(mutex_);
+      progress_["imu_state"] =
+          stepState(true, code, cancelRequested(), results_["imu"]);
+      if (progress_["imu_state"] == "finished_not_saved") stall_key_ = stallKey(c);
+    }
+  } catch (const std::exception &e) {
+    std::cerr << "ERROR: the run stopped: " << e.what() << std::endl;
+    code = 1;
+  }
+  const std::lock_guard<std::mutex> lock(mutex_);
+  progress_["job"] = (cancelRequested() && code == 1) ? "cancelled"
+                     : code == 0                        ? "done"
+                                                        : "failed";
+  progress_["exit_code"] = code;
+  progress_["stage"] = "";
+  for (const char *key : {"camera_state", "imu_state"}) {
+    if (progress_[key] == "running") progress_[key] = cancelRequested() ? "cancelled" : "failed";
+  }
+  running_ = false;
+  ++version_;
+}
+
+int CalibApp::runCameraStep(const CalibAppConfig &c) {
+  setStage("camera", "load");
+  {
+    // A new camera result removes the copy of the IMU step's status file.
+    const std::lock_guard<std::mutex> lock(mutex_);
+    progress_["imu_state"] = "not_run";
+  }
+  // The recording of an earlier step is released before this one loads.
+  imu_.reset();
+  cam_.reset();
+  releaseLargeRunLock();
+  cam_session_key_.clear();
+  cam_ = std::make_unique<CamCalib>(
+      c.dataset_path, c.dataset_type, c.aprilgrid_path, c.result_path,
+      c.cam_cache_name, c.skip_images, c.cam_types, /*show_gui=*/true,
+      c.save_yaml, /*open_window=*/false);
+  cam_->setHoldoutEvery(c.holdout_every);
+  cam_->setRadtan8Terms(c.radtan8_terms);
+  cam_->setRejectPx(c.reject_px);
+  cam_->setCamTopics(c.cam_topics);
+  cam_->setRefuseLowRam(true);
+  const int code = cam_->pressButton("run_all");
+  // WHY: after a failed step the maps may hold corners of another
+  // recording (a refused cache); sharing them would stamp them as this one's.
+  if (code != 1) cam_session_key_ = sessionKey(c);
+  return code;
+}
+
+int CalibApp::runImuStep(const CalibAppConfig &c) {
+  setStage("imu", "load");
+  imu_.reset();
+  const bool share = cam_ && cam_->dataset() && c.skip_images == 1 &&
+                     cam_session_key_ == sessionKey(c);
+  if (!share && cam_) {
+    // Another recording: the first is released before the second loads.
+    cam_.reset();
+    releaseLargeRunLock();
+  }
+  imu_ = std::make_unique<CamImuCalib>(
+      c.dataset_path, c.dataset_type, c.aprilgrid_path, c.result_path,
+      c.imu_cache_name, c.skip_images, c.imu_noise, /*show_gui=*/true,
+      c.save_yaml, /*open_window=*/false);
+  imu_->setCamTopics(c.cam_topics);
+  // The guide's camera-IMU steps include the second solve that frees the
+  // camera time offset; opt_intr stays off (runAll resets it).
+  imu_->setOptCamTimeOffset(true);
+  imu_->setRefuseLowRam(true);
+  if (share) {
+    imu_->shareCameraStep(cam_->dataset(), cam_->corners(),
+                          cam_->rejectedCorners());
+  }
+  return imu_->runAll();
+}
+
+int CalibApp::saveKeptImuResult(const CalibAppConfig &c) {
+  // NOTE: start() offers this only while imu_state is finished_not_saved,
+  // which only the camera-IMU step's exit 2 sets. A camera run, or any
+  // change of the settings in stallKey, resets that state, so imu_ is the
+  // step that ended so, with the settings shown.
+  if (!imu_) {
+    std::cerr << "ERROR: no camera + IMU result is kept; run the step again"
+              << std::endl;
+    return 1;
+  }
+  std::cout << "Saving the camera + IMU result that did not converge; "
+               "run_status_imu.json marks it not converged"
+            << std::endl;
+  {
+    // Not setStage: the solver history of the step stays on the plot.
+    const std::lock_guard<std::mutex> lock(mutex_);
+    progress_["stage"] = "save";
+    ++version_;
+  }
+  const int code = imu_->pressButton("save_calib");
+  refreshResults(c);
+  const std::lock_guard<std::mutex> lock(mutex_);
+  progress_["imu_state"] =
+      code == 0 ? stepState(true, 0, false, results_["imu"])
+                : "finished_not_saved";
+  return code;
+}
+
+void CalibApp::refreshRam(const CalibAppConfig &c) {
+  nlohmann::json ram = {{"known", false}, {"needed", 0}};
+  std::string error;
+  // WHY: the estimate opened any path sent to /api/config; a FIFO named
+  // metadata.yaml blocked the server thread. inspectRecording accepts only a
+  // recording the folder browser would offer.
+  if (!c.dataset_path.empty() && !c.dataset_type.empty() &&
+      !inspectRecording(c.dataset_path, error).is_null()) {
+    // The same estimate the run makes before it reads the recording.
+    try {
+      const ImageMemoryEstimate images = DatasetIoFactory::estimateImageMemory(
+          c.dataset_type, c.dataset_path, c.cam_topics);
+      if (images.known) {
+        ram["known"] = true;
+        ram["needed"] = runMemoryBytes(images, detectionThreads());
+      }
+    } catch (const std::exception &) {
+      // Unknown: the row says it cannot estimate.
+    }
+  }
+  const std::lock_guard<std::mutex> lock(mutex_);
+  // WHY: requests run on a thread pool; a slow estimate of an earlier
+  // recording that ends last would show that recording's figure.
+  if (config_.dataset_path != c.dataset_path ||
+      config_.dataset_type != c.dataset_type ||
+      config_.cam_topics != c.cam_topics) {
+    return;
+  }
+  ram_ = ram;
+  ++version_;
+}
+
+void CalibApp::refreshResults(const CalibAppConfig &c) {
+  nlohmann::json camera = nullptr;
+  nlohmann::json imu = nullptr;
+  // A damaged status file must not end the app; the step then shows no
+  // result.
+  try {
+  if (!c.result_path.empty()) {
+    const nlohmann::json cam_status = readJsonFile(c.result_path + CAMERA_STATUS_FILE);
+    if (!cam_status.is_null()) {
+      std::string folder = c.result_path;
+      if (!cameraResultFolder(c.result_path, folder)) folder = c.result_path;
+      camera = {{"status", cam_status},
+                {"grade", gradeResult(cam_status, false)},
+                {"calibration", summarizeCalibration(folder + "calibration.json")},
+                {"time", fileTime(c.result_path + CAMERA_STATUS_FILE)}};
+    }
+    const nlohmann::json imu_status = readJsonFile(c.result_path + IMU_STATUS_FILE);
+    if (!imu_status.is_null()) {
+      imu = {{"status", imu_status},
+             {"grade", gradeResult(imu_status, true)},
+             {"calibration", summarizeCalibration(c.result_path + "calibration.json")},
+             {"time", fileTime(c.result_path + IMU_STATUS_FILE)}};
+    }
+  }
+  } catch (const std::exception &) {
+    camera = nullptr;
+    imu = nullptr;
+  }
+  const std::lock_guard<std::mutex> lock(mutex_);
+  results_["camera"] = camera;
+  results_["imu"] = imu;
+  ++version_;
+}
+
+}  // namespace basalt

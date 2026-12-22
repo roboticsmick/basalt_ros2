@@ -34,6 +34,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include <algorithm>
+#include <filesystem>
 #include <cmath>
 #include <iostream>
 #include <string>
@@ -42,6 +43,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/optimization/spline_optimize.h>
 
 #include <basalt/calibration/cam_imu_calib.h>
+#include <basalt/calibration/calib_app.h>
+#include <basalt/calibration/calib_server.h>
 
 #include <CLI/CLI.hpp>
 
@@ -72,9 +75,14 @@ static bool optionsAreValid(const std::vector<double> &noise,
       return false;
     }
   }
-  if (time_offset_asked && std::find(gui_press.begin(), gui_press.end(),
-                                       "optimize") == gui_press.end()) {
-    std::cerr << "ERROR: --opt-cam-time-offset needs optimize in --gui-press; "
+  const bool solves =
+      std::find(gui_press.begin(), gui_press.end(), "optimize") !=
+          gui_press.end() ||
+      std::find(gui_press.begin(), gui_press.end(), "run_all") !=
+          gui_press.end();
+  if (time_offset_asked && !solves) {
+    std::cerr << "ERROR: --opt-cam-time-offset needs optimize or run_all in "
+                 "--gui-press; "
                  "in the window, tick opt_cam_time_offset instead"
               << std::endl;
     return false;
@@ -101,9 +109,10 @@ static void addScriptOptions(CLI::App &app,
   app.add_option("--gui-press", gui_press,
                  "Press these buttons in order at start, for example "
                  "--gui-press load_dataset detect_corners. optimize runs "
-                 "until converged.");
+                 "until converged. run_all does every step of the guide in "
+                 "order and saves only a converged result.");
   app.add_flag("--gui-quit", gui_quit,
-               "Exit after --gui-press instead of showing the window; no "
+               "Exit after --gui-press instead of opening the app; no "
                "window opens, so no display is needed. The presses stop at "
                "the first that fails: exit 1 if a button failed, 2 if "
                "optimize did not converge, else 0.");
@@ -117,6 +126,36 @@ static void addScriptOptions(CLI::App &app,
                "Start with opt_intr ticked, so optimize also changes the "
                "camera intrinsics. Not advised. Switched off again, with a "
                "warning, when the camera result has four distortion terms.");
+}
+
+/// @brief Check that the options a run reads were all given, or, for the
+/// browser app, none of them.
+/// @param app the parsed command line.
+/// @param names the options a run needs.
+/// @param app_mode true when the browser app starts, which can start empty.
+/// @return false, after an error naming the missing ones, when only some were
+/// given, or none without the app.
+static bool runOptionsGiven(const CLI::App &app,
+                            const std::vector<std::string> &names,
+                            bool app_mode) {
+  std::string missing;
+  size_t given = 0;
+  for (const std::string &name : names) {
+    if (app.count(name) == 0) {
+      missing += " " + name;
+    } else {
+      ++given;
+    }
+  }
+  if (missing.empty()) return true;
+  // Nothing given: the app opens on "Open recording".
+  if (app_mode && given == 0) return true;
+  std::cerr << "ERROR: missing" << missing
+            << (app_mode ? " (give all of them, or none to choose them in "
+                           "the app)"
+                         : "")
+            << std::endl;
+  return false;
 }
 
 int main(int argc, char **argv) {
@@ -140,16 +179,13 @@ int main(int argc, char **argv) {
 
   CLI::App app{"Calibrate IMU"};
 
-  app.add_option("--dataset-path", dataset_path, "Path to dataset")->required();
-  app.add_option("--result-path", result_path, "Path to result folder")
-      ->required();
+  app.add_option("--dataset-path", dataset_path, "Path to dataset");
+  app.add_option("--result-path", result_path, "Path to result folder");
   app.add_option("--dataset-type", dataset_type,
-                 "Dataset type: euroc, bag (ROS1), bag2/mcap/db3 (ROS2), uzh, kitti")
-      ->required();
+                 "Dataset type: euroc, bag (ROS1), bag2/mcap/db3 (ROS2), uzh, kitti");
 
   app.add_option("--aprilgrid", aprilgrid_path,
-                 "Path to Aprilgrid config file)")
-      ->required();
+                 "Path to Aprilgrid config file)");
 
   app.add_option("--gyro-noise-std", gyro_noise_std, "Gyroscope noise std");
   app.add_option("--accel-noise-std", accel_noise_std,
@@ -171,43 +207,90 @@ int main(int argc, char **argv) {
 
   addScriptOptions(app, cam_topics, gui_press, gui_quit, opt_cam_time_offset,
                    opt_intr);
+  bool pangolin = false;
+  bool no_browser = false;
+  app.add_flag("--pangolin", pangolin,
+               "Open the old Pangolin window instead of the browser app.");
+  app.add_flag("--no-browser", no_browser,
+               "Start the browser app without opening a browser; open the "
+               "printed address yourself, for example over SSH.");
 
   try {
     app.parse(argc, argv);
   } catch (const CLI::ParseError &e) {
     return app.exit(e);
   }
+  if (!runOptionsGiven(app, {"--dataset-path", "--dataset-type", "--aprilgrid", "--result-path"},
+                       !gui_quit && !pangolin && gui_press.empty())) {
+    return 1;
+  }
 
   const std::vector<double> noise = {accel_noise_std, gyro_noise_std,
                                      accel_bias_std, gyro_bias_std};
-  const bool time_offset_asked =
-      opt_cam_time_offset && app.count("--opt-cam-time-offset") > 0;
+  // The app always frees the offset in its second solve, so the flag only
+  // matters for scripted presses.
+  const bool time_offset_asked = opt_cam_time_offset &&
+                                 app.count("--opt-cam-time-offset") > 0 &&
+                                 (gui_quit || pangolin || !gui_press.empty());
   if (!optionsAreValid(noise, gui_press, time_offset_asked)) return 1;
 
-  // WHY: an exception from a stage, for example a file it cannot read, ended
-  // the program with an abort instead of exit 1.
-  try {
-    const bool save_yaml = (output_format == "yaml");
-    basalt::CamImuCalib cv(
-        dataset_path, dataset_type, aprilgrid_path, result_path,
-        cache_dataset_name, skip_images, noise,
-        /*show_gui=*/true, save_yaml, /*open_window=*/!gui_quit);
+  // Without presses the app starts at once, so a second start finds the
+  // running one before reading anything.
+  const bool app_mode = !gui_quit && !pangolin;
+  if (!app_mode || !gui_press.empty()) {
+    // WHY: an exception from a stage, for example a file it cannot read, ended
+    // the program with an abort instead of exit 1.
+    try {
+      const bool save_yaml = (output_format == "yaml");
+      basalt::CamImuCalib cv(
+          dataset_path, dataset_type, aprilgrid_path, result_path,
+          cache_dataset_name, skip_images, noise,
+          /*show_gui=*/true, save_yaml, /*open_window=*/pangolin && !gui_quit);
 
-    cv.setCamTopics(cam_topics);
-    cv.setOptCamTimeOffset(opt_cam_time_offset);
-    cv.setOptIntrinsics(opt_intr);
+      cv.setCamTopics(cam_topics);
+      cv.setOptCamTimeOffset(opt_cam_time_offset);
+      cv.setOptIntrinsics(opt_intr);
 
-    // WHY: the presses carried on after a failure, so save_calib after a
-    // failed or unconverged optimize overwrote the camera calibration.
-    int code = 0;
-    for (size_t i = 0; i < gui_press.size() && code == 0; i++) {
-      code = cv.pressButton(gui_press[i]);
+      // WHY: the presses carried on after a failure, so save_calib after a
+      // failed or unconverged optimize overwrote the camera calibration.
+      int code = 0;
+      for (size_t i = 0; i < gui_press.size() && code == 0; i++) {
+        code = cv.pressButton(gui_press[i]);
+      }
+      if (gui_quit) return code;
+      if (pangolin) {
+        cv.renderingLoop();
+        return 0;
+      }
+    } catch (const std::exception &e) {
+      std::cerr << "ERROR: " << e.what() << std::endl;
+      return 1;
     }
-    if (gui_quit) return code;
-
-    cv.renderingLoop();
-
-    return 0;
+  }
+  basalt::CalibAppConfig config;
+  config.dataset_path = dataset_path;
+  config.dataset_type = dataset_type;
+  config.aprilgrid_path = aprilgrid_path;
+  config.result_path = result_path;
+  config.cam_topics = cam_topics;
+  config.imu_cache_name = cache_dataset_name;
+  config.skip_images = skip_images;
+  config.save_yaml = (output_format == "yaml");
+  config.imu_noise = noise;
+  config.start_tab = 2;
+  // The page takes absolute paths only; the command line may be relative.
+  for (std::string *path : {&config.dataset_path, &config.aprilgrid_path,
+                            &config.result_path}) {
+    if (!path->empty()) *path = std::filesystem::absolute(*path).string();
+  }
+  std::string config_error;
+  if (!basalt::configFromJson(basalt::configToJson(config), config,
+                              config_error)) {
+    std::cerr << "ERROR: " << config_error << std::endl;
+    return 1;
+  }
+  try {
+    return basalt::runCalibAppFromCli(config, !no_browser);
   } catch (const std::exception &e) {
     std::cerr << "ERROR: " << e.what() << std::endl;
     return 1;

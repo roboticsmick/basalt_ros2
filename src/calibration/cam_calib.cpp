@@ -817,6 +817,7 @@ void CamCalib::detectAndCacheCorners() {
   try {
     CalibHelper::detectCorners(vio_dataset, april_grid, calib_corners,
                                calib_corners_rejected);
+    if (cancelRequested()) throw std::runtime_error("cancelled");
     // WHY: written beside the cache and renamed, so a write that fails
     // cannot damage or remove a cache from an earlier detection.
     std::ofstream os(tmp_path, std::ios::binary);
@@ -1469,7 +1470,16 @@ void CamCalib::loadDataset() {
   reprojected_corners.clear();
   reprojected_vignette.clear();
   solver_ready_ = false;
+  // WHY: the lock of an earlier large load stayed while a small one was
+  // loaded, and refused other large runs with nothing large in memory.
+  releaseLargeRunLock();
 
+  // Releases the one-large-run lock on every refusal below.
+  LargeRunLockGuard lock_guard;
+  if (!reserveMemoryForRun(dataset_type, dataset_path, cam_topics_,
+                           window_ || refuse_low_ram_)) {
+    return;
+  }
   basalt::DatasetIoInterfacePtr dataset_io =
       basalt::DatasetIoFactory::getDatasetIo(dataset_type, false, cam_topics_);
   if (!dataset_io) return;
@@ -1512,6 +1522,7 @@ void CamCalib::loadDataset() {
   loadCachedCorners();
 
   loadCachedInitPoses();
+  lock_guard.keep();
 
   if (window_) {
     show_frame = 0;
@@ -2062,6 +2073,7 @@ bool CamCalib::solveToConvergence(int max_iterations, bool &converged) {
   BASALT_ASSERT(max_iterations > 0);
   converged = false;
   for (int it = 0; it < max_iterations && !converged; it++) {
+    if (stoppedByCancel()) return false;
     std::map<std::string, double> stats;
     converged = optimizeWithParam(true, &stats);
     // WHY: the solver leaves the state unchanged when the cost is not
@@ -2236,6 +2248,12 @@ int CamCalib::runHeadless(int max_iterations) {
   return exit_code;
 }
 
+bool CamCalib::stoppedByCancel() const {
+  if (!cancelRequested()) return false;
+  std::cerr << "Cancelled; nothing saved" << std::endl;
+  return true;
+}
+
 int CamCalib::runStages(int max_iterations, bool &saved) {
   BASALT_ASSERT(max_iterations > 0);
   BASALT_ASSERT(!show_gui || blocking_detect_);
@@ -2276,6 +2294,7 @@ int CamCalib::runStages(int max_iterations, bool &saved) {
   }
 
   if (calib_corners.empty()) detectCorners();
+  if (stoppedByCancel()) return 1;
   if (!writeDatasetStamp(true)) return 1;
 
   size_t frames_with_corners = 0;
@@ -2306,6 +2325,7 @@ int CamCalib::runStages(int max_iterations, bool &saved) {
   }
 
   if (radtan8_terms_ == 4 && !applyRadtan8Preset()) return 1;
+  if (stoppedByCancel()) return 1;
 
   initCamPoses();
   if (calib_init_poses.empty()) {
@@ -2340,6 +2360,7 @@ int CamCalib::runStages(int max_iterations, bool &saved) {
       used_frames[c] = countUsedFrames(c);
     }
   }
+  if (stoppedByCancel()) return 1;
   if (!converged) {
     std::cerr << "WARNING: optimiser did not converge in " << max_iterations
               << " iterations; results saved anyway" << std::endl;
@@ -2354,6 +2375,7 @@ int CamCalib::runStages(int max_iterations, bool &saved) {
     }
   }
 
+  if (stoppedByCancel()) return 1;
   return saveRun(max_iterations, converged, used_frames, saved);
 }
 

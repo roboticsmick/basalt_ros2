@@ -25,6 +25,9 @@
 #include <string>
 #include <vector>
 
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <basalt/calibration/calib_yaml_io.h>
@@ -154,6 +157,21 @@ bool stepDecisionRejectsNonFinite() {
                   !PO::stepAccepted(NAN_D, 10.0) &&
                   !PO::stepAccepted(0.5, NAN_D) && !PO::stepAccepted(0.5, inf);
   return check(ok, "step_decision_rejects_non_finite");
+}
+
+// A step with a negative predicted drop and a cost that rose has a positive
+// quality; the IMU solver took one that raised the cost from 56 to 5e29.
+bool splineStepRejectsCostRise() {
+  using SO = basalt::SplineOptimization<5, double>;
+  const double inf = std::numeric_limits<double>::infinity();
+  const bool ok = SO::stepAccepted(1.0, 0.5, 10.0) &&
+                  SO::stepAccepted(0.0, 0.0, 10.0) &&
+                  !SO::stepAccepted(-1.0, 7.6e18, 10.0) &&
+                  !SO::stepAccepted(1.0, -0.1, 10.0) &&
+                  !SO::stepAccepted(1.0, NAN_D, 10.0) &&
+                  !SO::stepAccepted(NAN_D, 0.5, 10.0) &&
+                  !SO::stepAccepted(1.0, 0.5, inf);
+  return check(ok, "spline_step_rejects_cost_rise");
 }
 
 /// H-G1: the relative cost test fires only on a small, non-negative drop.
@@ -609,6 +627,215 @@ bool splineRelativeCostStop() {
   return check(ok, "spline_relative_cost_stop");
 }
 
+using KnotSpline = basalt::Se3Spline<5, double>;
+using PriorSolver = basalt::SplineOptimization<5, double>;
+
+/// Prior cost, and its gradient in b, for a spline.
+double knotPriorCost(const KnotSpline &spline, Eigen::VectorXd *b) {
+  basalt::SparseHashAccumulator<double> accum;
+  const int size = PriorSolver::POSE_SIZE * static_cast<int>(spline.numKnots());
+  accum.reset(size);
+  const double cost = basalt::addKnotRotationPrior(
+      spline, PriorSolver::POSE_SIZE, PriorSolver::ROT_OFFSET, &accum);
+  if (b != nullptr) *b = accum.getB();
+  return cost;
+}
+
+/// A spline of knots turned by the given rotation vectors about one axis.
+KnotSpline makeKnotSpline(const std::vector<Eigen::Vector3d> &rotations) {
+  KnotSpline spline(10000000);
+  spline.setKnots(Sophus::SE3d(), static_cast<int>(rotations.size()));
+  for (size_t i = 0; i < rotations.size(); i++) {
+    spline.getKnotSO3(i) = Sophus::SO3d::exp(rotations[i]);
+  }
+  return spline;
+}
+
+// Knots that all agree have no rotation between them, so the prior must cost
+// nothing and push nothing. A prior that pulled on a still trajectory would
+// bias every calibration.
+bool knotPriorIsZeroForEqualKnots() {
+  const KnotSpline spline = makeKnotSpline(std::vector<Eigen::Vector3d>(
+      8, Eigen::Vector3d(0.3, -0.2, 0.5)));
+  Eigen::VectorXd b;
+  const double cost = knotPriorCost(spline, &b);
+  const bool ok = std::abs(cost) < 1e-24 && b.size() == 48 && b.isZero(1e-9);
+  return check(ok, "knot_prior_is_zero_for_equal_knots");
+}
+
+// The gradient b must be the derivative of the cost under the left increments
+// the solver applies: d cost / d delta = 2 b. A wrong Jacobian makes the step
+// climb the cost, and every step is rejected.
+bool knotPriorGradientMatchesCost() {
+  const KnotSpline spline = makeKnotSpline(
+      {{0.1, 0.0, 0.0}, {0.5, 0.3, -0.2}, {0.9, 0.4, 0.1}, {1.4, 0.2, 0.3},
+       {1.8, -0.3, 0.2}, {2.1, -0.5, 0.0}});
+  Eigen::VectorXd b;
+  const double cost = knotPriorCost(spline, &b);
+  constexpr double EPS = 1e-6;
+  bool ok = cost > 0 && b.allFinite();
+  double worst = 0;
+  for (size_t k = 0; ok && k < spline.numKnots(); k++) {
+    for (int axis = 0; axis < 3; axis++) {
+      Eigen::Matrix<double, 6, 1> inc = Eigen::Matrix<double, 6, 1>::Zero();
+      inc[PriorSolver::ROT_OFFSET + axis] = EPS;
+      KnotSpline plus = spline;
+      KnotSpline minus = spline;
+      plus.applyInc(static_cast<int>(k), inc);
+      minus.applyInc(static_cast<int>(k), -inc);
+      const double slope =
+          (knotPriorCost(plus, nullptr) - knotPriorCost(minus, nullptr)) /
+          (2 * EPS);
+      const double analytic =
+          2 * b[PriorSolver::POSE_SIZE * static_cast<int>(k) +
+                PriorSolver::ROT_OFFSET + axis];
+      const double err = std::abs(slope - analytic) /
+                         std::max(1.0, std::max(std::abs(slope), std::abs(analytic)));
+      worst = std::max(worst, err);
+      ok = ok && err < 1e-5;
+    }
+  }
+  if (!ok) std::cout << "  worst relative gradient error " << worst << std::endl;
+  return check(ok, "knot_prior_gradient_matches_cost");
+}
+
+// The Hessian blocks must be w J^T J with J the derivative of the residual
+// r = log(R_{i+1} R_i^T) under the left increments the solver applies. The
+// gradient test cannot see this: for either inverse SO(3) Jacobian J^T r = r,
+// so a left/right swap, a wrong coefficient, a transposed cross block or a
+// block in the upper triangle passes it. J is taken here by central
+// differences of r itself, since differencing b adds a second-order term when
+// r != 0.
+bool knotPriorHessianMatchesResidualJacobian() {
+  const KnotSpline spline = makeKnotSpline(
+      {{0.1, 0.0, 0.0}, {0.9, 0.5, -0.2}, {0.4, 1.2, 0.1}, {1.0, 0.7, 0.9},
+       {0.2, -0.6, 1.1}});
+  constexpr double EPS = 1e-6;
+  constexpr double TOL = 1e-6;  // a left/right swap is off by order 1
+  const int pose_size = PriorSolver::POSE_SIZE;
+  const int rot = PriorSolver::ROT_OFFSET;
+  const double dt_s = static_cast<double>(spline.getDtNs()) * 1e-9;
+  const double w = 1.0 / (basalt::KNOT_RATE_PRIOR_STD *
+                          basalt::KNOT_RATE_PRIOR_STD * dt_s * dt_s);
+
+  basalt::DenseAccumulator<double> accum;
+  accum.reset(pose_size * static_cast<int>(spline.numKnots()));
+  basalt::addKnotRotationPrior(spline, pose_size, rot, &accum);
+  const Eigen::MatrixXd &H = accum.getH();
+
+  auto residual = [](const KnotSpline &s, int i) {
+    return (s.getKnotSO3(i + 1) * s.getKnotSO3(i).inverse()).log().eval();
+  };
+  // d r_i / d (left increment of knot k), by central differences.
+  auto jacobian = [&](int i, int k) {
+    Eigen::Matrix3d J;
+    for (int axis = 0; axis < 3; axis++) {
+      Eigen::Matrix<double, 6, 1> inc = Eigen::Matrix<double, 6, 1>::Zero();
+      inc[rot + axis] = EPS;
+      KnotSpline plus = spline;
+      KnotSpline minus = spline;
+      plus.applyInc(k, inc);
+      minus.applyInc(k, -inc);
+      J.col(axis) = (residual(plus, i) - residual(minus, i)) / (2 * EPS);
+    }
+    return J;
+  };
+
+  bool ok = H.allFinite();
+  double worst = 0;
+  double max_rel = 0;
+  auto compare = [&](const Eigen::Matrix3d &expected, int row, int col) {
+    const Eigen::Matrix3d got = H.block<3, 3>(row, col);
+    worst = std::max(worst, (got - expected).cwiseAbs().maxCoeff());
+    ok = ok && (got - expected).cwiseAbs().maxCoeff() <
+                   TOL * std::max(1.0, expected.cwiseAbs().maxCoeff());
+  };
+  for (int i = 0; i + 1 < static_cast<int>(spline.numKnots()); i++) {
+    max_rel = std::max(max_rel, residual(spline, i).norm());
+    const Eigen::Matrix3d J_this = jacobian(i, i);
+    const Eigen::Matrix3d J_next = jacobian(i, i + 1);
+    const int idx_this = pose_size * i + rot;
+    const int idx_next = idx_this + pose_size;
+    // Diagonal blocks add up over the pairs sharing a knot, so compare the
+    // cross block and the upper triangle per pair, and the diagonal in total
+    // below.
+    compare(w * J_next.transpose() * J_this, idx_next, idx_this);
+    ok = ok && H.block<3, 3>(idx_this, idx_next).isZero(0.0);
+  }
+  // Diagonal: knot k collects J_this of pair k and J_next of pair k-1.
+  for (int k = 0; k < static_cast<int>(spline.numKnots()); k++) {
+    Eigen::Matrix3d expected = Eigen::Matrix3d::Zero();
+    if (k + 1 < static_cast<int>(spline.numKnots())) {
+      const Eigen::Matrix3d J = jacobian(k, k);
+      expected += w * J.transpose() * J;
+    }
+    if (k > 0) {
+      const Eigen::Matrix3d J = jacobian(k - 1, k);
+      expected += w * J.transpose() * J;
+    }
+    compare(expected, pose_size * k + rot, pose_size * k + rot);
+  }
+  ok = ok && max_rel > 0.5;  // the test must reach large relative rotations
+  if (!ok) {
+    std::cout << "  worst Hessian block error " << worst
+              << ", largest relative rotation " << max_rel << std::endl;
+  }
+  return check(ok, "knot_prior_hessian_matches_residual_jacobian");
+}
+
+// Regression for the tail runaway: the last knots the data reach were held by
+// one gyro sample early (u = 0.2) in its knot interval, growing to pi. With no
+// prior the solve fits that sample exactly by turning the free tail knots, here to
+// 3.13 rad between neighbours, one step from the SO(3) log wrapping at pi. The
+// prior keeps them near 0.03 rad. Covers the runaway itself on a small case;
+// the later rejection stall at max_lambda needs a real bag and is not
+// reproduced here.
+bool knotTailStaysPhysical() {
+  constexpr int64_t MS = 1000000;
+  constexpr int MAX_CALLS = 30;
+  constexpr double RATE = 2.0;  // rad/s about x, 0.3 of it about y at the tail
+  constexpr double MAX_NEIGHBOUR_RAD = 0.5;
+  PriorSolver opt(10 * MS);
+  opt.resetCalib(1, {"pinhole"});
+  for (int t = 0; t <= 400; t += 20) {
+    opt.addPoseMeasurement(
+        t * MS, Sophus::SE3d(Sophus::SO3d::exp(Eigen::Vector3d(RATE * t * 1e-3, 0, 0)),
+                             Eigen::Vector3d::Zero()));
+  }
+  for (int t = 0; t <= 400; t += 5) {
+    opt.addGyroMeasurement(t * MS, Eigen::Vector3d(RATE, 0, 0));
+  }
+  // Interval 50 starts at 500 ms; this sample sits 2 ms into it, 100 ms past
+  // the last pose.
+  opt.addGyroMeasurement(502 * MS, Eigen::Vector3d(RATE, 0.3 * RATE, 0));
+  opt.init();
+
+  double error = 0;
+  double reproj = 0;
+  int num_points = 0;
+  int calls = 0;
+  bool converged = false;
+  while (!converged && calls < MAX_CALLS) {
+    converged = opt.optimize(false, true, false, false, false, false, 1.0, 1e-8,
+                             error, num_points, reproj, false);
+    calls++;
+  }
+  double worst = 0;
+  const auto &spline = opt.getSpline();
+  for (size_t i = 0; i + 1 < spline.numKnots(); i++) {
+    const double angle =
+        (spline.getKnotSO3(i + 1) * spline.getKnotSO3(i).inverse()).log().norm();
+    worst = std::max(worst, angle);
+  }
+  const bool ok = converged && std::isfinite(error) && worst < MAX_NEIGHBOUR_RAD;
+  if (!ok) {
+    std::cout << "  converged " << converged << " after " << calls
+              << " calls, largest neighbour angle " << worst << " rad"
+              << std::endl;
+  }
+  return check(ok, "knot_tail_stays_physical");
+}
+
 /// Feeds a rule steps that each move the offset and the second camera, and
 /// lower the cost by a fraction of its first value.
 /// @return the step that settled it, or 0 when none of them did.
@@ -676,6 +903,110 @@ bool largeImageRule() {
                   CalibHelper::detectDownscale(16, 8000) == 2 &&
                   CalibHelper::detectDownscale(8001, 16) == 3;
   return check(ok, "large_image_rule");
+}
+
+/// The RAM estimate covers the measured peaks and leaves small sets unlocked.
+bool runMemoryCoversMeasuredPeaks() {
+  constexpr uint64_t OAK_PX = 1280ULL * 800ULL;
+  basalt::ImageMemoryEstimate air02;  // stereo_imu_air_02, 3980 bgr8 frames
+  air02.known = true;
+  air02.stored_bytes = 3980 * OAK_PX;
+  air02.largest_frame_pixels = OAK_PX;
+  basalt::ImageMemoryEstimate gate;  // small gate bag, 387 bgr8 frames
+  gate.known = true;
+  gate.stored_bytes = 387 * OAK_PX;
+  gate.largest_frame_pixels = OAK_PX;
+  basalt::ImageMemoryEstimate gopro_ds2;  // 152 stills, read from disk
+  gopro_ds2.known = true;
+  gopro_ds2.largest_frame_pixels = 2784ULL * 2436ULL;
+  const bool ok = basalt::runMemoryBytes(air02, 8) >= 5141140ULL * 1024ULL &&
+                  basalt::runMemoryBytes(gate, 8) >= 399536ULL * 1024ULL &&
+                  basalt::runMemoryBytes(gate, 8) < 2000000000ULL &&
+                  basalt::runMemoryBytes(gopro_ds2, 4) >= 2690000000ULL &&
+                  basalt::runMemoryBytes(gopro_ds2, 8) > 2000000000ULL &&
+                  basalt::detectionThreads() >= 1;
+  return check(ok, "run_memory_covers_measured_peaks");
+}
+
+/// Free RAM is checked before the lock; unknown sizes take the lock; huge
+/// estimates saturate instead of wrapping to a small number.
+bool ramDecisions() {
+  constexpr uint64_t GB = 1000000000ULL;
+  const uint64_t large = 2 * GB;
+  const basalt::RamDecision small = basalt::decideRam(1 * GB, 10 * GB, large, true);
+  const basalt::RamDecision big = basalt::decideRam(5 * GB, 10 * GB, large, true);
+  const basalt::RamDecision unknown = basalt::decideRam(0, 10 * GB, large, true);
+  const basalt::RamDecision refused = basalt::decideRam(12 * GB, 10 * GB, large, true);
+  const basalt::RamDecision warned = basalt::decideRam(12 * GB, 10 * GB, large, false);
+  const basalt::RamDecision no_meminfo = basalt::decideRam(12 * GB, 0, large, true);
+  basalt::ImageMemoryEstimate huge;
+  huge.known = true;
+  huge.stored_bytes = UINT64_MAX - 5;
+  huge.largest_frame_pixels = UINT64_MAX / 3;
+  const bool ok =
+      !small.lock && !small.refuse && !small.warn && big.lock && !big.refuse &&
+      unknown.lock && !unknown.refuse && refused.refuse && !refused.lock &&
+      warned.warn && warned.lock && !warned.refuse && no_meminfo.lock &&
+      !no_meminfo.refuse && basalt::runMemoryBytes(huge, 8) == UINT64_MAX &&
+      basalt::saturatingMul(UINT64_MAX / 2, 3) == UINT64_MAX &&
+      basalt::saturatingAdd(UINT64_MAX, 1) == UINT64_MAX &&
+      basalt::saturatingMul(0, UINT64_MAX) == 0;
+  return check(ok, "ram_decisions");
+}
+
+/// True when a second open file can take the flock on path.
+bool lockIsFree(const std::string &path) {
+  const int fd = open(path.c_str(), O_RDWR);
+  if (fd < 0) return false;
+  const bool free = flock(fd, LOCK_EX | LOCK_NB) == 0;
+  close(fd);
+  return free;
+}
+
+/// A refused load drops the lock; a kept load holds it until released.
+bool largeRunLockIsReleased() {
+  const std::string dir = std::filesystem::temp_directory_path().string() +
+                          "/basalt_selftest_lock_" + std::to_string(getpid());
+  std::filesystem::create_directories(dir);
+  std::filesystem::permissions(dir, std::filesystem::perms::owner_all,
+                               std::filesystem::perm_options::replace);
+  const char *old_runtime = std::getenv("XDG_RUNTIME_DIR");
+  const std::string saved_runtime = old_runtime ? old_runtime : "";
+  setenv("BASALT_CALIB_LOCK_DIR", dir.c_str(), 1);
+  setenv("BASALT_CALIB_LARGE_RUN_BYTES", "1", 1);
+  const std::string path = dir + "/basalt_calib.lock";
+  bool ok = basalt::largeRunLockPath() == path;
+  {
+    basalt::LargeRunLockGuard guard;  // refused load: not kept
+    // An unknown type gives an unknown size, which takes the lock.
+    ok = ok && basalt::reserveMemoryForRun("kitti", "/nonexistent", {}, true);
+    ok = ok && !lockIsFree(path);
+  }
+  ok = ok && lockIsFree(path);
+  {
+    basalt::LargeRunLockGuard guard;
+    ok = ok && basalt::reserveMemoryForRun("kitti", "/nonexistent", {}, true);
+    guard.keep();
+  }
+  ok = ok && !lockIsFree(path);
+  basalt::releaseLargeRunLock();
+  ok = ok && lockIsFree(path);
+  // A lock file other users can write is refused, and nothing is held.
+  ok = ok && chmod(path.c_str(), 0644) == 0;
+  ok = ok && !basalt::reserveMemoryForRun("kitti", "/nonexistent", {}, true);
+  ok = ok && lockIsFree(path);
+  unsetenv("BASALT_CALIB_LOCK_DIR");
+  unsetenv("BASALT_CALIB_LARGE_RUN_BYTES");
+  // Without the override the path never comes from XDG_RUNTIME_DIR.
+  setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+  ok = ok && basalt::largeRunLockPath().rfind(dir, 0) != 0;
+  if (old_runtime) {
+    setenv("XDG_RUNTIME_DIR", saved_runtime.c_str(), 1);
+  } else {
+    unsetenv("XDG_RUNTIME_DIR");
+  }
+  std::filesystem::remove_all(dir);
+  return check(ok, "large_run_lock_is_released");
 }
 
 /// A folder of this process under the temporary folder, removed at the end.
@@ -1587,6 +1918,7 @@ int main() {
   if (!ransacSurvivesNonFiniteCorners()) return 1;
   if (!solverRejectsNanCost()) return 1;
   if (!stepDecisionRejectsNonFinite()) return 1;
+  if (!splineStepRejectsCostRise()) return 1;
   if (!costDropDecision()) return 1;
   if (!fixedIntrinsicsStayFixed()) return 1;
   if (!fourTermSolveFindsFourTerms()) return 1;
@@ -1600,6 +1932,10 @@ int main() {
   if (!splineKnotsFollowPoses()) return 1;
   if (!splineKnotsAcrossPoses()) return 1;
   if (!splineRelativeCostStop()) return 1;
+  if (!knotPriorIsZeroForEqualKnots()) return 1;
+  if (!knotPriorGradientMatchesCost()) return 1;
+  if (!knotPriorHessianMatchesResidualJacobian()) return 1;
+  if (!knotTailStaysPhysical()) return 1;
   if (!settledAnswerRule()) return 1;
   if (!largeImageRule()) return 1;
   if (!replacedFilesAreWholeOrOld()) return 1;
@@ -1622,5 +1958,8 @@ int main() {
   if (!yamlAndJsonLoadTheSame()) return 1;
   if (!yamlReaderLimits()) return 1;
   if (!bagImagesKeepTheirPixels()) return 1;
+  if (!runMemoryCoversMeasuredPeaks()) return 1;
+  if (!ramDecisions()) return 1;
+  if (!largeRunLockIsReleased()) return 1;
   return 0;
 }

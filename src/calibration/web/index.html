@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ORCA Calibration</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="static/vendor/uPlot.min.css">
+<link rel="stylesheet" href="static/app.css">
+</head>
+<body>
+<header>
+  <h1>ORCA Calibration</h1>
+  <nav id="nav">
+    <button id="tab-cam" data-tab="cam">1 Cameras <small id="tab-cam-state"></small></button>
+    <button id="tab-imu" data-tab="imu">2 Camera + IMU <small id="tab-imu-state"></small></button>
+  </nav>
+  <div class="status" id="status"><span id="status-text" class="s-off">NOT RUN</span><span id="status-path" class="path cut"></span></div>
+  <button id="tab-open" class="headbtn" data-tab="open">Open recording</button>
+</header>
+
+<main id="view-open" hidden>
+  <section class="panel pick">
+    <h3>Recent</h3>
+    <div id="recent"></div>
+    <h3>Folder</h3>
+    <div class="row folder"><input type="text" id="f-folder" class="grow" readonly aria-label="Folder"><button id="b-dataset">Browse...</button></div>
+    <div id="folder-list"></div>
+  </section>
+  <section class="panel setup">
+    <div class="form">
+      <h2 id="f-name" class="cut">No recording chosen</h2>
+      <div id="f-recinfo" class="dim recinfo">Choose one on the left, or Browse.</div>
+      <div class="line"><span class="k">Cameras</span><div class="stack" id="f-topics"></div></div>
+      <div class="line"><span class="k">IMU</span><div class="topic imu" id="f-imu"></div></div>
+      <div class="line"><span class="k">Lens</span><div class="row">
+        <select id="f-lens" class="grow lens" aria-label="Lens model"><option>pinhole-radtan8</option><option>pinhole</option><option>kb4</option><option>ds</option><option>eucm</option><option>ucm</option></select>
+        <select id="f-terms" aria-label="Distortion terms" title="pinhole-radtan8 distortion terms"><option value="8">8 terms</option><option value="4">4 terms</option></select></div></div>
+      <div class="line"><span class="k">Grid</span><div class="stack">
+        <div class="row"><span id="f-grid" class="grow cut gridpath"></span><button id="b-grid">Browse...</button><b id="f-tag" class="num tag"></b></div>
+        <span id="f-gridinfo" class="note"></span>
+        <label><input type="checkbox" id="f-gridok"><span id="f-gridok-text">This is the board I filmed</span></label></div></div>
+      <div class="line" id="line-noise"><span class="k">IMU noise</span><div class="stack"><div class="noise">
+        <label>Gyro<input type="number" step="any" id="n1"></label>
+        <label>Accel<input type="number" step="any" id="n0"></label>
+        <label>Gyro bias<input type="number" step="any" id="n3"></label>
+        <label>Accel bias<input type="number" step="any" id="n2"></label></div>
+        <span class="note">BNO086 values by default. Change them for another IMU.</span></div></div>
+      <div class="line"><span class="k">Save to</span><div class="stack">
+        <div class="row"><input type="text" id="f-result" class="grow" aria-label="Result folder"><button id="b-result">Browse...</button></div>
+        <span id="f-resultnote" class="note"></span>
+        <label><input type="checkbox" id="f-yaml"><span>Also write calibration.yaml</span></label></div></div>
+      <div class="line"><span class="k">RAM</span><span id="f-ram" class="ram">-</span></div>
+    </div>
+    <div class="go"><div class="grow">
+        <label id="l-continue"><input type="checkbox" id="f-continue"><span>Continue to the IMU step</span></label>
+        <span id="go-note" class="note"></span></div>
+      <button id="b-open">OPEN</button><button id="b-runall" class="main">RUN ALL</button></div>
+  </section>
+</main>
+
+<main id="view-step" hidden>
+  <aside class="panel side">
+    <div><h3 id="side-title">Recording</h3><div id="side-rec" class="cut"></div><div id="side-recinfo" class="dim"></div></div>
+    <div class="row"><button id="b-run" class="main grow">RUN ALL</button><button id="b-cancel" disabled>Cancel</button></div>
+    <ul class="steps" id="steps"></ul>
+    <div id="side-note" class="note"></div>
+    <button id="b-save" class="main" hidden>SAVE</button>
+    <details id="d-options"><summary>Options</summary>
+      <div id="opt-cam">
+        <label class="field"><span>Drop corners above, px</span><input type="number" step="any" min="0" id="o-reject" placeholder="off"></label>
+        <label class="field"><span>Hold out every Nth frame</span><input type="number" step="1" min="0" id="o-holdout" placeholder="off"></label>
+        <label class="field"><span>Lens terms</span><select id="o-terms"><option value="4">4</option><option value="8">8</option></select></label>
+      </div>
+      <div id="opt-imu">
+        <label class="off"><input type="checkbox" checked disabled><span>Solve the camera-IMU time offset</span></label>
+        <label class="off"><input type="checkbox" disabled><span>Solve IMU scale</span></label>
+        <label class="off"><input type="checkbox" disabled><span>Solve the lens again</span></label>
+        <div class="note">RUN IMU STEP solves the time offset in its second pass and keeps the camera step's lens.</div>
+      </div>
+      <div>
+        <label class="field off"><span>Robust limit, px</span><input type="text" value="4.0" disabled></label>
+        <label class="field off"><span>Stop below</span><input type="text" value="1e-8" disabled></label>
+        <div class="note">RUN ALL uses the standard robust limit and stop value.</div>
+      </div>
+    </details>
+    <details id="d-noise"><summary>IMU noise</summary><div>
+      <label class="field"><span>Gyro</span><input type="number" step="any" id="s1"></label>
+      <label class="field"><span>Accel</span><input type="number" step="any" id="s0"></label>
+      <label class="field"><span>Gyro bias</span><input type="number" step="any" id="s3"></label>
+      <label class="field"><span>Accel bias</span><input type="number" step="any" id="s2"></label></div></details>
+    <details id="d-view" open><summary>View</summary><div>
+      <label class="off"><input type="checkbox" checked disabled><span>Corners</span></label>
+      <label class="off"><input type="checkbox" checked disabled><span>Where the solve puts them</span></label>
+      <label class="off"><input type="checkbox" checked disabled><span>Rejected corners</span></label>
+      <label class="off"><input type="checkbox" disabled><span>First guess</span></label>
+      <label class="off"><input type="checkbox" disabled><span>Corner numbers</span></label>
+      <div class="note">For the image view, which is not built yet.</div></div></details>
+  </aside>
+  <section class="work">
+    <div id="banner" class="banner" hidden><div class="grow"><b id="banner-title"></b><span id="banner-text" class="why"></span></div></div>
+    <div class="images" id="images"></div>
+    <div class="panel scrub"><span id="scrub-label">Frame</span><button disabled aria-label="Previous frame">&lt;</button><input type="range" id="frame" min="0" max="0" value="0" disabled aria-label="Frame"><button disabled aria-label="Next frame">&gt;</button>
+      <span class="num" id="frameno">-</span><span class="note">Not built yet</span></div>
+    <div class="lower">
+      <div class="panel plotbox">
+        <div class="plottabs" id="plottabs"></div>
+        <div class="plot" id="plot"><div class="empty" id="plot-empty">No data yet</div></div>
+      </div>
+      <div class="panel results" id="results-box"><table><thead><tr><th>RESULT</th><th>value</th><th>target</th><th></th></tr></thead><tbody id="results"></tbody></table></div>
+    </div>
+  </section>
+</main>
+
+<div class="logbar" id="logbar"><span id="lastline" class="cut dim"></span><button id="b-log">Show log</button></div>
+<pre class="log" id="log" hidden></pre>
+
+<div class="dlg" id="dlg" hidden>
+  <div class="panel">
+    <div class="top"><b id="dlg-title">Choose</b><div class="crumbs" id="crumbs"></div></div>
+    <div class="mid"><div class="places" id="dlg-places"></div><div class="files" id="files"></div></div>
+    <div class="foot"><div class="row"><input type="text" id="dlg-path" class="grow" aria-label="path"><button id="dlg-new" hidden>New folder</button></div>
+      <div class="row"><span id="dlg-note" class="grow note"></span><button id="dlg-cancel">Cancel</button><button id="dlg-ok" class="main">Choose</button></div></div>
+  </div>
+</div>
+
+<div class="lost" id="lost" hidden><div class="panel"><b class="s-err">The calibration program has stopped or cannot be reached.</b>
+  <span class="note">Finished steps are already saved on disk. Start it again from the terminal; the last lines it printed:</span><pre id="lost-log"></pre></div></div>
+
+<script src="static/vendor/uPlot.iife.min.js"></script>
+<script src="static/app.js"></script>
+</body>
+</html>

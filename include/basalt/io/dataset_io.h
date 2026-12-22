@@ -36,6 +36,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <fstream>
 #include <iomanip>
 #include <memory>
@@ -156,8 +157,44 @@ class DatasetIoInterface {
 
 typedef std::shared_ptr<DatasetIoInterface> DatasetIoInterfacePtr;
 
+/// @brief RAM the images of a recording take in a reader, found before they
+/// are read.
+struct ImageMemoryEstimate {
+  bool known = false;                 ///< false when the reader cannot tell
+  uint64_t stored_bytes = 0;          ///< images kept for the whole run
+  uint64_t largest_frame_pixels = 0;  ///< pixels of the largest image
+  uint64_t frames = 0;                ///< images of every camera
+};
+
+/// @brief a + b, or the largest uint64_t when that overflows.
+inline uint64_t saturatingAdd(uint64_t a, uint64_t b) {
+  return (a > UINT64_MAX - b) ? UINT64_MAX : a + b;
+}
+
+/// @brief a * b, or the largest uint64_t when that overflows.
+inline uint64_t saturatingMul(uint64_t a, uint64_t b) {
+  if (a == 0 || b == 0) return 0;
+  return (a > UINT64_MAX / b) ? UINT64_MAX : a * b;
+}
+
+/// Pixels above this in one image make an estimate unknown: 1 Gpx is past any
+/// camera here, so such a header is damaged.
+inline constexpr uint64_t MAX_ESTIMATE_FRAME_PIXELS = 1ULL << 30;
+
 class DatasetIoFactory {
  public:
+  /// @brief Estimate the image memory of a recording without reading its
+  /// images: a ROS 2 bag from its message counts and one image per topic, a
+  /// EuRoC folder from its file lists and first frame.
+  /// @param dataset_type as for getDatasetIo.
+  /// @param path the recording.
+  /// @param cam_topics rosbag2 only, as for getDatasetIo.
+  /// @return known is false for other types and for a recording that cannot
+  /// be read; the read itself then reports why.
+  [[nodiscard]] static ImageMemoryEstimate estimateImageMemory(
+      const std::string &dataset_type, const std::string &path,
+      const std::vector<std::string> &cam_topics = {});
+
   /// @brief Create the reader for a dataset type.
   /// @param dataset_type euroc, bag, bag2 (also rosbag2, mcap, db3), uzh or
   /// kitti; an unknown type aborts when cam_topics is empty.

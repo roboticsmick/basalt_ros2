@@ -43,12 +43,22 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <tbb/parallel_for.h>
 #include <tbb/global_control.h>
+#include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
+#include <cstring>
+#include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <thread>
 #include <unordered_set>
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <opengv/absolute_pose/CentralAbsoluteAdapter.hpp>
 #include <opengv/absolute_pose/methods.hpp>
@@ -320,7 +330,7 @@ void CalibHelper::detectCorners(const VioDatasetPtr &vio_data,
   calib_corners_rejected.clear();
 
   // Limit TBB to use half the available cores to prevent system overload
-  unsigned int num_threads = std::max(1u, std::thread::hardware_concurrency() / 2);
+  const unsigned int num_threads = detectionThreads();
   tbb::global_control gc(tbb::global_control::max_allowed_parallelism, num_threads);
   std::cout << "Detecting corners using " << num_threads << " threads..." << std::endl;
 
@@ -347,6 +357,8 @@ void CalibHelper::detectCorners(const VioDatasetPtr &vio_data,
         ApriltagDetector ad(numTags);
 
         for (size_t j = r.begin(); j != r.end(); ++j) {
+          // The caller sees cancelRequested and keeps none of the corners.
+          if (cancelRequested()) break;
           int64_t timestamp_ns = vio_data->get_image_timestamps()[j];
           const std::vector<ImageData> &img_vec =
               vio_data->get_image_data(timestamp_ns);
@@ -1228,6 +1240,277 @@ bool resultFolderIsWritable(const std::string &result_folder) {
                      [&result_folder](const std::string &name) {
                        return canReplace(result_folder, name);
                      });
+}
+
+unsigned detectionThreads() {
+  return std::max(1u, std::thread::hardware_concurrency() / 2);
+}
+
+uint64_t runMemoryBytes(const ImageMemoryEstimate& images,
+                        unsigned detect_threads) {
+  // WHY: fitted to measured peaks so the acceptance runs are not refused.
+  // stereo_imu_air_02 (4.08 GB of grey images stored, 1.02 MP, 8 threads)
+  // peaked at 5141140 kB; the GoPro set at downscale 2 (6.78 MP, nothing
+  // stored, 4 threads) at 2.69 GB. The detector, not the stored images, is
+  // what took a full-size GoPro run to about 15 GB on 8 threads. It is charged
+  // even when cached corners mean no detection, so a full-size GoPro run is
+  // estimated at 22.24 GB: a refused window run can still be run with
+  // --no-gui, which only warns.
+  constexpr uint64_t DETECT_BYTES_PER_PIXEL = 100;
+  constexpr uint64_t FIXED_BYTES = 512ULL << 20;
+  BASALT_ASSERT(detect_threads >= 1);
+  const uint64_t detect = saturatingMul(
+      saturatingMul(detect_threads, images.largest_frame_pixels),
+      DETECT_BYTES_PER_PIXEL);
+  return saturatingAdd(saturatingAdd(images.stored_bytes, detect),
+                       FIXED_BYTES);
+}
+
+uint64_t largeRunBytes() {
+  constexpr uint64_t DEFAULT_BYTES = 2000000000ULL;
+  const char* text = std::getenv("BASALT_CALIB_LARGE_RUN_BYTES");
+  if (text == nullptr || *text == '\0') return DEFAULT_BYTES;
+  char* end = nullptr;
+  errno = 0;
+  // WHY: strtoull reads "-1" as the largest number, which turned the lock off.
+  const bool digit_first = std::isdigit(static_cast<unsigned char>(*text));
+  const unsigned long long value = std::strtoull(text, &end, 10);
+  if (!digit_first || errno != 0 || end == text || *end != '\0') {
+    std::cerr << "WARNING: BASALT_CALIB_LARGE_RUN_BYTES='" << text
+              << "' is not a whole number; using " << DEFAULT_BYTES
+              << std::endl;
+    return DEFAULT_BYTES;
+  }
+  return value;
+}
+
+uint64_t availableRamBytes() {
+  std::ifstream meminfo("/proc/meminfo");
+  std::string key;
+  uint64_t kib = 0;
+  std::string unit;
+  // /proc/meminfo has a few dozen lines; the bound stops a malformed file.
+  for (int line = 0; line < 200 && (meminfo >> key >> kib); ++line) {
+    std::getline(meminfo, unit);
+    if (key == "MemAvailable:") return saturatingMul(kib, 1024);
+  }
+  return 0;
+}
+
+std::string largeRunLockPath() {
+  const uid_t uid = getuid();
+  const char* dir = std::getenv("BASALT_CALIB_LOCK_DIR");
+  if (dir != nullptr && *dir != '\0') {
+    // A test override; takeLargeRunLock checks the folder is private.
+    return std::string(dir) + "/basalt_calib.lock";
+  }
+  // WHY: the path came from XDG_RUNTIME_DIR, so two shells with different
+  // values took different locks and ran two large calibrations at once.
+  const std::string runtime = "/run/user/" + std::to_string(uid);
+  struct stat st {};
+  if (lstat(runtime.c_str(), &st) == 0 && S_ISDIR(st.st_mode) &&
+      st.st_uid == uid && (st.st_mode & 07777) == 0700) {
+    return runtime + "/basalt_calib.lock";
+  }
+  return "/tmp/basalt_calib-" + std::to_string(uid) + ".lock";
+}
+
+RamDecision decideRam(uint64_t needed, uint64_t available,
+                      uint64_t large_bytes, bool refuse_low_ram) {
+  RamDecision decision;
+  const bool too_big = needed != 0 && available != 0 && needed > available;
+  decision.refuse = too_big && refuse_low_ram;
+  decision.warn = too_big && !refuse_low_ram;
+  decision.lock = !decision.refuse && (needed == 0 || needed > large_bytes);
+  BASALT_ASSERT(!(decision.refuse && decision.warn));
+  return decision;
+}
+
+namespace {
+
+/// @brief Bytes as gigabytes with one decimal, e.g. "5.4".
+// WHY: setting std::fixed on std::cout stayed in force for the rest of the
+// program and changed later output that scripts read ("freq: 10" became
+// "freq: 10.0").
+std::string gigabytes(uint64_t bytes) {
+  std::ostringstream text;
+  text << std::fixed << std::setprecision(1) << static_cast<double>(bytes) / 1e9;
+  return text.str();
+}
+
+// DEVIATION P10-6: one lock per process, shared by both calibrators and the
+// app, so its descriptor lives at file scope behind a mutex.
+std::mutex lock_mutex;
+int lock_fd = -1;
+
+/// @brief Why the open lock file must not be used, or "" when it is fine.
+/// WHY: O_NOFOLLOW refuses a symlink, but a FIFO, hard link or another
+/// user's file at the path was used as is.
+std::string lockFileProblem(int fd) {
+  struct stat st {};
+  if (fstat(fd, &st) != 0) return std::strerror(errno);
+  if (!S_ISREG(st.st_mode)) return "it is not a regular file";
+  if (st.st_uid != getuid()) return "it belongs to another user";
+  if (st.st_nlink != 1) return "it has more than one name (hard link)";
+  if ((st.st_mode & 077) != 0) return "other users can read or write it";
+  return "";
+}
+
+/// @brief The process id written in the lock file, or "" when it is not
+/// only digits.
+std::string lockHolderPid(int fd) {
+  std::array<char, 32> pid{};
+  const ssize_t got = pread(fd, pid.data(), pid.size() - 1, 0);
+  if (got <= 0) return "";
+  const std::string text(pid.data(), static_cast<size_t>(got));
+  const bool digits = std::all_of(text.begin(), text.end(), [](char c) {
+    return std::isdigit(static_cast<unsigned char>(c)) != 0;
+  });
+  return digits ? text : "";
+}
+
+/// @brief Take the lock until releaseLargeRunLock or the end of the program.
+/// @param[out] error the message when it is not taken.
+/// @return true when this program holds it, also from an earlier call.
+bool takeLargeRunLock(std::string& error) {
+  const std::lock_guard<std::mutex> guard(lock_mutex);
+  if (lock_fd >= 0) return true;
+  const std::string path = largeRunLockPath();
+  const char* override_dir = std::getenv("BASALT_CALIB_LOCK_DIR");
+  if (override_dir != nullptr && *override_dir != '\0') {
+    struct stat dst {};
+    if (lstat(override_dir, &dst) != 0 || !S_ISDIR(dst.st_mode) ||
+        dst.st_uid != getuid() || (dst.st_mode & 077) != 0) {
+      error = std::string("BASALT_CALIB_LOCK_DIR=") + override_dir +
+              " is not a folder of this user with mode 0700, so this run is "
+              "refused";
+      return false;
+    }
+  }
+  const int fd =
+      open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (fd < 0) {
+    // WHY: a run that cannot lock may be a second large run; going on could
+    // freeze the machine, so it is refused with its own message.
+    error = "the one-large-run lock file " + path + " cannot be opened (" +
+            std::strerror(errno) +
+            "), so this run is refused. Check that folder; remove the file "
+            "only when pgrep -u $USER -f basalt_calibrate finds nothing";
+    return false;
+  }
+  const std::string problem = lockFileProblem(fd);
+  if (!problem.empty()) {
+    close(fd);
+    error = "the one-large-run lock file " + path + " cannot be used: " +
+            problem + ". Remove it only when pgrep -u $USER -f basalt_calibrate "
+            "finds nothing";
+    return false;
+  }
+  if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    const int flock_errno = errno;
+    if (flock_errno == EWOULDBLOCK) {
+      const std::string pid = lockHolderPid(fd);
+      error = "another large calibration holds " + path;
+      if (!pid.empty()) error += " (process " + pid + ")";
+      error +=
+          ". Run one large calibration at a time; two at once have frozen "
+          "this machine. Wait for it to finish, or close its window";
+    } else {
+      error = "the one-large-run lock file " + path + " cannot be locked (" +
+              std::strerror(flock_errno) + "), so this run is refused";
+    }
+    close(fd);
+    return false;
+  }
+  // WHY: a lock file replaced between this open and the flock gave this run
+  // a lock on a file no other run opens. It does not cover a file deleted
+  // while another run holds it, so the messages say never to delete it while
+  // a calibration runs.
+  struct stat at_path {};
+  struct stat held {};
+  if (stat(path.c_str(), &at_path) != 0 || fstat(fd, &held) != 0 ||
+      at_path.st_dev != held.st_dev || at_path.st_ino != held.st_ino) {
+    close(fd);
+    error = "the one-large-run lock file " + path +
+            " was replaced while it was being locked, so this run is "
+            "refused. Start it again";
+    return false;
+  }
+  if (std::getenv("BASALT_CALIB_LOCK_DIR") != nullptr) {
+    std::cout << "NOTE: the one-large-run lock is " << path
+              << " (BASALT_CALIB_LOCK_DIR)" << std::endl;
+  }
+  const std::string me = std::to_string(getpid());
+  // The process id is only for the message above; failing to write it is
+  // harmless.
+  if (ftruncate(fd, 0) == 0) {
+    (void)!pwrite(fd, me.data(), me.size(), 0);
+  }
+  lock_fd = fd;
+  return true;
+}
+
+}  // namespace
+
+namespace {
+// DEVIATION P10-6: one flag per process; the app's server thread sets it and
+// the worker thread's stages read it.
+std::atomic<bool> cancel_flag{false};
+}  // namespace
+
+void requestCancel() { cancel_flag = true; }
+
+void clearCancel() { cancel_flag = false; }
+
+bool cancelRequested() { return cancel_flag; }
+
+void releaseLargeRunLock() {
+  const std::lock_guard<std::mutex> guard(lock_mutex);
+  if (lock_fd < 0) return;
+  // Closing the descriptor drops the flock.
+  close(lock_fd);
+  lock_fd = -1;
+}
+
+bool reserveMemoryForRun(const std::string& dataset_type,
+                         const std::string& path,
+                         const std::vector<std::string>& cam_topics,
+                         bool refuse_low_ram) {
+  const ImageMemoryEstimate images =
+      DatasetIoFactory::estimateImageMemory(dataset_type, path, cam_topics);
+  const uint64_t needed =
+      images.known ? runMemoryBytes(images, detectionThreads()) : 0;
+  if (images.known) {
+    std::cout << "RAM: this run needs about " << gigabytes(needed)
+              << " GB for " << images.frames << " images" << std::endl;
+  } else {
+    std::cout << "RAM: cannot estimate this recording; it is treated as a "
+                 "large run"
+              << std::endl;
+  }
+  const uint64_t available = availableRamBytes();
+  const RamDecision decision =
+      decideRam(needed, available, largeRunBytes(), refuse_low_ram);
+  if (decision.refuse) {
+    std::cerr << "ERROR: this run needs about " << gigabytes(needed)
+              << " GB of RAM and " << gigabytes(available)
+              << " GB is free. Close other programs and load again."
+              << std::endl;
+    return false;
+  }
+  std::string error;
+  if (decision.lock && !takeLargeRunLock(error)) {
+    std::cerr << "ERROR: " << error << "." << std::endl;
+    return false;
+  }
+  if (decision.warn) {
+    std::cerr << "WARNING: this run needs about " << gigabytes(needed)
+              << " GB of RAM and " << gigabytes(available)
+              << " GB is free. Close other programs, or the machine may "
+                 "freeze."
+              << std::endl;
+  }
+  return true;
 }
 
 bool cameraResultFolder(const std::string &result_folder, std::string &folder) {

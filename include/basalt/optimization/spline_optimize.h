@@ -53,6 +53,73 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 namespace basalt {
 
+/// Standard deviation of the knot angular-velocity prior, in rad/s. Hand-held
+/// calibration motion peaks at about 2 to 5 rad/s, so the prior holds only
+/// knots the measurements leave free.
+inline constexpr double KNOT_RATE_PRIOR_STD = 10.0;
+
+/// @brief Adds a weak prior on the rotation between neighbouring spline knots.
+///
+/// The residual for knots i and i+1 is \f$ r = \log(R_{i+1} R_i^T) \f$ with
+/// weight \f$ 1 / (\sigma \Delta t)^2 \f$, where \f$ \sigma \f$ is
+/// ::KNOT_RATE_PRIOR_STD and \f$ \Delta t \f$ the knot spacing: a prior on
+/// the mean angular velocity between the two knots. Knot increments are left
+/// increments, \f$ R' = \exp(\delta) R \f$, as in Se3Spline::applyInc.
+///
+/// @param[in] spline spline whose rotation knots are used.
+/// @param[in] pose_size length of one knot's block in the state vector.
+/// @param[in] rot_offset offset of the rotation inside a knot's block.
+/// @param[in,out] accum when not null, gets the prior's Hessian blocks (lower
+///   triangle only) and gradient; null to compute the cost only.
+/// @return the prior's cost, \f$ \sum r^T W r \f$, the same form as the
+///   other terms of the solver.
+template <class SplineT, class AccumT>
+double addKnotRotationPrior(const SplineT& spline, int pose_size,
+                            int rot_offset, AccumT* accum) {
+  using Scalar = typename SplineT::SO3::Scalar;
+  using Vec3 = Eigen::Matrix<Scalar, 3, 1>;
+  using Mat3 = Eigen::Matrix<Scalar, 3, 3>;
+  BASALT_ASSERT(spline.getDtNs() > 0);
+  BASALT_ASSERT(rot_offset >= 0 && rot_offset + 3 <= pose_size);
+  const Scalar dt_s = static_cast<Scalar>(spline.getDtNs()) * Scalar(1e-9);
+  const Scalar weight =
+      Scalar(1) / (Scalar(KNOT_RATE_PRIOR_STD * KNOT_RATE_PRIOR_STD) * dt_s *
+                   dt_s);
+  double cost = 0;
+  for (size_t i = 0; i + 1 < spline.numKnots(); i++) {
+    const Vec3 r =
+        (spline.getKnotSO3(i + 1) * spline.getKnotSO3(i).inverse()).log();
+    cost += weight * r.squaredNorm();
+    if (accum == nullptr) continue;
+    Mat3 J_next;
+    Mat3 J_this;
+    Sophus::leftJacobianInvSO3(r, J_next);
+    Sophus::rightJacobianInvSO3(r, J_this);
+    J_this = -J_this;
+    const int idx_this = pose_size * static_cast<int>(i) + rot_offset;
+    const int idx_next = idx_this + pose_size;
+    accum->template addH<3, 3>(idx_this, idx_this,
+                               (weight * J_this.transpose() * J_this).eval());
+    accum->template addH<3, 3>(idx_next, idx_next,
+                               (weight * J_next.transpose() * J_next).eval());
+    accum->template addH<3, 3>(idx_next, idx_this,
+                               (weight * J_next.transpose() * J_this).eval());
+    accum->template addB<3>(idx_this, (weight * J_this.transpose() * r).eval());
+    accum->template addB<3>(idx_next, (weight * J_next.transpose() * r).eval());
+  }
+  BASALT_ASSERT(std::isfinite(cost));
+  return cost;
+}
+
+/// @brief Cost of addKnotRotationPrior() alone, without Hessian or gradient.
+template <class SplineT>
+double knotRotationPriorCost(const SplineT& spline, int pose_size,
+                             int rot_offset) {
+  using Scalar = typename SplineT::SO3::Scalar;
+  return addKnotRotationPrior(spline, pose_size, rot_offset,
+                              static_cast<DenseAccumulator<Scalar>*>(nullptr));
+}
+
 template <int N, typename Scalar>
 class SplineOptimization {
  public:
@@ -451,8 +518,10 @@ class SplineOptimization {
 
   /// @brief One Levenberg-Marquardt step.
   ///
-  /// When the cost is not finite, error is returned as it is and nothing is
-  /// changed. The same, with error NaN, when corners are asked for and none
+  /// The cost in error includes the knot rate prior (addKnotRotationPrior()),
+  /// so it is not comparable with a cost from a build without the prior;
+  /// compare reprojection_error instead. When the cost is not finite, error is
+  /// returned as it is and nothing is changed. The same, with error NaN, when corners are asked for and none
   /// is used.
   /// @return true when converged, or when there is no spline to optimise.
   bool optimize(bool use_intr, bool use_poses, bool use_april_corners,
@@ -513,6 +582,13 @@ class SplineOptimization {
 
     tbb::parallel_reduce(accel_range, lopt);
     tbb::parallel_reduce(gyro_range, lopt);
+    // WHY: the last knots the data reach were held only by one IMU sample
+    // early in its knot interval. Marquardt damping scales with that tiny
+    // curvature, so those knots grew until one turned pi, the SO(3) log
+    // wrapped, the cost jumped and every later step was rejected at the
+    // damping cap. A weak rate prior keeps them physical.
+    lopt.error += addKnotRotationPrior(spline, POSE_SIZE, ROT_OFFSET,
+                                       &lopt.accum);
 
     error = lopt.error;
     num_points = lopt.num_points;
@@ -591,6 +667,7 @@ class SplineOptimization {
 
       tbb::parallel_reduce(accel_range, eopt);
       tbb::parallel_reduce(gyro_range, eopt);
+      eopt.error += knotRotationPriorCost(spline, POSE_SIZE, ROT_OFFSET);
 
       double f_diff = (lopt.error - eopt.error);
       double l_diff = 0.5 * inc_full.dot(inc_full * lambda - lopt.accum.getB());
@@ -599,7 +676,7 @@ class SplineOptimization {
 
       double step_quality = f_diff / l_diff;
 
-      if (!(step_quality >= 0 && std::isfinite(eopt.error))) {
+      if (!stepAccepted(f_diff, step_quality, eopt.error)) {
         if (print_info)
           std::cout << "\t[REJECTED] lambda:" << lambda
                     << " step_quality: " << step_quality
@@ -651,6 +728,19 @@ class SplineOptimization {
     if (converged) small_cost_steps_ = 0;
 
     return converged;
+  }
+
+  /// @brief True when a trial step is taken: the cost did not rise, the step
+  /// quality is not negative and the new cost is finite.
+  /// @param cost_drop cost before the step minus the cost after it.
+  /// @param step_quality actual over predicted cost decrease; NaN is rejected.
+  /// @param new_cost cost after the trial step.
+  // WHY: a step whose predicted drop was negative (a near-singular solve)
+  // and whose cost rose has a positive quality, so it was taken: one raised
+  // the cost from 56 to 5e29 and moved the time offset out of the recording.
+  [[nodiscard]] static bool stepAccepted(double cost_drop, double step_quality,
+                           double new_cost) {
+    return cost_drop >= 0 && step_quality >= 0 && std::isfinite(new_cost);
   }
 
   /// @brief Whether the last optimize() changed the state. False when every

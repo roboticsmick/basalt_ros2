@@ -172,6 +172,23 @@ class CamCalib {
 
   void setOptIntrinsics(bool opt) { solver_opts_.opt_intr = opt; }
 
+  /// @brief Refuse a load that needs more than the free RAM, as a window
+  /// does, also without a window (the browser app).
+  /// @param refuse true to refuse, false to warn only.
+  void setRefuseLowRam(bool refuse) { refuse_low_ram_ = refuse; }
+
+  /// @brief The recording of the last load, for the camera-IMU step of the
+  /// same app (one session). Null before a load.
+  VioDatasetPtr dataset() const { return vio_dataset; }
+
+  /// @brief The detected corners, for the camera-IMU step of the same app.
+  const CalibCornerMap &corners() const { return calib_corners; }
+
+  /// @brief The rejected corners, for the camera-IMU step of the same app.
+  const CalibCornerMap &rejectedCorners() const {
+    return calib_corners_rejected;
+  }
+
   /**
    * @brief Keep every n-th frame out of the solve to score the result on it.
    *
@@ -297,6 +314,9 @@ class CamCalib {
   /// @param[out] saved set to true once the result is kept.
   /// @return the runHeadless exit code.
   int runStages(int max_iterations, bool &saved);
+
+  /// @brief True, after a message, when requestCancel was called.
+  bool stoppedByCancel() const;
 
   /// @brief Last stage of runStages: score the held-out frames and save.
   /// @param max_iterations as for runHeadless.
@@ -481,6 +501,8 @@ class CamCalib {
 
   VioDatasetPtr vio_dataset;
   // CalibrationPtr calib;
+
+  bool refuse_low_ram_ = false;  //!< set by setRefuseLowRam()
 
   CalibCornerMap calib_corners;
   CalibCornerMap calib_corners_rejected;

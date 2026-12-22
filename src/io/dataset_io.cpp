@@ -34,6 +34,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include <basalt/io/dataset_io.h>
+
+#include <algorithm>
+
 #include <basalt/io/dataset_io_euroc.h>
 #include <basalt/io/dataset_io_kitti.h>
 #include <basalt/io/dataset_io_uzh.h>
@@ -48,6 +51,59 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #endif
 
 namespace basalt {
+
+ImageMemoryEstimate DatasetIoFactory::estimateImageMemory(
+    const std::string &dataset_type, const std::string &path,
+    const std::vector<std::string> &cam_topics) {
+#ifdef BASALT_USE_ROS2
+  if (dataset_type == "bag2" || dataset_type == "rosbag2" ||
+      dataset_type == "mcap" || dataset_type == "db3") {
+    return Rosbag2IO(cam_topics).estimateImageMemory(path);
+  }
+#endif
+  ImageMemoryEstimate estimate;
+  if (dataset_type != "euroc" || !cam_topics.empty()) return estimate;
+  // Bounds the cameras, the files listed per camera and the unreadable files
+  // tried before giving up.
+  constexpr size_t MAX_CAMS = 16;
+  constexpr size_t MAX_FILES = 1000000;
+  constexpr size_t MAX_TRIES = 100;
+  // NOTE: EuRoC images are decoded from disk each time they are used, so none
+  // stay stored. The files are listed here instead of through EurocIO, whose
+  // warnings about unusable files would then print twice.
+  try {
+    for (size_t cam = 0; cam < MAX_CAMS; ++cam) {
+      const fs::path data =
+          fs::path(path) / "mav0" / ("cam" + std::to_string(cam)) / "data";
+      std::error_code error;
+      if (!fs::is_directory(data, error)) break;
+      std::vector<fs::path> files;
+      for (fs::directory_iterator it(data, error), end;
+           !error && it != end && files.size() < MAX_FILES;
+           it.increment(error)) {
+        if (it->is_regular_file(error)) files.push_back(it->path());
+      }
+      // The read that follows reports a folder it cannot list.
+      if (error || files.size() >= MAX_FILES) return ImageMemoryEstimate{};
+      std::sort(files.begin(), files.end());
+      estimate.frames += files.size();
+      for (size_t i = 0; i < files.size() && i < MAX_TRIES; ++i) {
+        const cv::Mat img = cv::imread(files[i].string(), cv::IMREAD_UNCHANGED);
+        if (img.empty()) continue;
+        const uint64_t pixels = static_cast<uint64_t>(img.total());
+        if (pixels > MAX_ESTIMATE_FRAME_PIXELS) return ImageMemoryEstimate{};
+        estimate.largest_frame_pixels =
+            std::max(estimate.largest_frame_pixels, pixels);
+        break;
+      }
+    }
+  } catch (const std::exception &) {
+    // cv::Exception and filesystem errors: the read that follows reports them.
+    return ImageMemoryEstimate{};
+  }
+  estimate.known = estimate.largest_frame_pixels > 0;
+  return estimate;
+}
 
 DatasetIoInterfacePtr DatasetIoFactory::getDatasetIo(
     const std::string &dataset_type, bool load_mocap_as_gt,

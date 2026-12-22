@@ -4,6 +4,44 @@ All notable changes to `basalt_ros2`. Format follows Added / Changed / Fixed, ne
 
 This file tracks shipped changes. Planning and review detail lives in `dev/notes/`.
 
+## 2026-12-22
+
+### Added
+
+- Calibration app: SAVE in the sidebar of tab 2 after the camera-IMU step finished without converging. It saves that result with `converged: false` in `run_status_imu.json`, so the step reads "SAVED, MISSED A LIMIT". Its camera time offset is the starting value, because the second solve runs only after the first converges.
+- Calibration app: Open recording shows the RAM the run needs and the free RAM, and lists the recordings in a folder beside the recent ones.
+- Calibration app: the sidebar's Options set "Drop corners above", "Hold out every Nth frame" (`holdout_every`, 0 or 2 to 100000) and the lens terms; tab 2's sidebar sets the IMU noise.
+
+### Changed
+
+- Script test `test_imu_stage_stall_with_the_offset_free_is_not_saved` replaced by `test_imu_stage_solves_across_an_imu_gap`: its 0.3 s IMU gap no longer stalls. A stall taken for a settled answer stays covered by the self-test `settled_answer_rule`, and a failed solve that is not saved by the exit code 2 tests.
+- Calibration app page laid out as the approved mockup: the cameras' image area on top, with the plot and results below; Open recording without tabs, with OPEN to go to them; numbered steps; View options. The image view itself is not built yet, so its slot, frame slider and View ticks are off.
+- `scripts/page_check_calib_app.py --mockup PAGE --compare DIR` shows each view beside the mockup's at 1280x720 and checks the shared parts are in the mockup's order. Its overlap check counts only the part of a control shown inside its scrolling list.
+
+### Fixed
+
+- Camera-IMU solve: the 120 mm stereo + IMU recording (Part B) stalled at the damping cap and saved nothing. The last spline knots the data reach were held by one IMU sample, grew until one turned half a revolution, and the cost jumped. A weak prior on the rotation rate between neighbouring knots (`KNOT_RATE_PRIOR_STD`, 10 rad/s, in `spline_optimize.h`) holds them; both passes now converge and the camera time offset is solved. The 100 mm gate recording moves by 0.056 mm and 0.00005 px. The solver's reported cost now includes the prior; compare runs on reprojection error.
+- Camera-IMU solve: a step that raised the cost was taken when its predicted drop was also negative, which gives a positive step quality; one raised the cost from 56 to 5e29 and moved the time offset out of the recording. A step is now taken only if the cost does not rise (`SplineOptimization::stepAccepted`).
+- `scripts/page_check_calib_app.py --run camera` timed out on a recording without IMU data, where "Continue to the IMU step" is hidden.
+- Calibration app: the sidebar read "0 camera(s)," when no recording was chosen; it now reads "No recording chosen", and RUN ALL is off until one is.
+- Calibration app: SAVE is withdrawn when the recording, topics, grid, result folder, IMU noise or file format change after the stall, so it never saves an earlier step's result as this one's.
+- Calibration app: a path typed into "Save to" must already exist; only the folder browser's New folder makes one.
+- Calibration app: `radtan8_terms` and `holdout_every` must be whole numbers; a float was truncated.
+- Calibration app: the RAM estimate reads only a recording the folder browser would offer, and an estimate of an earlier recording that ends late is dropped.
+
+## 2026-12-21
+
+### Added
+
+- Calibration app: `basalt_calibrate` and `basalt_calibrate_imu` without `--no-gui` or `--gui-quit` serve a page in ORCA styling on 127.0.0.1, with a random token, `Host` and `Origin` checks, and open it in Chrome. Tab 1 runs the camera step, tab 2 the camera-IMU step, RUN ALL both; each runs on a worker thread with live progress, a solver plot, graded results and Cancel. A folder browser picks the recording, grid and result folder; recordings are described from their metadata, with compressed image topics greyed out. `--no-browser` prints the address only; `--pangolin` keeps the older window. The page, uPlot 1.6.30 and Chakra Petch (SIL OFL 1.1) are built into the program; cpp-httplib 0.20.1 is vendored in `thirdparty/cpp-httplib/`.
+- `basalt_calibrate_imu`: `run_all` button and `--gui-press run_all`, the guide's steps in one press; it saves only a converged result and switches `opt_intr` off.
+- `basalt_calibrate` takes `--accel-noise-std`, `--gyro-noise-std`, `--accel-bias-std` and `--gyro-bias-std` for the app's camera-IMU step.
+- Both calibrators stop between images or solver steps when the app's Cancel is pressed, and then save nothing.
+- `basalt_calibrate`, `basalt_calibrate_imu`: before a recording is read, each prints the RAM the run needs, estimated from the bag's message counts and image sizes, or a EuRoC folder's first frame. A run estimated above 2 GB, or one whose size cannot be estimated, takes a lock in `/run/user/<uid>/basalt_calib.lock` (or `/tmp/basalt_calib-<uid>.lock` when that folder is not the user's private one); a second such run in either program exits 1 and names the process holding it. The kernel drops the lock when a run ends or is killed. Small sets take no lock.
+- A lock file that cannot be opened, is not a regular file of the user's with mode 0600 and one name, or was replaced while being locked refuses the run with its own message.
+- When the estimate is above the free RAM (`MemAvailable`), a window refuses to load; `--no-gui` and `--gui-quit` runs print a warning and keep their exit code. The free RAM is checked before the lock is taken, and a refused load drops the lock.
+- `BASALT_CALIB_LOCK_DIR` points the lock at a private folder, for tests; `scripts/conftest.py` sets it for every script test, so the tests run while a real calibration holds the real lock.
+
 ## 2026-12-19
 
 ### Changed

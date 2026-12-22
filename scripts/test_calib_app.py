@@ -1,0 +1,474 @@
+"""Script tests of the browser calibration app's server (checklist 7b, 9a, 10a, 5b, 14a).
+
+Each test starts basalt_calibrate without --no-gui or --gui-quit, so it serves the
+app; BASALT_CALIB_NO_BROWSER keeps a browser from opening.
+"""
+
+import http.client
+import json
+import os
+import re
+import subprocess
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from test_mono_euroc_calibrate import BINARY, IMU_BINARY, _aprilgrid, _mono_dataset, _render_set, _run
+
+START_WAIT_S = 30.0
+RUN_WAIT_S = 600.0
+
+
+@pytest.fixture(scope='module')
+def app_frames():
+    return _render_set(12)
+
+
+class App:
+    """One running app, its address and token."""
+
+    def __init__(self, proc: subprocess.Popen[bytes], port: int, token: str, log: Path):
+        self.proc, self.port, self.token, self.log = proc, port, token, log
+
+    def request(self, method: str, path: str, body: Any = None, headers: dict[str, str] | None = None,
+                token: bool = True) -> tuple[int, Any]:
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=30)
+        h = {'Host': f'127.0.0.1:{self.port}'}
+        if token:
+            h['X-Calib-Token'] = self.token
+        if body is not None:
+            h['Content-Type'] = 'application/json'
+        h.update(headers or {})
+        conn.request(method, path, body=None if body is None else json.dumps(body), headers=h)
+        reply = conn.getresponse()
+        data = reply.read()
+        conn.close()
+        try:
+            return reply.status, json.loads(data)
+        except ValueError:
+            return reply.status, data.decode(errors='replace')
+
+    def wait_idle(self) -> dict[str, Any]:
+        deadline = time.monotonic() + RUN_WAIT_S
+        while True:
+            status, state = self.request('GET', '/api/state')
+            assert status == 200, state
+            if not state['running'] and state['progress']['job'] != 'running':
+                return state
+            assert time.monotonic() < deadline, 'the run did not end'
+            time.sleep(0.2)
+
+
+def _start_app(args: list, log: Path, env_extra: dict[str, str] | None = None, binary: Path = BINARY,
+               browser: bool = False, cwd: Path | None = None) -> subprocess.Popen[bytes]:
+    env = {k: v for k, v in os.environ.items() if k not in ('DISPLAY', 'WAYLAND_DISPLAY')}
+    env.update({'BASALT_CALIB_IDLE_EXIT_S': '600'})
+    if not browser:
+        env['BASALT_CALIB_NO_BROWSER'] = '1'
+    env.update(env_extra or {})
+    with open(log, 'wb') as out:
+        return subprocess.Popen([str(binary), *args], stdout=out, stderr=subprocess.STDOUT, env=env, cwd=cwd)
+
+
+def _address(proc: subprocess.Popen[bytes], log: Path) -> tuple[int, str]:
+    deadline = time.monotonic() + START_WAIT_S
+    while True:
+        m = re.search(r'http://127\.0\.0\.1:(\d+)/\?t=([0-9a-f]+)', log.read_text(errors='replace'))
+        if m:
+            return int(m.group(1)), m.group(2)
+        assert proc.poll() is None, log.read_text(errors='replace')[-2000:]
+        assert time.monotonic() < deadline, 'the app printed no address'
+        time.sleep(0.1)
+
+
+@pytest.fixture
+def app(tmp_path: Path, app_frames) -> Iterator[App]:
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in app_frames])
+    log = tmp_path / 'app.log'
+    args = ['--dataset-path', str(dataset), '--dataset-type', 'euroc', '--aprilgrid', str(grid),
+            '--result-path', str(tmp_path / 'result'), '--cam-types', 'pinhole']
+    proc = _start_app(args, log)
+    port, token = _address(proc, log)
+    yield App(proc, port, token, log)
+    if proc.poll() is None:
+        proc.terminate()
+        proc.wait(timeout=30)
+
+
+def test_app_refuses_requests_without_token_host_or_origin(app: App) -> None:
+    assert app.request('GET', '/api/state')[0] == 200
+    assert app.request('GET', '/api/state', token=False)[0] == 403
+    assert app.request('GET', '/api/state', headers={'X-Calib-Token': '0' * 32})[0] == 403
+    assert app.request('GET', '/api/state', headers={'Host': 'evil.example:80'})[0] == 403
+    assert app.request('GET', '/api/state', headers={'Origin': 'http://evil.example'})[0] == 403
+    assert app.request('GET', '/api/state', headers={'Origin': f'http://localhost:{app.port}'})[0] == 200
+    assert app.request('GET', f'/?t={app.token}', token=False)[0] == 200
+    assert app.request('GET', '/', token=False)[0] == 403
+    # The page's files are public code and need no token, but still the Host.
+    assert app.request('GET', '/static/app.js', token=False)[0] == 200
+    assert app.request('GET', '/static/app.js', token=False, headers={'Host': 'evil.example'})[0] == 403
+
+
+def test_app_listens_on_loopback_only(app: App) -> None:
+    listening = []
+    for line in Path('/proc/net/tcp').read_text().splitlines()[1:]:
+        local, state = line.split()[1], line.split()[3]
+        if state == '0A' and int(local.split(':')[1], 16) == app.port:
+            listening.append(local.split(':')[0])
+    assert listening == ['0100007F'], listening
+    assert not any(int(line.split()[1].split(':')[1], 16) == app.port
+                   for line in Path('/proc/net/tcp6').read_text().splitlines()[1:]
+                   if line.split()[3] == '0A')
+
+
+def test_app_run_all_gives_the_files_of_a_no_gui_run(app: App, tmp_path: Path) -> None:
+    """Checklist 10a: the page's RUN ALL is the --no-gui run, byte for byte."""
+    status, reply = app.request('POST', '/api/run', {'step': 'all'})
+    assert status == 409 and 'confirm' in reply['error'], reply
+    assert app.request('POST', '/api/config', {'grid_confirmed': True})[1]['ok']
+    status, reply = app.request('POST', '/api/run', {'step': 'all'})
+    assert status == 200, reply
+    state = app.wait_idle()
+    assert state['progress']['job'] == 'done', state['progress']
+    assert state['progress']['camera_state'] == 'saved', state['progress']
+    assert state['progress']['stopped_reason'] == 'the recording has no IMU data'
+    assert state['results']['camera']['grade']['pass'] is True
+    reference = tmp_path / 'reference'
+    cfg = state['config']
+    ref = _run(Path(cfg['dataset_path']), reference, Path(cfg['aprilgrid_path']), ['pinhole'])
+    assert ref.returncode == 0, ref.stderr[-2000:]
+    for name in ('calibration.json', 'per_image_reprojection.csv', 'run_status.json'):
+        assert (Path(cfg['result_path']) / name).read_bytes() == (reference / name).read_bytes(), name
+
+
+def test_app_events_report_progress(app: App) -> None:
+    """Checklist 7b: progress keeps arriving while a job runs."""
+    app.request('POST', '/api/config', {'grid_confirmed': True})
+    conn = http.client.HTTPConnection('127.0.0.1', app.port, timeout=60)
+    conn.request('GET', f'/api/events?t={app.token}', headers={'Host': f'127.0.0.1:{app.port}'})
+    stream = conn.getresponse()
+    assert stream.status == 200
+    assert app.request('POST', '/api/run', {'step': 'camera'})[0] == 200
+    stages, jobs, messages, state = set(), set(), 0, {}
+    deadline = time.monotonic() + RUN_WAIT_S
+    while 'done' not in jobs and time.monotonic() < deadline:
+        line = stream.readline().decode()
+        if not line.startswith('data: '):
+            continue
+        state = json.loads(line[6:])
+        messages += 1
+        stages.add(state['progress']['stage'])
+        jobs.add(state['progress']['job'])
+    conn.close()
+    # The synthetic run takes about a second and messages are throttled, so
+    # not every stage is seen; the solver history shows the solve was followed.
+    assert 'done' in jobs and 'running' in jobs, jobs
+    assert stages & {'load', 'detect', 'init', 'solve'}, stages
+    assert messages >= 2
+    assert state['progress']['iteration'] > 0 and state['progress']['history'], state['progress']
+
+
+def test_app_cancel_saves_nothing(app: App) -> None:
+    """Checklist 5b: a cancelled run stops and leaves the result folder as it was."""
+    app.request('POST', '/api/config', {'grid_confirmed': True})
+    assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+    app.request('POST', '/api/cancel', {})
+    state = app.wait_idle()
+    assert state['progress']['job'] == 'cancelled', state['progress']
+    assert state['progress']['camera_state'] == 'cancelled'
+    result = Path(state['config']['result_path'])
+    assert not (result / 'calibration.json').exists()
+    assert not (result / 'runs').exists() or not any((result / 'runs').iterdir())
+    # The same session can still run to the end afterwards.
+    assert app.request('POST', '/api/run', {'step': 'camera'})[0] == 200
+    assert app.wait_idle()['progress']['camera_state'] == 'saved'
+
+
+def test_second_start_shows_the_running_app(app: App, tmp_path: Path) -> None:
+    """Checklist 14a: starting again shows the app already running."""
+    log = tmp_path / 'second.log'
+    proc = _start_app(['--dataset-path', 'x', '--dataset-type', 'euroc', '--aprilgrid', 'x',
+                       '--result-path', str(tmp_path / 'r2'), '--cam-types', 'pinhole'], log)
+    assert proc.wait(timeout=60) == 0, log.read_text()[-2000:]
+    assert f'already running: http://127.0.0.1:{app.port}/?t={app.token}' in log.read_text()
+
+
+def test_browsing_returns_names_and_never_file_content(app: App, tmp_path: Path) -> None:
+    """Checklist 9a: only names, sizes and kinds, and the fields of recordings and grids."""
+    secret = tmp_path / 'notes'
+    secret.mkdir()
+    (secret / 'secret.json').write_text('{"password": "hunter2"}')
+    (secret / 'aprilgrid_fake.json').write_text('{"password": "hunter2"}')
+    os.symlink(secret / 'secret.json', secret / 'link.json')
+    status, listing = app.request('GET', f'/api/browse?path={secret}')
+    assert status == 200 and 'hunter2' not in json.dumps(listing)
+    assert {e['name'] for e in listing['entries']} == {'secret.json', 'aprilgrid_fake.json', 'link.json'}
+    for path in ('secret.json', 'aprilgrid_fake.json', 'link.json'):
+        for api in ('grid', 'inspect'):
+            status, reply = app.request('GET', f'/api/{api}?path={secret / path}')
+            assert status == 400 and 'hunter2' not in json.dumps(reply), (api, path, reply)
+    assert app.request('GET', f'/api/browse?path={secret}', token=False)[0] == 403
+
+
+def test_result_folder_without_write_access_is_refused_before_a_run(app: App, tmp_path: Path) -> None:
+    locked = tmp_path / 'locked'
+    locked.mkdir()
+    locked.chmod(0o500)
+    try:
+        status, reply = app.request('POST', '/api/result_folder', {'path': str(locked)})
+        assert status == 400 and not reply['ok'], reply
+        app.request('POST', '/api/config', {'grid_confirmed': True, 'result_path': str(locked)})
+        status, reply = app.request('POST', '/api/run', {'step': 'all'})
+        assert status == 400 and 'cannot write' in reply['error'], reply
+        assert not app.request('GET', '/api/state')[1]['running']
+    finally:
+        locked.chmod(0o700)
+
+
+def test_recording_without_imu_disables_the_imu_step(app: App) -> None:
+    """Checklist 13a for the single-camera stills setup: no IMU, tab 2 off."""
+    cfg = app.request('GET', '/api/state')[1]['config']
+    status, info = app.request('GET', f"/api/inspect?path={cfg['dataset_path']}")
+    assert status == 200 and info['has_imu'] is False and info['dataset_type'] == 'euroc'
+    assert [t['usable'] for t in info['image_topics']] == [True]
+
+
+def test_bad_settings_are_refused(app: App) -> None:
+    for body in ({'cam_types': ['fisheye']}, {'radtan8_terms': 5}, {'imu_noise': [0, 1, 1, 1]},
+                 {'imu_noise': [1, 1, 1]}, {'reject_px': -1}, {'dataset_path': 3},
+                 {'holdout_every': 1}, {'holdout_every': -2}, {'holdout_every': 2.5},
+                 {'radtan8_terms': 8.0}, {'holdout_every': 1e20}):
+        status, reply = app.request('POST', '/api/config', body)
+        assert status == 400 and not reply['ok'], (body, reply)
+    status, reply = app.request('POST', '/api/config', 'not an object')
+    assert status == 400
+
+
+def test_sidebar_options_reach_the_settings(app: App) -> None:
+    """The step view's Options set the hold-out, which the page could not send before."""
+    assert app.request('POST', '/api/config', {'holdout_every': 5, 'reject_px': 2.5})[1]['ok']
+    cfg = app.request('GET', '/api/state')[1]['config']
+    assert cfg['holdout_every'] == 5 and cfg['reject_px'] == 2.5
+
+
+def test_save_is_refused_without_an_unsaved_imu_result(app: App) -> None:
+    """SAVE keeps only a camera-IMU result that finished without converging."""
+    assert app.request('POST', '/api/config', {'grid_confirmed': True})[1]['ok']
+    status, reply = app.request('POST', '/api/run', {'step': 'save'})
+    assert status == 409 and 'no unsaved camera + IMU result' in reply['error'], reply
+    assert app.request('GET', '/api/state')[1]['running'] is False
+
+
+def test_typed_result_folder_is_not_made(app: App, tmp_path: Path) -> None:
+    """A path typed into "Save to" made a folder on every typo; only New folder makes one."""
+    typo = tmp_path / 'resutl'
+    status, reply = app.request('POST', '/api/result_folder', {'path': str(typo), 'create': False})
+    assert status == 400 and 'does not exist' in reply['error'], reply
+    assert not typo.exists()
+    assert app.request('POST', '/api/result_folder', {'path': str(typo), 'create': True})[1]['ok']
+    assert typo.is_dir()
+
+
+def test_state_has_the_ram_estimate_of_the_recording(app: App) -> None:
+    """The RAM row of Open recording: the run's own estimate and the free memory."""
+    ram = app.request('GET', '/api/state')[1]['ram']
+    assert ram['known'] is True and ram['needed'] > 0 and ram['available'] > 0, ram
+
+
+def test_shutdown_ends_the_app(app: App) -> None:
+    assert app.request('POST', '/api/shutdown', {})[0] == 200
+    assert app.proc.wait(timeout=30) == 0
+
+
+def test_no_arguments_opens_the_app_on_open_recording(tmp_path: Path) -> None:
+    """Checklist 14a: the desktop icon starts the program with no arguments."""
+    log = tmp_path / 'empty.log'
+    proc = _start_app([], log)
+    try:
+        port, token = _address(proc, log)
+        app = App(proc, port, token, log)
+        status, state = app.request('GET', '/api/state')
+        assert status == 200 and state['config']['dataset_path'] == '', state['config']
+        assert app.request('POST', '/api/run', {'step': 'all'})[0] == 400
+    finally:
+        proc.terminate()
+        proc.wait(timeout=30)
+
+
+@pytest.mark.parametrize('args', [['--dataset-path', '/x'], ['--no-gui'], ['--gui-quit', '--gui-press', 'run_all']])
+def test_some_but_not_all_run_options_is_an_error(tmp_path: Path, args: list[str]) -> None:
+    """Only the app may start empty; a partial command line names what is missing."""
+    log = tmp_path / 'partial.log'
+    proc = _start_app(args, log)
+    assert proc.wait(timeout=60) == 1, log.read_text()[-2000:]
+    assert 'ERROR: missing' in log.read_text()
+
+
+def _status_folder(folder: Path, camera: dict | None, imu: dict | None) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    if camera is not None:
+        (folder / 'run_status.json').write_text(json.dumps(camera))
+    if imu is not None:
+        (folder / 'run_status_imu.json').write_text(json.dumps(imu))
+    return folder
+
+
+def _app_on(tmp_path: Path, result: Path, extra: list | None = None, **kw) -> App:
+    log = tmp_path / f'app_{len(list(tmp_path.iterdir()))}.log'
+    args = ['--dataset-path', '/nonexistent', '--dataset-type', 'euroc', '--aprilgrid', '/nonexistent',
+            '--result-path', result, '--cam-types', 'pinhole', *(extra or [])]
+    proc = _start_app(args, log, **kw)
+    port, token = _address(proc, log)
+    return App(proc, port, token, log)
+
+
+def _stop(app: App) -> None:
+    if app.proc.poll() is None:
+        app.proc.terminate()
+        app.proc.wait(timeout=30)
+
+
+def test_status_file_with_null_numbers_does_not_stop_the_app(tmp_path: Path) -> None:
+    """A run with no usable corners writes "mean_px": null; value() threw on it at start."""
+    result = _status_folder(tmp_path / 'r', {'exit_code': 1, 'converged': False,
+                                             'train': {'mean_px': None, 'rms_px': None}},
+                            {'converged': None, 'mean_px': None, 'gravity_m_s2': None})
+    app = _app_on(tmp_path, str(result))
+    try:
+        status, state = app.request('GET', '/api/state')
+        assert status == 200
+        assert state['results']['camera']['grade']['pass'] is False
+        assert state['results']['imu']['grade']['pass'] is False
+    finally:
+        _stop(app)
+
+
+@pytest.mark.parametrize('camera_mean,imu_mean,gravity,grades', [
+    (0.9, 0.5, 9.81, ('pass', 'pass', 'pass')),
+    (1.1, 1.5, 9.70, ('fail', 'amber', 'pass')),
+    (0.4, 2.5, 9.50, ('pass', 'fail', 'fail')),
+])
+def test_results_are_graded_against_the_limits(tmp_path: Path, camera_mean, imu_mean, gravity, grades) -> None:
+    """Checklist 12b: camera mean under 1 px; IMU mean under 2 px, caution from 1 px; gravity 9.81 +- 0.15."""
+    result = _status_folder(tmp_path / 'r', {'exit_code': 0, 'converged': True,
+                                             'train': {'mean_px': camera_mean, 'rms_px': 0.5}},
+                            {'converged': True, 'mean_px': imu_mean, 'gravity_m_s2': gravity})
+    app = _app_on(tmp_path, str(result))
+    try:
+        res = app.request('GET', '/api/state')[1]['results']
+        cam = {r['name']: r['grade'] for r in res['camera']['grade']['rows']}
+        imu = {r['name']: r['grade'] for r in res['imu']['grade']['rows']}
+        assert (cam['Mean error'], imu['Mean error'], imu['Gravity']) == grades
+    finally:
+        _stop(app)
+
+
+def test_bytes_that_are_not_utf8_do_not_stop_the_app(tmp_path: Path) -> None:
+    """json dump() threw on such bytes, which ended the program from the event stream."""
+    result = os.fsencode(str(tmp_path)) + b'/r\xff'
+    app = _app_on(tmp_path, result)
+    try:
+        assert app.request('GET', '/api/state')[0] == 200
+        conn = http.client.HTTPConnection('127.0.0.1', app.port, timeout=30)
+        conn.request('GET', f'/api/events?t={app.token}', headers={'Host': f'127.0.0.1:{app.port}'})
+        line = b''
+        stream = conn.getresponse()
+        while not line.startswith(b'data: '):
+            line = stream.readline()
+        conn.close()
+        assert app.proc.poll() is None
+    finally:
+        _stop(app)
+
+
+def test_zero_imu_noise_is_refused(tmp_path: Path) -> None:
+    log = tmp_path / 'noise.log'
+    proc = _start_app(['--dataset-path', '/x', '--dataset-type', 'euroc', '--aprilgrid', '/x',
+                       '--result-path', str(tmp_path / 'r'), '--cam-types', 'pinhole', '--accel-noise-std', '0'], log)
+    assert proc.wait(timeout=60) == 1
+    assert 'finite and above 0' in log.read_text()
+
+
+def test_relative_result_path_is_made_absolute(tmp_path: Path) -> None:
+    app = _app_on(tmp_path, 'relative_result', cwd=tmp_path)
+    try:
+        cfg = app.request('GET', '/api/state')[1]['config']
+        assert cfg['result_path'] == str(tmp_path / 'relative_result') + '/', cfg
+    finally:
+        _stop(app)
+
+
+def test_another_grid_must_be_confirmed_again(app: App, tmp_path: Path) -> None:
+    """The wrong grid scales the baseline with no error; the server, not only the page, clears the tick."""
+    assert app.request('POST', '/api/config', {'grid_confirmed': True})[1]['ok']
+    other = tmp_path / 'aprilgrid_other.json'
+    other.write_text(json.dumps({'tagCols': 6, 'tagRows': 6, 'tagSize': 0.04, 'tagSpacing': 0.3}))
+    assert app.request('POST', '/api/config', {'aprilgrid_path': str(other)})[1]['ok']
+    assert app.request('GET', '/api/state')[1]['config']['grid_confirmed'] is False
+    assert app.request('POST', '/api/config', {'aprilgrid_path': 'relative.json'})[0] == 400
+    # Not even in the request that sets it.
+    third = tmp_path / 'aprilgrid_third.json'
+    third.write_text(other.read_text())
+    assert app.request('POST', '/api/config', {'aprilgrid_path': str(third), 'grid_confirmed': True})[1]['ok']
+    assert app.request('GET', '/api/state')[1]['config']['grid_confirmed'] is False
+
+
+def test_unknown_dataset_type_is_refused(app: App) -> None:
+    """The reader factory aborts on an unknown type, which ended the app."""
+    status, reply = app.request('POST', '/api/config', {'dataset_type': 'bag'})
+    assert status == 400 and not reply['ok']
+    assert app.request('POST', '/api/result_folder', {'path': 'relative'})[0] == 400
+
+
+def test_grid_error_never_quotes_the_file(app: App, tmp_path: Path) -> None:
+    """The JSON parser's message quoted what it read, which returned part of any file."""
+    secret = tmp_path / 'aprilgrid_notes.json'
+    secret.write_text('"hunter2 is the password\nmore')
+    status, reply = app.request('GET', f'/api/grid?path={secret}')
+    assert status == 400 and 'hunter2' not in json.dumps(reply), reply
+
+
+def test_imu_program_opens_the_app_on_tab_2(tmp_path: Path, app_frames) -> None:
+    """basalt_calibrate_imu with the guide's arguments opens the app on the camera + IMU tab."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in app_frames])
+    log = tmp_path / 'imu.log'
+    proc = _start_app(['--dataset-path', str(dataset), '--dataset-type', 'euroc', '--aprilgrid', str(grid),
+                       '--result-path', str(tmp_path / 'r'), '--gyro-noise-std', '0.0005', '--accel-noise-std',
+                       '0.02', '--opt-cam-time-offset'], log, binary=IMU_BINARY)
+    try:
+        port, token = _address(proc, log)
+        app = App(proc, port, token, log)
+        cfg = app.request('GET', '/api/state')[1]['config']
+        assert cfg['start_tab'] == 2 and cfg['dataset_path'] == str(dataset) and cfg['imu_noise'][:2] == [0.02, 0.0005]
+        app.request('POST', '/api/config', {'grid_confirmed': True})
+        assert app.request('POST', '/api/run', {'step': 'imu'})[0] == 200
+        state = app.wait_idle()
+        # No camera result and no IMU data here: the step starts and fails cleanly.
+        assert state['progress']['imu_state'] == 'failed', state['progress']
+    finally:
+        proc.terminate()
+        proc.wait(timeout=30)
+
+
+def test_the_page_opens_in_chrome_with_its_token(tmp_path: Path) -> None:
+    """The browser is started without a shell, with the page address as one argument."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    record = tmp_path / 'chrome_args'
+    stub = bin_dir / 'google-chrome'
+    stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {record}\n')
+    stub.chmod(0o755)
+    app = _app_on(tmp_path, str(tmp_path / 'r'), browser=True,
+                  env_extra={'PATH': f"{bin_dir}:{os.environ['PATH']}"})
+    try:
+        deadline = time.monotonic() + 10
+        while not record.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert record.read_text().splitlines() == [f'--app=http://127.0.0.1:{app.port}/?t={app.token}']
+    finally:
+        _stop(app)

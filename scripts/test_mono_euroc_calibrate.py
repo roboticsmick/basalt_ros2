@@ -9,12 +9,15 @@ Run from src/basalt_ros2: python3 -m pytest scripts/test_mono_euroc_calibrate.py
 
 import contextlib
 import csv
+import fcntl
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -852,9 +855,9 @@ def test_gui_quit_opens_no_window(tmp_path: Path, frames) -> None:
     dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
     scripted = _run_gui(dataset, tmp_path / 'out', grid, ['pinhole'], ('load_dataset',))
     assert scripted.returncode == 0, scripted.stdout[-2000:] + scripted.stderr[-2000:]
-    # Without --gui-quit the window opens, which this environment refuses.
-    cmd = [str(BINARY), '--dataset-path', str(dataset), '--dataset-type', 'euroc', '--aprilgrid', str(grid),
-           '--result-path', str(tmp_path / 'window'), '--cam-types', 'pinhole']
+    # With --pangolin and without --gui-quit the window opens, which this environment refuses.
+    cmd = [str(BINARY), '--pangolin', '--dataset-path', str(dataset), '--dataset-type', 'euroc', '--aprilgrid',
+           str(grid), '--result-path', str(tmp_path / 'window'), '--cam-types', 'pinhole']
     window = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=_no_window_env())
     assert window.returncode == 1 and 'Failed to open X display' in window.stderr, window.stderr[-2000:]
 
@@ -2169,7 +2172,8 @@ def test_imu_stage_save_calib_reports_failure(tmp_path: Path, bag: Path) -> None
     press = ('load_dataset', 'detect_corners', 'init_cam_poses', 'init_cam_imu', 'init_opt', 'optimize', 'save_calib')
     good = _run_imu_gui(bag, result, grid, press, BAG_TOPICS[:1], ('--output-format', 'yaml'))
     assert good.returncode == 0, good.stdout[-2000:] + good.stderr[-2000:]
-    assert 'cam_time_offset_ns: 0' in (result / 'calibration.yaml').read_text()
+    offset = json.loads((result / 'calibration.json').read_text())['value0']['cam_time_offset_ns']
+    assert re.search(rf'^\s*cam_time_offset_ns: {offset}$', (result / 'calibration.yaml').read_text(), re.M)
     (result / 'calibration.yaml').unlink()
 
     before = (result / 'calibration.json').read_bytes()
@@ -2519,28 +2523,27 @@ def test_imu_stage_recovers_the_time_offset_and_the_extrinsic(tmp_path: Path) ->
     assert error_mm < 2 and error_deg < 0.1, (error_mm, error_deg)
 
 
-def test_imu_stage_stall_with_the_offset_free_is_not_saved(tmp_path: Path) -> None:
-    """The stop rule for a settled answer must not take a stall for one: there the answer does not move either.
+def test_imu_stage_solves_across_an_imu_gap(tmp_path: Path) -> None:
+    """An IMU gap of 0.3 s left spline knots that only the spline held; with the offset free they turned until the
+    SO(3) log wrapped and every step was rejected. The knot rate prior holds them: both passes converge and save.
 
-    An IMU gap of 0.3 s in the middle leaves spline knots without IMU data. The first pass converges, and with the
-    offset free the solver then rejects its steps.
+    That a stall is never taken for a settled answer is checked in the self-test (settled_answer_rule); a failed
+    first pass that is not saved is checked by the tests of exit code 2.
     """
     gap = range(5 * MOTION_IMU_HZ, 5 * MOTION_IMU_HZ + 60)
     late = _late_image_bag(tmp_path / 'late', imu_noise=1.0, imu_gap=gap)
     grid, result = _camera_stage(late, tmp_path, 0)
-    before = (result / 'calibration.json').read_bytes()
-    # Runs of this solve are not identical: in 2 of 7 the first pass stalled as well, which is not the case wanted here.
-    for _ in range(4):
-        proc = _run_imu_gui(late, result, grid, IMU_SOLVE)
-        assert proc.returncode == 2, proc.stdout[-3000:] + proc.stderr[-3000:]
-        assert 'Saved calibration' not in proc.stdout and (result / 'calibration.json').read_bytes() == before
-        if 'Solving again with the camera time offset free' in proc.stdout:
-            break
+    proc = _run_imu_gui(late, result, grid, IMU_SOLVE)
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert proc.stdout.count('Solving again with the camera time offset free') == 1, proc.stdout[-3000:]
     fixed, free = proc.stdout.split('Solving again with the camera time offset free')
     assert fixed.count('Optimization Converged !!') == 1
-    assert free.count('[REJECTED]') > 1000, 'the solve no longer stalls, so this test proves nothing'
-    assert 'Optimization settled' not in free and 'Saved calibration' not in free
-    assert (result / 'calibration.json').read_bytes() == before
+    assert free.count('[REJECTED]') < 200, 'the solve with the offset free stalls again'
+    assert 'Saved calibration' in free
+    value = json.loads((result / 'calibration.json').read_text())['value0']
+    # Full IMU noise: within 1 ms of the 3.3 ms the images are late (the run without a gap, at a tenth of the
+    # noise, is held to 0.5 ms).
+    assert abs(value['cam_time_offset_ns'] + IMAGE_LATE_NS) < 1_000_000, value['cam_time_offset_ns']
 
 
 def test_imu_stage_refuses_a_recording_without_frames_in_the_imu_time(tmp_path: Path, bag: Path, frames) -> None:
@@ -2909,3 +2912,168 @@ def test_imu_stage_mocap_outside_the_recording_is_not_used(tmp_path: Path, motio
     assert 'ignored 2 mocap pose(s)' in proc.stderr, proc.stderr[-2000:]
     marker = json.loads((result / 'mocap_calibration.json').read_text())['value0']['T_imu_marker']
     assert max(abs(marker[k]) for k in ('qx', 'qy', 'qz')) < 0.05, marker
+
+
+# --- One large calibration at a time (checklist 3c) ---
+
+LOCK_WAIT_S = 60.0
+
+
+def _large_run_env(monkeypatch: pytest.MonkeyPatch, lock_dir: Path, large: bool = True) -> Path:
+    """Point the lock at a private folder; large=True makes every run count as large."""
+    lock_dir.mkdir(exist_ok=True)
+    lock_dir.chmod(0o700)  # the umask leaves group bits; the lock refuses them
+    monkeypatch.setenv('BASALT_CALIB_LOCK_DIR', str(lock_dir))
+    if large:
+        monkeypatch.setenv('BASALT_CALIB_LARGE_RUN_BYTES', '1')
+    else:
+        monkeypatch.delenv('BASALT_CALIB_LARGE_RUN_BYTES', raising=False)
+    return lock_dir / 'basalt_calib.lock'
+
+
+def _lock_is_held(lock: Path) -> bool:
+    """True when another open file holds the flock on lock."""
+    if not lock.exists():
+        return False
+    with open(lock, 'rb') as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(f, fcntl.LOCK_UN)
+    return False
+
+
+def _start_run(dataset: Path, result: Path, grid: Path) -> subprocess.Popen[str]:
+    cmd = [str(BINARY), '--no-gui', '--dataset-path', str(dataset), '--dataset-type', 'euroc',
+           '--aprilgrid', str(grid), '--result-path', str(result), '--cam-types', 'pinhole-radtan8']
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def _wait_until_locked(proc: subprocess.Popen[str], lock: Path) -> None:
+    """Wait until the lock file names proc.
+
+    A flock probe from here could fall between the child's open and its flock,
+    and make the child exit 1, so only the pid it writes after locking is read.
+    """
+    deadline = time.monotonic() + LOCK_WAIT_S
+    while not (lock.exists() and lock.read_text() == str(proc.pid)):
+        assert proc.poll() is None, 'the run ended before it was seen holding the lock'
+        assert time.monotonic() < deadline, 'the run never took the lock'
+        time.sleep(0.01)
+
+
+def test_second_large_run_exits_1_and_the_first_finishes(tmp_path: Path, frames,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two large runs at once froze the machine; the second must refuse to load."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    lock = _large_run_env(monkeypatch, tmp_path / 'lockdir')
+    first = _start_run(dataset, tmp_path / 'first', grid)
+    _wait_until_locked(first, lock)
+    # Paused, so it cannot finish and drop the lock before the second tries.
+    first.send_signal(signal.SIGSTOP)
+    try:
+        second = _run(dataset, tmp_path / 'second', grid, ['pinhole-radtan8'])
+    finally:
+        first.send_signal(signal.SIGCONT)
+    out, err = first.communicate(timeout=600)
+    assert second.returncode == 1, second.stdout[-2000:] + second.stderr[-2000:]
+    assert 'another large calibration holds' in second.stderr, second.stderr[-2000:]
+    assert f'(process {first.pid})' in second.stderr, second.stderr[-2000:]
+    assert not (tmp_path / 'second' / 'calibration.json').exists()
+    assert first.returncode == 0, out[-2000:] + err[-2000:]
+    assert (tmp_path / 'first' / 'calibration.json').is_file()
+
+
+def test_imu_step_refuses_to_load_while_a_large_run_holds_the_lock(
+        tmp_path: Path, motion_bag: Path, motion_camera_result: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lock is shared by both programs."""
+    grid = _aprilgrid(tmp_path)
+    result = tmp_path / 'result'
+    shutil.copytree(motion_camera_result, result)
+    lock = _large_run_env(monkeypatch, tmp_path / 'lockdir')
+    with os.fdopen(os.open(lock, os.O_RDWR | os.O_CREAT, 0o600), 'w') as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        refused = _run_imu_gui(motion_bag, result, grid, ('load_dataset',))
+    assert refused.returncode == 1, refused.stdout[-2000:] + refused.stderr[-2000:]
+    assert 'another large calibration holds' in refused.stderr, refused.stderr[-2000:]
+    loaded = _run_imu_gui(motion_bag, result, grid, ('load_dataset',))
+    assert loaded.returncode == 0, loaded.stdout[-2000:] + loaded.stderr[-2000:]
+
+
+def test_two_small_runs_work_together(tmp_path: Path, frames, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Small sets take no lock, so script tests still run while the app is open."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    lock = _large_run_env(monkeypatch, tmp_path / 'lockdir', large=False)
+    runs = [_start_run(dataset, tmp_path / name, grid) for name in ('a', 'b')]
+    outputs = [proc.communicate(timeout=600) for proc in runs]
+    for proc, (out, err) in zip(runs, outputs):
+        assert proc.returncode == 0, out[-2000:] + err[-2000:]
+        assert 'RAM: this run needs about' in out, out[-2000:]
+        assert 'another large calibration' not in err, err[-2000:]
+    assert not lock.exists()
+
+
+def test_killed_large_run_leaves_no_stuck_lock(tmp_path: Path, frames, monkeypatch: pytest.MonkeyPatch) -> None:
+    """flock is dropped by the kernel; a lock file alone would block every later run."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    lock = _large_run_env(monkeypatch, tmp_path / 'lockdir')
+    victim = _start_run(dataset, tmp_path / 'killed', grid)
+    _wait_until_locked(victim, lock)
+    victim.send_signal(signal.SIGKILL)
+    victim.communicate(timeout=60)
+    assert victim.returncode == -signal.SIGKILL
+    assert lock.exists() and not _lock_is_held(lock)
+    after = _run(dataset, tmp_path / 'after', grid, ['pinhole-radtan8'])
+    assert after.returncode == 0, after.stdout[-2000:] + after.stderr[-2000:]
+
+
+def test_lock_file_that_cannot_be_opened_refuses_the_run(tmp_path: Path, frames,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run that cannot lock may be a second large run: refuse it, with its own message."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    missing = tmp_path / 'private'
+    missing.mkdir(mode=0o700)
+    missing.chmod(0o500)  # private, but the lock file cannot be made in it
+    monkeypatch.setenv('BASALT_CALIB_LOCK_DIR', str(missing))
+    monkeypatch.setenv('BASALT_CALIB_LARGE_RUN_BYTES', '1')
+    proc = _run(dataset, tmp_path / 'result', grid, ['pinhole-radtan8'])
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert 'cannot be opened' in proc.stderr and 'this run is refused' in proc.stderr, proc.stderr[-2000:]
+    assert 'Wait for it to finish' not in proc.stderr
+    assert not (tmp_path / 'result' / 'calibration.json').exists()
+
+
+@pytest.mark.parametrize('kind', ['shared_mode', 'hard_link', 'fifo'])
+def test_lock_file_others_could_use_is_refused(tmp_path: Path, frames, monkeypatch: pytest.MonkeyPatch,
+                                               kind: str) -> None:
+    """A lock file placed or linked by someone else must not be trusted."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    lock = _large_run_env(monkeypatch, tmp_path / 'lockdir')
+    if kind == 'fifo':
+        os.mkfifo(lock, 0o600)
+    else:
+        lock.write_text('')
+        lock.chmod(0o644 if kind == 'shared_mode' else 0o600)
+        if kind == 'hard_link':
+            os.link(lock, tmp_path / 'lockdir' / 'other_name')
+    proc = _run(dataset, tmp_path / 'result', grid, ['pinhole-radtan8'])
+    assert proc.returncode == 1, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert 'cannot be used' in proc.stderr, proc.stderr[-2000:]
+
+
+def test_bad_large_run_bytes_keeps_the_default(tmp_path: Path, frames, monkeypatch: pytest.MonkeyPatch) -> None:
+    """strtoull reads -1 as the largest number, which turned the lock off."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    _large_run_env(monkeypatch, tmp_path / 'lockdir', large=False)
+    monkeypatch.setenv('BASALT_CALIB_LARGE_RUN_BYTES', '-1')
+    proc = _run(dataset, tmp_path / 'result', grid, ['pinhole-radtan8'])
+    assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert "BASALT_CALIB_LARGE_RUN_BYTES='-1' is not a whole number" in proc.stderr, proc.stderr[-2000:]
