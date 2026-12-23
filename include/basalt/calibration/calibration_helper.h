@@ -82,6 +82,21 @@ struct CalibInitPoseData {
 using CalibCornerMap = tbb::concurrent_unordered_map<TimeCamId, CalibCornerData,
                                                      std::hash<TimeCamId>>;
 
+/// @brief Corners stored for one frame and camera, or an empty set when the
+/// map holds none for it.
+/// @param corners map to look in.
+/// @param tcid frame time and camera.
+/// @return a reference that stays valid while the map is not cleared.
+// WHY: the window drew rejected corners with corners_rejected.at(tcid),
+// which throws in the render loop for a frame present in the detected
+// corners and not in the rejected ones.
+inline const CalibCornerData& cornersOrEmpty(const CalibCornerMap& corners,
+                                             const TimeCamId& tcid) {
+  static const CalibCornerData no_corners;
+  const auto it = corners.find(tcid);
+  return it == corners.end() ? no_corners : it->second;
+}
+
 // Using std::unordered_map instead of tbb::concurrent_unordered_map
 // to avoid alignment issues with Eigen types in CalibInitPoseData
 using CalibInitPoseMap =
@@ -485,12 +500,13 @@ struct CornerRejection {
 /// run_all use.
 struct CamSolverOptions {
   static constexpr double DEFAULT_HUBER_THRESH = 4.0;  //!< px
-  static constexpr double DEFAULT_STOP_THRESH = 1e-8;  //!< relative cost drop
+  /// Largest undamped increment that counts as converged.
+  static constexpr double DEFAULT_STOP_THRESH = 1e-8;
 
   double huber_thresh = DEFAULT_HUBER_THRESH;  //!< Huber threshold, px, > 0
   bool opt_intr = true;  //!< solve the intrinsics, not only the poses
   bool opt_until_convg = false;  //!< window: step on each frame until done
-  double stop_thresh = DEFAULT_STOP_THRESH;  //!< converged below this drop
+  double stop_thresh = DEFAULT_STOP_THRESH;  //!< see DEFAULT_STOP_THRESH
 
   /// @brief Set the options run_all must use back to their defaults, and
   /// stop the window's stepping.
@@ -556,7 +572,7 @@ struct CamImuSolverOptions {
   bool opt_mocap = false;  //!< add the motion capture poses as measurements
   double huber_thresh = 4.0;  //!< Huber threshold, px, > 0
   bool opt_until_convg = false;  //!< window: step on each frame until done
-  double stop_thresh = 1e-8;  //!< converged below this relative cost drop
+  double stop_thresh = 1e-8;  //!< converged below this undamped increment
 
   /// @brief Apply the opt_intr rule before a solve.
   /// @param four_term whether the camera result has four terms, see

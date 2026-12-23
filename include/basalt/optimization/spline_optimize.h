@@ -35,6 +35,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #pragma once
 
 #include <basalt/optimization/accumulator.h>
+#include <basalt/optimization/lm_step_rules.h>
 #include <basalt/optimization/spline_linearize.h>
 
 #include <basalt/calibration/calibration.hpp>
@@ -640,7 +641,7 @@ class SplineOptimization {
       }
       double max_inc = inc_full.array().abs().maxCoeff();
 
-      if (max_inc < stop_thresh) converged = true;
+      if (lmIncrementConverged(max_inc, lambda, stop_thresh)) converged = true;
 
       Calibration<Scalar> calib_backup = *calib;
       MocapCalibration<Scalar> mocap_calib_backup = *mocap_calib;
@@ -676,12 +677,15 @@ class SplineOptimization {
 
       double step_quality = f_diff / l_diff;
 
-      if (!stepAccepted(f_diff, step_quality, eopt.error)) {
+      if (!lmStepAccepted(f_diff, step_quality, eopt.error, lopt.num_points,
+                          eopt.num_points)) {
         if (print_info)
           std::cout << "\t[REJECTED] lambda:" << lambda
                     << " step_quality: " << step_quality
                     << " max_inc: " << max_inc << " Error: " << eopt.error
-                    << " num points " << eopt.num_points << std::endl;
+                    << " num points " << eopt.num_points
+                    << " undamped_inc: " << max_inc * (1 + lambda)
+                    << std::endl;
         lambda = std::min(max_lambda, lambda_vee * lambda);
         lambda_vee *= 2;
 
@@ -695,7 +699,9 @@ class SplineOptimization {
           std::cout << "\t[ACCEPTED] lambda:" << lambda
                     << " step_quality: " << step_quality
                     << " max_inc: " << max_inc << " Error: " << eopt.error
-                    << " num points " << eopt.num_points << std::endl;
+                    << " num points " << eopt.num_points
+                    << " undamped_inc: " << max_inc * (1 + lambda)
+                    << std::endl;
 
         lambda = std::max(
             min_lambda,
@@ -728,19 +734,6 @@ class SplineOptimization {
     if (converged) small_cost_steps_ = 0;
 
     return converged;
-  }
-
-  /// @brief True when a trial step is taken: the cost did not rise, the step
-  /// quality is not negative and the new cost is finite.
-  /// @param cost_drop cost before the step minus the cost after it.
-  /// @param step_quality actual over predicted cost decrease; NaN is rejected.
-  /// @param new_cost cost after the trial step.
-  // WHY: a step whose predicted drop was negative (a near-singular solve)
-  // and whose cost rose has a positive quality, so it was taken: one raised
-  // the cost from 56 to 5e29 and moved the time offset out of the recording.
-  [[nodiscard]] static bool stepAccepted(double cost_drop, double step_quality,
-                           double new_cost) {
-    return cost_drop >= 0 && step_quality >= 0 && std::isfinite(new_cost);
   }
 
   /// @brief Whether the last optimize() changed the state. False when every

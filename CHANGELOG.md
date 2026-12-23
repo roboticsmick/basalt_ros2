@@ -4,6 +4,20 @@ All notable changes to `basalt_ros2`. Format follows Added / Changed / Fixed, ne
 
 This file tracks shipped changes. Planning and review detail lives in `dev/notes/`.
 
+## 2026-12-23
+
+### Changed
+
+- Both calibration solvers take their step and stop rules from `include/basalt/optimization/lm_step_rules.h` (`lmStepAccepted`, `lmIncrementConverged`). `SplineOptimization::stepAccepted` and `PosesOptimization::stepAccepted` are removed.
+- Each `[ACCEPTED]` and `[REJECTED]` solver line ends with `undamped_inc`, the largest increment with the damping taken out, which is the value the stop test compares with `stop_thresh`.
+
+### Fixed
+
+- Camera solve: a step that raised the cost was taken when its predicted drop was also negative. It now uses the camera-IMU solve's rule, so a step is taken only if the cost does not rise.
+- Both solves: a solve stuck above its minimum was reported converged and saved with exit 0. At the damping cap of 100 every increment is about 100 times smaller, and the raw largest increment fell under `stop_thresh`. The test now takes the damping out (`max_inc * (1 + lambda)`), so a stuck solve ends "not converged". A solve that ends on a rejected step at a true minimum, as the gate recording's does, still converges.
+- Both solves: a step that took grid corners out of the cost could lower it and be taken. With the time offset free, a nearly undamped step moved the offset off the recording, the IMU terms alone cost less, and the next solve had no corners. A step that loses corners is now rolled back. No logged real run ever took such a step.
+- Calibration window: the rejected-corner lookup in the image overlay goes through the tested `cornersOrEmpty` helper, which returns an empty set for a frame with no rejected corners.
+
 ## 2026-12-22
 
 ### Added

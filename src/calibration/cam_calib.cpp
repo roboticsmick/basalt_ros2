@@ -1716,10 +1716,8 @@ void CamCalib::drawImageOverlay(pangolin::View &v, size_t cam_id) {
 
       if (calib_corners.find(tcid) != calib_corners.end()) {
         const CalibCornerData &cr = calib_corners.at(tcid);
-        static const CalibCornerData no_corners;
-        const auto rej_it = calib_corners_rejected.find(tcid);
         const CalibCornerData &cr_rej =
-            rej_it == calib_corners_rejected.end() ? no_corners : rej_it->second;
+            cornersOrEmpty(calib_corners_rejected, tcid);
 
         for (size_t i = 0; i < cr.corners.size(); i++) {
           // the radius is the threshold used for maximum displacement. The

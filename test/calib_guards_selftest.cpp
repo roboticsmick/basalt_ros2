@@ -35,6 +35,7 @@
 #include <basalt/calibration/cam_calib.h>
 #include <basalt/calibration/cam_imu_calib.h>
 #include <basalt/io/dataset_io_rosbag2.h>
+#include <basalt/optimization/lm_step_rules.h>
 #include <basalt/optimization/poses_optimize.h>
 #include <basalt/optimization/spline_optimize.h>
 #include <basalt/serialization/headers_serialization.h>
@@ -150,28 +151,81 @@ bool solverRejectsNanCost() {
 
 /// H-G1d: a step whose new cost or quality is not finite is never accepted.
 bool stepDecisionRejectsNonFinite() {
-  using PO = basalt::PosesOptimization;
   const double inf = std::numeric_limits<double>::infinity();
-  const bool ok = PO::stepAccepted(0.5, 10.0) && PO::stepAccepted(0.0, 10.0) &&
-                  !PO::stepAccepted(-0.1, 10.0) &&
-                  !PO::stepAccepted(NAN_D, 10.0) &&
-                  !PO::stepAccepted(0.5, NAN_D) && !PO::stepAccepted(0.5, inf);
+  const bool ok = basalt::lmStepAccepted(1.0, 0.5, 10.0, 9, 9) &&
+                  !basalt::lmStepAccepted(1.0, NAN_D, 10.0, 9, 9) &&
+                  !basalt::lmStepAccepted(NAN_D, 0.5, 10.0, 9, 9) &&
+                  !basalt::lmStepAccepted(1.0, 0.5, NAN_D, 9, 9) &&
+                  !basalt::lmStepAccepted(1.0, 0.5, inf, 9, 9);
   return check(ok, "step_decision_rejects_non_finite");
 }
 
 // A step with a negative predicted drop and a cost that rose has a positive
 // quality; the IMU solver took one that raised the cost from 56 to 5e29.
-bool splineStepRejectsCostRise() {
-  using SO = basalt::SplineOptimization<5, double>;
+// Both solvers use this rule.
+bool lmStepRejectsCostRise() {
+  const bool ok = basalt::lmStepAccepted(1.0, 0.5, 10.0, 9, 9) &&
+                  basalt::lmStepAccepted(0.0, 0.0, 10.0, 9, 9) &&
+                  !basalt::lmStepAccepted(-1.0, 7.6e18, 10.0, 9, 9) &&
+                  !basalt::lmStepAccepted(1.0, -0.1, 10.0, 9, 9);
+  return check(ok, "lm_step_rejects_cost_rise");
+}
+
+// The logged step: the time offset moved off every frame, 1440 corners fell
+// to 0 and the IMU terms alone cost 22.13 against 55.45, so it was taken.
+bool lmStepRejectsLostCorners() {
+  const bool ok = !basalt::lmStepAccepted(55.454 - 22.1304, 0.9, 22.1304,
+                                          1440, 0) &&
+                  !basalt::lmStepAccepted(1.0, 0.5, 10.0, 1440, 1439) &&
+                  basalt::lmStepAccepted(1.0, 0.5, 10.0, 1440, 1441) &&
+                  basalt::lmStepAccepted(1.0, 0.5, 10.0, 0, 0);
+  return check(ok, "lm_step_rejects_lost_corners");
+}
+
+// The numbers are the last steps of two logged solves. B02_start stalled 4
+// percent above its minimum at the damping cap and was reported converged;
+// the gate recording's two passes ended on a step rejected on rounding at a
+// true minimum, with almost no damping, and must still converge.
+bool incrementTestRemovesDamping() {
+  const double stop = 1e-8;
   const double inf = std::numeric_limits<double>::infinity();
-  const bool ok = SO::stepAccepted(1.0, 0.5, 10.0) &&
-                  SO::stepAccepted(0.0, 0.0, 10.0) &&
-                  !SO::stepAccepted(-1.0, 7.6e18, 10.0) &&
-                  !SO::stepAccepted(1.0, -0.1, 10.0) &&
-                  !SO::stepAccepted(1.0, NAN_D, 10.0) &&
-                  !SO::stepAccepted(NAN_D, 0.5, 10.0) &&
-                  !SO::stepAccepted(1.0, 0.5, inf);
-  return check(ok, "spline_step_rejects_cost_rise");
+  const bool stalled_at_cap = basalt::lmIncrementConverged(7.0144e-09, 100.0,
+                                                           stop);
+  const bool ok = !stalled_at_cap &&
+                  basalt::lmIncrementConverged(1.25885e-09, 4.11523e-15,
+                                               stop) &&
+                  basalt::lmIncrementConverged(6.47767e-09, 6.98262e-06,
+                                               stop) &&
+                  !basalt::lmIncrementConverged(3.40903e-08, 2e-16, stop) &&
+                  !basalt::lmIncrementConverged(1e-12, 1.0, 0.0) &&
+                  !basalt::lmIncrementConverged(NAN_D, 1.0, stop) &&
+                  !basalt::lmIncrementConverged(1e-12, inf, stop) &&
+                  !basalt::lmIncrementConverged(1e-12, -0.5, stop);
+  return check(ok, "increment_test_removes_damping");
+}
+
+// The window looked up rejected corners with .at(), which throws for a frame
+// that has detected corners and no rejected ones.
+bool rejectedCornerLookupIsChecked() {
+  basalt::CalibCornerMap rejected;
+  const basalt::TimeCamId kept(1000, 0);
+  const basalt::TimeCamId missing(2000, 0);
+  basalt::CalibCornerData cd;
+  cd.corners.emplace_back(1.0, 2.0);
+  cd.corner_ids.push_back(7);
+  rejected.emplace(kept, cd);
+  bool ok = false;
+  try {
+    const basalt::CalibCornerData &none =
+        basalt::cornersOrEmpty(rejected, missing);
+    const basalt::CalibCornerData &one = basalt::cornersOrEmpty(rejected, kept);
+    ok = none.corners.empty() && none.corner_ids.empty() &&
+         one.corner_ids.size() == 1 && one.corner_ids[0] == 7 &&
+         &one == &rejected.find(kept)->second;
+  } catch (const std::exception &) {
+    ok = false;
+  }
+  return check(ok, "rejected_corner_lookup_is_checked");
 }
 
 /// H-G1: the relative cost test fires only on a small, non-negative drop.
@@ -1487,6 +1541,70 @@ bool splineNeedsACorner() {
   return check(ok, "spline_needs_a_corner");
 }
 
+// The time offset solve once took a step that moved frames off the spline:
+// with their corners gone the cost fell, so the step was kept. Here the
+// frames' corners ask for a +20 ms offset, and one frame 1 ns before the end
+// of the spline has corners 200 px off; any later offset drops that frame
+// and lowers the cost. The solve must keep every corner.
+bool splineKeepsItsCorners() {
+  constexpr int64_t KNOT_DT_NS = 100000000;
+  constexpr int64_t TRUE_OFFSET_NS = 20000000;
+  constexpr int NUM_GOOD_FRAMES = 8;
+  constexpr int NUM_CORNERS = 16;
+  constexpr int MAX_CALLS = 10;
+  basalt::SplineOptimization<5, double> opt(KNOT_DT_NS);
+  opt.resetCalib(1, {"pinhole"});
+  opt.calib->intrinsics[0].setFromInit(Eigen::Vector4d(600, 600, 400, 300));
+  Eigen::aligned_vector<Eigen::Vector4d> grid;
+  for (int i = 0; i < NUM_CORNERS; i++) {
+    grid.emplace_back(0.1 * (i % 4), 0.1 * (i / 4), 1, 1);
+  }
+  opt.setAprilgridCorners3d(grid);
+  // The camera moves along x at 1 m/s and does not turn.
+  for (int i = 0; i <= 20; i++) {
+    const Eigen::Vector3d position(0.05 * i, 0, 0);
+    opt.addPoseMeasurement(i * 50000000,
+                           Sophus::SE3d(Sophus::SO3d(), position));
+    opt.addGyroMeasurement(i * 50000000, Eigen::Vector3d::Zero());
+  }
+  opt.init();
+  std::vector<int> ids;
+  for (int i = 0; i < NUM_CORNERS; i++) ids.push_back(i);
+  const auto corners_at = [&grid](double camera_x, double shift_px) {
+    Eigen::aligned_vector<Eigen::Vector2d> corners;
+    for (const Eigen::Vector4d &p : grid) {
+      corners.emplace_back(400 + 600 * (p.x() - camera_x) + shift_px,
+                           300 + 600 * p.y());
+    }
+    return corners;
+  };
+  for (int f = 1; f <= NUM_GOOD_FRAMES; f++) {
+    const int64_t t_ns = f * KNOT_DT_NS;
+    const double true_x = 1e-9 * static_cast<double>(t_ns + TRUE_OFFSET_NS);
+    opt.addAprilgridMeasurement(t_ns, 0, corners_at(true_x, 0), ids);
+  }
+  const int64_t edge_ns = opt.getSplineMaxTimeNs() - 1;
+  opt.addAprilgridMeasurement(
+      edge_ns, 0, corners_at(1e-9 * static_cast<double>(edge_ns), 200), ids);
+
+  constexpr int ALL_CORNERS = (NUM_GOOD_FRAMES + 1) * NUM_CORNERS;
+  bool ok = true;
+  for (int call = 0; call < MAX_CALLS && ok; call++) {
+    double error = 0;
+    double reproj = 0;
+    int num_points = 0;
+    (void)opt.optimize(false, true, true, true, false, false, 1.0, 1e-8, error,
+                       num_points, reproj, false);
+    ok = num_points == ALL_CORNERS && std::isfinite(error);
+    if (!ok) {
+      std::cout << "  call " << call << ": " << num_points << " of "
+                << ALL_CORNERS << " corners, offset "
+                << opt.getCamTimeOffsetNs() << " ns" << std::endl;
+    }
+  }
+  return check(ok, "spline_keeps_its_corners");
+}
+
 bool recordedPoseRule() {
   const Eigen::Quaterniond unit = Eigen::Quaterniond::Identity();
   const Eigen::Vector3d origin = Eigen::Vector3d::Zero();
@@ -1918,7 +2036,10 @@ int main() {
   if (!ransacSurvivesNonFiniteCorners()) return 1;
   if (!solverRejectsNanCost()) return 1;
   if (!stepDecisionRejectsNonFinite()) return 1;
-  if (!splineStepRejectsCostRise()) return 1;
+  if (!lmStepRejectsCostRise()) return 1;
+  if (!lmStepRejectsLostCorners()) return 1;
+  if (!incrementTestRemovesDamping()) return 1;
+  if (!rejectedCornerLookupIsChecked()) return 1;
   if (!costDropDecision()) return 1;
   if (!fixedIntrinsicsStayFixed()) return 1;
   if (!fourTermSolveFindsFourTerms()) return 1;
@@ -1951,6 +2072,7 @@ int main() {
   if (!splineRejectsNanCost()) return 1;
   if (!knotCountAtTheLimit()) return 1;
   if (!splineNeedsACorner()) return 1;
+  if (!splineKeepsItsCorners()) return 1;
   if (!recordedPoseRule()) return 1;
   if (!runAllResetsSolverOptions()) return 1;
   if (!windowWidgetsEditSolverOptions()) return 1;

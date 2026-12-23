@@ -36,6 +36,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <basalt/calibration/aprilgrid.h>
 #include <basalt/calibration/calibration_helper.h>
+#include <basalt/optimization/lm_step_rules.h>
 #include <basalt/optimization/poses_linearize.h>
 
 #include <cmath>
@@ -158,17 +159,6 @@ class PosesOptimization {
   /// Default for the relative cost stop test, see optimize().
   static constexpr double DEFAULT_REL_COST_THRESH = 1e-9;
 
-  /// @brief True when a trial step is taken: the step quality is not negative
-  /// and the new cost is finite.
-  /// @param step_quality actual over predicted cost decrease; NaN is rejected.
-  /// @param new_cost cost after the trial step.
-  // WHY: a NaN cost made step_quality NaN, "NaN < 0" is false, so the
-  // step was accepted and NaN poses and intrinsics could be saved. Only a
-  // finite cost with a step quality that is not negative is accepted.
-  static bool stepAccepted(double step_quality, double new_cost) {
-    return step_quality >= 0 && std::isfinite(new_cost);
-  }
-
   /// @brief True when the cost drop of an accepted step is small enough to
   /// count towards the relative cost stop test.
   /// @param f_diff cost before minus cost after the step.
@@ -183,8 +173,8 @@ class PosesOptimization {
   /// @brief One Levenberg-Marquardt step.
   /// @param opt_intrinsics also optimise the intrinsics, not only the poses.
   /// @param huber_thresh Huber loss threshold in pixels.
-  /// @param stop_thresh converged when the largest parameter increment is
-  /// below this.
+  /// @param stop_thresh converged when the largest parameter increment,
+  /// with the damping taken out, is below this (lmIncrementConverged()).
   /// @param[out] error cost after an accepted step, else the cost before it;
   /// not finite if the data is not.
   /// @param[out] num_points corners that entered the cost.
@@ -243,7 +233,7 @@ class PosesOptimization {
       }
       if (!fixed_intrinsics.empty()) zeroFixedIncrement(inc);
       double max_inc = inc.array().abs().maxCoeff();
-      if (max_inc < stop_thresh) {
+      if (lmIncrementConverged(max_inc, lambda, stop_thresh)) {
         converged = true;
         stop_reason = "max increment below stop_thresh";
       }
@@ -409,11 +399,14 @@ class PosesOptimization {
   }
 
   /// @brief Print one trial step line; tag is "ACCEPTED" or "REJECTED".
+  /// Call before the damping changes: undamped_inc is the value
+  /// lmIncrementConverged() tests, which max_inc alone is not.
   void logTrialStep(const char *tag, double step_quality, double max_inc,
                     double cost, int points) const {
     std::cout << "\t[" << tag << "] lambda:" << lambda
               << " step_quality: " << step_quality << " max_inc: " << max_inc
-              << " Error: " << cost << " num points " << points << std::endl;
+              << " Error: " << cost << " num points " << points
+              << " undamped_inc: " << max_inc * (1 + lambda) << std::endl;
   }
 
   /// @brief Apply an increment, evaluate the new cost and accept or roll back.
@@ -449,7 +442,10 @@ class PosesOptimization {
 
     double step_quality = f_diff / l_diff;
 
-    if (!stepAccepted(step_quality, eopt.error)) {
+    // WHY: a near-singular solve gives a negative predicted drop, so a step
+    // that raised the cost had a positive quality and was taken.
+    if (!lmStepAccepted(f_diff, step_quality, eopt.error, lopt.num_points,
+                        eopt.num_points)) {
       logTrialStep("REJECTED", step_quality, max_inc, eopt.error,
                    eopt.num_points);
       increaseDamping();
