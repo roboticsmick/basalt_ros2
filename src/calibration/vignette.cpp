@@ -309,10 +309,6 @@ bool VignetteEstimator::save_vign_png(const std::string &path) {
       }
     }
 
-    //    pangolin::SaveImage(vign_img.UnsafeReinterpret<uint8_t>(),
-    //                        pangolin::PixelFormatFromString("GRAY16LE"),
-    //                        path + "/vingette_" + std::to_string(k) + ".png");
-
     cv::Mat img(vign_img.h, vign_img.w, CV_16U, vign_img.ptr);
     const std::string file = path + "/vingette_" + std::to_string(k) + ".png";
     if (!cv::imwrite(file, img)) {

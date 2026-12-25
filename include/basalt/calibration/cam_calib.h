@@ -34,20 +34,14 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #pragma once
 
-#include <pangolin/var/var.h>
-#include <pangolin/display/image_view.h>
-#include <pangolin/gl/gldraw.h>
-#include <pangolin/image/image.h>
-#include <pangolin/image/image_io.h>
-#include <pangolin/image/typed_image.h>
-#include <pangolin/pangolin.h>
-
 #include <Eigen/Dense>
 
 #include <atomic>
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <unordered_set>
@@ -67,9 +61,8 @@ class PosesOptimization;
 
 class CamCalib {
  public:
-  /// @brief Read the grid, create cache_path if missing and, with a window,
-  /// open it. The dataset is read by load_dataset, and the solver is set up
-  /// by init_opt or run_all.
+  /// @brief Read the grid and create cache_path if missing. The dataset is
+  /// read by load_dataset, and the solver is set up by init_opt or run_all.
   /// @param dataset_path recording to read: folder or bag file.
   /// @param dataset_type reader for it, as --dataset-type.
   /// @param aprilgrid_path grid description JSON.
@@ -77,31 +70,27 @@ class CamCalib {
   /// @param cache_dataset_name file name stem of the caches, as --cache-name.
   /// @param skip_images as --skip-images.
   /// @param cam_types camera model of each camera, as --cam-types.
-  /// @param show_gui false for a run with no buttons: no window, and corner
-  /// detection finishes before its call returns.
+  /// @param show_gui false for a run with no buttons: corner detection
+  /// finishes before its call returns.
   /// @param save_yaml also write calibration.yaml, the format
   /// visual_odometer_node reads.
-  /// @param open_window false for --gui-quit: the buttons behave as with
-  /// show_gui, but no window or plot is made. Ignored without show_gui.
   CamCalib(const std::string &dataset_path, const std::string &dataset_type,
            const std::string &aprilgrid_path, const std::string &cache_path,
            const std::string &cache_dataset_name, int skip_images,
            const std::vector<std::string> &cam_types, bool show_gui = true,
-           bool save_yaml = false, bool open_window = true);
+           bool save_yaml = false);
 
   ~CamCalib();
-
-  void initGui();
 
   /// Upper bound on optimiser iterations of one solve in runHeadless and
   /// runAll; the solve normally converges in tens.
   static constexpr int MAX_OPT_ITERATIONS = 200;
 
   /**
-   * @brief Run the whole calibration from the GUI, as the run_all button.
+   * @brief Run the whole calibration, as the run_all button.
    *
    * Does what runHeadless does, with the same checks, options and output
-   * files, and leaves the result on screen. The solver sliders are set back
+   * files, and leaves the result in the solver. The solver options are set back
    * to their defaults first. Blocks until the run ends. Afterwards optimize and
    * opt_until_converge are refused until init_opt is pressed.
    * After exit code 1 no calibration is left to save. A result path whose
@@ -115,7 +104,7 @@ class CamCalib {
   int runAll();
 
   /**
-   * @brief Do what a click on one GUI button does, without the click.
+   * @brief Do what one button does.
    *
    * For scripted runs and tests (--gui-press).
    *
@@ -138,10 +127,6 @@ class CamCalib {
   /// @return false, after printing an error, when an optical centre is far
   /// outside its image or a file could not be written.
   bool computeVign();
-
-  void setNumCameras(size_t n);
-
-  void renderingLoop();
 
   void computeProjections();
 
@@ -166,14 +151,12 @@ class CamCalib {
   bool optimizeWithParam(bool print_info,
                          std::map<std::string, double> *stats = nullptr);
 
-  void drawImageOverlay(pangolin::View &v, size_t cam_id);
-
   bool hasCorners() const;
 
   void setOptIntrinsics(bool opt) { solver_opts_.opt_intr = opt; }
 
-  /// @brief Refuse a load that needs more than the free RAM, as a window
-  /// does, also without a window (the browser app).
+  /// @brief Refuse a load that needs more than the free RAM, for the browser
+  /// app.
   /// @param refuse true to refuse, false to warn only.
   void setRefuseLowRam(bool refuse) { refuse_low_ram_ = refuse; }
 
@@ -286,28 +269,6 @@ class CamCalib {
    */
   bool writeReprojectionReport(const std::string &path);
 
-  /// @brief Bind a window's solver option widgets to the fields of opts.
-  /// @param opts options the widgets read and write; Pangolin keeps a
-  /// reference to them until the process ends.
-  /// @param prefix widget name prefix, "ui" for the window's panel.
-  /// @throws std::runtime_error when a widget of that name exists already.
-  /// @note The panel lists widgets in registration order, so call this before
-  /// initGui, which adds the buttons after these.
-  static void attachSolverOptions(CamSolverOptions &opts,
-                                  const std::string &prefix) {
-    // WHY: Attach throws when the name exists, and Pangolin keeps a reference
-    // to the field until the process ends. Only one calibrator with a window
-    // may exist per process, which holds for both executables.
-    pangolin::Var<double>::Attach(prefix + ".huber_thresh", opts.huber_thresh,
-                                  0.1, 10.0);
-    pangolin::Var<bool>::Attach(prefix + ".opt_intr", opts.opt_intr, false,
-                                true);
-    pangolin::Var<bool>::Attach(prefix + ".opt_until_converge",
-                                opts.opt_until_convg, false, true);
-    pangolin::Var<double>::Attach(prefix + ".stop_thresh", opts.stop_thresh,
-                                  1e-10, 0.01, true);
-  }
-
  private:
   /// @brief Every stage of runHeadless, without its message about old files.
   /// @param max_iterations as for runHeadless.
@@ -347,9 +308,6 @@ class CamCalib {
   /// file that does not fit the dataset, or was made with other --cam-topics,
   /// is left out with a warning.
   void loadSavedCalib();
-
-  /// @brief Frame chosen on the slider, put back into its range first.
-  size_t shownFrame();
 
   /// @brief Load the detected-corner cache if present and drop entries that do
   /// not fit the dataset or grid.
@@ -415,7 +373,7 @@ class CamCalib {
   using ButtonAction = std::function<int(CamCalib &)>;
 
   /// @brief Every panel button with its action, in display order. The one
-  /// list behind initGui(), buttonNames() and pressButton().
+  /// list behind buttonNames() and pressButton().
   static const std::vector<std::pair<std::string, ButtonAction>> &buttons();
 
   /// @brief Wait for a running corner detection to end.
@@ -444,7 +402,7 @@ class CamCalib {
   /// calibration, dataset or vignette projection.
   int guiComputeVign();
 
-  /// @brief Leave the GUI consistent with the files after runHeadless.
+  /// @brief Leave the solver consistent with the files after runHeadless.
   /// After exit code 1 the solver and the projections are dropped. After a
   /// held-out fit the solver gets the saved calibration back.
   /// @param exit_code what runHeadless returned.
@@ -490,11 +448,6 @@ class CamCalib {
   /// reset, or saved by run_all.
   bool manualSolveIsLocked();
 
- public:
-
- private:
-  static constexpr int UI_WIDTH = 300;
-
   static constexpr size_t RANSAC_THRESHOLD = 10;
 
   // typedef Calibration::Ptr CalibrationPtr;
@@ -531,10 +484,6 @@ class CamCalib {
   std::vector<std::string> cam_types;
 
   bool show_gui;
-  /// The Pangolin window and its plots exist. False with show_gui for
-  /// --gui-press with --gui-quit: the buttons behave as in the window, but
-  /// nothing is drawn.
-  bool window_;
   bool save_yaml_;
 
   std::vector<std::string> cam_topics_;  //!< empty = every image topic
@@ -562,42 +511,14 @@ class CamCalib {
   /// The intrinsics started from a calibration.json without a topic record, so
   /// nobody knows its topics. Solving does not clear this: opt_intr may be off.
   bool topics_unknown_ = false;
-  /// The detection thread owns the corner maps while this is true.
-  std::atomic<bool> detecting_{false};
 
   const size_t MIN_CORNERS = 15;
 
   /// A camera needs this many frames in the solve.
   static constexpr size_t MIN_USED_FRAMES_PER_CAM = 3;
 
-  //////////////////////
-
-  pangolin::Var<int> show_frame;
-
-  pangolin::Var<bool> show_corners;
-  pangolin::Var<bool> show_corners_rejected;
-  pangolin::Var<bool> show_init_reproj;
-  pangolin::Var<bool> show_opt;
-  pangolin::Var<bool> show_vign;
-  pangolin::Var<bool> show_ids;
-
-  /// Solver options. With a window, its sliders and tick boxes edit these.
+  /// Solver options.
   CamSolverOptions solver_opts_;
-
-  std::shared_ptr<pangolin::Plotter> vign_plotter;
-  std::shared_ptr<pangolin::Plotter> polar_plotter;
-  std::shared_ptr<pangolin::Plotter> azimuth_plotter;
-
-  std::vector<pangolin::Colour> cam_colors;
-
-  pangolin::View *img_view_display = nullptr;
-
-  std::vector<std::shared_ptr<pangolin::ImageView>> img_view;
-
-  pangolin::DataLog vign_data_log;
-
-  std::vector<std::shared_ptr<pangolin::DataLog>> polar_data_log,
-      azimuth_data_log;
 };
 
 }  // namespace basalt

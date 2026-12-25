@@ -4,6 +4,15 @@ All notable changes to `basalt_ros2`. Format follows Added / Changed / Fixed, ne
 
 This file tracks shipped changes. Planning and review detail lives in `dev/notes/`.
 
+## 2026-12-25
+
+### Removed
+
+- The Pangolin calibration windows and the `--pangolin` flag of `basalt_calibrate` and `basalt_calibrate_imu`. The browser app, `--gui-press` with `--gui-quit`, and `--no-gui` are the ways to run a calibration. The window's image overlay and its vignette, polar, azimuth, accel, gyro and position plots went with it.
+- The vendored `thirdparty/Pangolin` and its build. Nothing links it, so the calibration tools no longer need OpenGL or GLEW.
+- `include/basalt/utils/vis_utils.h`, which nothing included.
+- `CamCalib::attachSolverOptions`, `CamImuCalib::attachSolverOptions`, `initGui`, `renderingLoop`, `setNumCameras`, `drawImageOverlay`, `CamImuCalib::computeProjections`, `recomputeDataLog` and `drawPlots`, and the `open_window` constructor argument of both calibrators.
+
 ## 2026-12-23
 
 ### Changed

@@ -681,7 +681,7 @@ int CalibApp::runCameraStep(const CalibAppConfig &c) {
   cam_ = std::make_unique<CamCalib>(
       c.dataset_path, c.dataset_type, c.aprilgrid_path, c.result_path,
       c.cam_cache_name, c.skip_images, c.cam_types, /*show_gui=*/true,
-      c.save_yaml, /*open_window=*/false);
+      c.save_yaml);
   cam_->setHoldoutEvery(c.holdout_every);
   cam_->setRadtan8Terms(c.radtan8_terms);
   cam_->setRejectPx(c.reject_px);
@@ -707,7 +707,7 @@ int CalibApp::runImuStep(const CalibAppConfig &c) {
   imu_ = std::make_unique<CamImuCalib>(
       c.dataset_path, c.dataset_type, c.aprilgrid_path, c.result_path,
       c.imu_cache_name, c.skip_images, c.imu_noise, /*show_gui=*/true,
-      c.save_yaml, /*open_window=*/false);
+      c.save_yaml);
   imu_->setCamTopics(c.cam_topics);
   // The guide's camera-IMU steps include the second solve that frees the
   // camera time offset; opt_intr stays off (runAll resets it).

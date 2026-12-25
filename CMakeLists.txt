@@ -5,11 +5,6 @@ if(POLICY CMP0002)
   cmake_policy(SET CMP0002 OLD)
 endif()
 
-# Pangolin's project() call has no VERSION — suppress the warning
-if(POLICY CMP0048)
-  cmake_policy(SET CMP0048 NEW)
-endif()
-
 project(basalt_ros2 VERSION 0.1.0 LANGUAGES CXX C)
 
 find_package(ament_cmake REQUIRED)
@@ -305,7 +300,7 @@ if(BASALT_BUILD_CALIBRATION_TOOLS)
   # included by calib_server.cpp only.
   target_include_directories(basalt_calib_app PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/cpp-httplib)
-  target_link_libraries(basalt_calib_app PUBLIC basalt pangolin yaml-cpp
+  target_link_libraries(basalt_calib_app PUBLIC basalt yaml-cpp
     nlohmann::json ${rosbag2_cpp_LIBRARIES} ${rosbag2_storage_LIBRARIES})
 
   add_executable(basalt_calibrate src/calibrate.cpp)
@@ -317,7 +312,7 @@ if(BASALT_BUILD_CALIBRATION_TOOLS)
   # Guards that cannot be reached through basalt_calibrate. Run by
   # scripts/test_mono_euroc_calibrate.py; not installed.
   add_executable(basalt_calib_guards_selftest test/calib_guards_selftest.cpp)
-  target_link_libraries(basalt_calib_guards_selftest basalt pangolin yaml-cpp
+  target_link_libraries(basalt_calib_guards_selftest basalt yaml-cpp
     ${rosbag2_cpp_LIBRARIES} ${rclcpp_LIBRARIES} ${sensor_msgs_LIBRARIES})
 endif()
 

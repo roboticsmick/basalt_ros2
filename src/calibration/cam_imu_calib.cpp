@@ -126,7 +126,7 @@ CamImuCalib::CamImuCalib(const std::string &dataset_path,
                          const std::string &cache_path,
                          const std::string &cache_dataset_name, int skip_images,
                          const std::vector<double> &imu_noise, bool show_gui,
-                         bool save_yaml, bool open_window)
+                         bool save_yaml)
     : dataset_path(dataset_path),
       dataset_type(dataset_type),
       april_grid(aprilgrid_path),
@@ -134,58 +134,10 @@ CamImuCalib::CamImuCalib(const std::string &dataset_path,
       cache_dataset_name(cache_dataset_name),
       skip_images(skip_images),
       show_gui(show_gui),
-      window_(show_gui && open_window),
       save_yaml_(save_yaml),
-      imu_noise(imu_noise),
-      show_frame("ui.show_frame", 0, 0, 1500),
-      show_corners("ui.show_corners", true, false, true),
-      show_corners_rejected("ui.show_corners_rejected", false, false, true),
-      show_init_reproj("ui.show_init_reproj", false, false, true),
-      show_opt("ui.show_opt", true, false, true),
-      show_ids("ui.show_ids", false, false, true),
-      show_accel("ui.show_accel", true, false, true),
-      show_gyro("ui.show_gyro", false, false, true),
-      show_pos("ui.show_pos", false, false, true),
-      show_rot_error("ui.show_rot_error", false, false, true),
-      show_mocap("ui.show_mocap", false, false, true),
-      show_mocap_rot_error("ui.show_mocap_rot_error", false, false, true),
-      show_mocap_rot_vel("ui.show_mocap_rot_vel", false, false, true),
-      show_spline("ui.show_spline", true, false, true),
-      show_data("ui.show_data", true, false, true) {
-  if (window_) {
-    attachSolverOptions(solver_opts_, "ui");
-    initGui();
-  }
-}
+      imu_noise(imu_noise) {}
 
 CamImuCalib::~CamImuCalib() { waitForDetection(); }
-
-void CamImuCalib::initGui() {
-  pangolin::CreateWindowAndBind("Main", 1600, 1000);
-
-  img_view_display =
-      &pangolin::CreateDisplay()
-           .SetBounds(0.5, 1.0, pangolin::Attach::Pix(UI_WIDTH), 1.0)
-           .SetLayout(pangolin::LayoutEqual);
-
-  pangolin::View &plot_display = pangolin::CreateDisplay().SetBounds(
-      0.0, 0.5, pangolin::Attach::Pix(UI_WIDTH), 1.0);
-
-  pangolin::CreatePanel("ui").SetBounds(0.0, 1.0, 0.0,
-                                        pangolin::Attach::Pix(UI_WIDTH));
-
-  plotter = new pangolin::Plotter(&imu_data_log, 0.0, 100.0, -10.0, 10.0, 0.01f,
-                                  0.01f);
-  plot_display.AddDisplay(*plotter);
-
-  for (const auto &button : buttons()) {
-    const ButtonAction action = button.second;
-    pangolin::Var<std::function<void(void)>> var(
-        "ui." + button.first, [this, action]() { (this->*action)(); });
-  }
-
-  setNumCameras(1);
-}
 
 const std::vector<std::pair<std::string, CamImuCalib::ButtonAction>> &
 CamImuCalib::buttons() {
@@ -324,7 +276,7 @@ int CamImuCalib::optimizeToConvergence() {
   if (!resultFolderIsWritable(cache_path)) return 1;
   if (!free_time_offset_) return iterateUntilConverged(false);
 
-  // The box of the window is put back as it was once both passes are done.
+  // The option is put back as it was once both passes are done.
   const bool ticked = solver_opts_.opt_cam_time_offset;
   solver_opts_.opt_cam_time_offset = false;
   int code = iterateUntilConverged(false);
@@ -370,121 +322,14 @@ int CamImuCalib::iterateUntilConverged(bool stop_when_settled) {
   return 2;
 }
 
-void CamImuCalib::setNumCameras(size_t n) {
-  while (img_view.size() < n && window_) {
-    std::shared_ptr<pangolin::ImageView> iv(new pangolin::ImageView);
-
-    size_t idx = img_view.size();
-    img_view.push_back(iv);
-
-    img_view_display->AddDisplay(*iv);
-    iv->extern_draw_function = std::bind(&CamImuCalib::drawImageOverlay, this,
-                                         std::placeholders::_1, idx);
-  }
-}
-
-size_t CamImuCalib::shownFrame() {
-  BASALT_ASSERT(vio_dataset && !vio_dataset->get_image_timestamps().empty());
-  const int last =
-      static_cast<int>(vio_dataset->get_image_timestamps().size()) - 1;
-  const int frame = show_frame;
-  // WHY: a slider can be dragged past its range, which read past the last
-  // timestamp.
-  const int clamped = std::max(0, std::min(frame, last));
-  if (clamped != frame) show_frame = clamped;
-  return static_cast<size_t>(clamped);
-}
-
-void CamImuCalib::renderingLoop() {
-  while (!pangolin::ShouldQuit()) {
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-    if (vio_dataset.get()) {
-      if (show_frame.GuiChanged()) {
-        const size_t frame_id = shownFrame();
-        int64_t timestamp = vio_dataset->get_image_timestamps()[frame_id];
-
-        const std::vector<ImageData> &img_vec =
-            vio_dataset->get_image_data(timestamp);
-
-        for (size_t cam_id = 0; cam_id < vio_dataset->get_num_cams(); cam_id++)
-          if (img_vec[cam_id].img.get()) {
-            pangolin::GlPixFormat fmt;
-            fmt.glformat = GL_LUMINANCE;
-            fmt.gltype = GL_UNSIGNED_SHORT;
-            fmt.scalable_internal_format = GL_LUMINANCE16;
-
-            img_view[cam_id]->SetImage(
-                img_vec[cam_id].img->ptr, img_vec[cam_id].img->w,
-                img_vec[cam_id].img->h, img_vec[cam_id].img->pitch, fmt);
-          } else {
-            img_view[cam_id]->Clear();
-          }
-        drawPlots();
-      }
-
-      if (show_accel.GuiChanged() || show_gyro.GuiChanged() ||
-          show_data.GuiChanged() || show_spline.GuiChanged() ||
-          show_pos.GuiChanged() || show_rot_error.GuiChanged() ||
-          show_mocap.GuiChanged() || show_mocap_rot_error.GuiChanged() ||
-          show_mocap_rot_vel.GuiChanged()) {
-        drawPlots();
-      }
-    }
-
-    if (solver_opts_.opt_until_convg) {
-      bool converged = optimizeWithParam(true);
-      if (converged) solver_opts_.opt_until_convg = false;
-    }
-
-    pangolin::FinishFrame();
-  }
-}
-
-void CamImuCalib::computeProjections() {
-  reprojected_corners.clear();
-
-  if (!calib_opt.get() || !vio_dataset.get()) return;
-
-  for (size_t j = 0; j < vio_dataset->get_image_timestamps().size(); ++j) {
-    int64_t timestamp_ns = vio_dataset->get_image_timestamps()[j];
-
-    int64_t timestamp_corrected_ns =
-        timestamp_ns + calib_opt->getCamTimeOffsetNs();
-
-    if (!calib_opt->initialized() ||
-        timestamp_corrected_ns < calib_opt->getSplineMinTimeNs() ||
-        timestamp_corrected_ns >= calib_opt->getSplineMaxTimeNs())
-      continue;
-
-    for (size_t i = 0; i < calib_opt->calib->intrinsics.size(); i++) {
-      TimeCamId tcid(timestamp_ns, i);
-
-      ProjectedCornerData rc;
-
-      Sophus::SE3d T_c_w_ = (calib_opt->getT_w_i(timestamp_corrected_ns) *
-                             calib_opt->getCamT_i_c(i))
-                                .inverse();
-
-      Eigen::Matrix4d T_c_w = T_c_w_.matrix();
-
-      calib_opt->calib->intrinsics[i].project(
-          april_grid.aprilgrid_corner_pos_3d, T_c_w, rc.corners_proj,
-          rc.corners_proj_success);
-
-      reprojected_corners.emplace(tcid, rc);
-    }
-  }
-}
-
 void CamImuCalib::detectCorners() {
   if (!datasetReady()) return;
   waitForDetection();
 
   // WHY: the poses in memory and on disk belong to the corners being
   // replaced, and the stamp must never describe a cache that is half
-  // written. Done here, not in the thread, because the GUI thread reads
-  // the pose map while detection runs.
+  // written. Done here, not in the thread, which owns only the corner
+  // maps.
   const std::string prefix = cache_path + cache_dataset_name;
   std::error_code ec;
   fs::remove(prefix + "_dataset_stamp.txt", ec);
@@ -496,10 +341,8 @@ void CamImuCalib::detectCorners() {
   }
   calib_init_poses.clear();
 
-  detecting_ = true;
   processing_thread.reset(new std::thread([this, prefix]() {
     detectAndCacheCorners(prefix);
-    detecting_ = false;
   }));
 
   if (!show_gui) waitForDetection();
@@ -832,8 +675,6 @@ void CamImuCalib::initOptimization() {
 
   calib_opt->setG(g_a_init);
   calib_opt->init();
-  if (window_) computeProjections();
-  recomputeDataLog();
 
   std::cout << "Initialized optimization." << std::endl;
   action_ok_ = true;
@@ -908,14 +749,13 @@ void CamImuCalib::initMocap() {
   calib_opt->setT_w_moc(T_w_moc);
   calib_opt->mocap_initialized = true;
 
-  recomputeDataLog();
   action_ok_ = true;
 }
 
 VioDatasetPtr CamImuCalib::readDataset() const {
   // The refusal has printed its own reason.
   if (!reserveMemoryForRun(dataset_type, dataset_path, cam_topics_,
-                           window_ || refuse_low_ram_)) {
+                           refuse_low_ram_)) {
     return nullptr;
   }
   basalt::DatasetIoInterfacePtr dataset_io =
@@ -926,8 +766,7 @@ VioDatasetPtr CamImuCalib::readDataset() const {
     dataset = dataset_io->get_data();
   }
   // WHY: a failed read was dereferenced and ended the program, and a dataset
-  // without images made the frame slider and the plots read element 0 of an
-  // empty list.
+  // without images made later steps read element 0 of an empty list.
   if (!dataset || dataset->get_image_timestamps().empty()) {
     std::cerr << "ERROR: dataset could not be read or has no images"
               << std::endl;
@@ -1078,11 +917,10 @@ void CamImuCalib::loadCaches() {
 
 void CamImuCalib::loadDataset() {
   // WHY: a refused load kept the caches and the solver of the load before
-  // it, so a later click solved or drew them without a dataset. A second
+  // it, so a later step solved them without a dataset. A second
   // load also replaced the calibration under a solver whose spline still
   // pointed at the old one. The dataset, caches and solver of an earlier
-  // load go first; plots and images of it stay on screen until the next
-  // successful load.
+  // load go first.
   // Detection reads the dataset and fills the corner maps on its own thread.
   waitForDetection();
   solved_ = false;
@@ -1091,7 +929,6 @@ void CamImuCalib::loadDataset() {
   calib_corners.clear();
   calib_corners_rejected.clear();
   calib_init_poses.clear();
-  reprojected_corners.clear();
 
   // WHY: as in CamCalib::loadDataset, the lock of an earlier large load
   // stayed with nothing large in memory. A shared recording keeps it.
@@ -1128,7 +965,6 @@ void CamImuCalib::loadDataset() {
   }
   calib_opt = opt;
   calib_opt->resetMocapCalib();
-  setNumCameras(vio_dataset->get_num_cams());
   loadCaches();
   if (calib_corners.empty() && !shared_corners_.empty()) {
     // Swapped out of the shared copy, so only one copy stays for the solve.
@@ -1153,17 +989,6 @@ void CamImuCalib::loadDataset() {
     }
   }
   lock_guard.keep();
-
-  if (window_) {
-    show_frame = 0;
-
-    show_frame.Meta().range[1] = vio_dataset->get_image_timestamps().size() - 1;
-    show_frame.Meta().gui_changed = true;
-
-    plotter->ClearSeries();
-    recomputeDataLog();
-    drawPlots();
-  }
   action_ok_ = true;
 }
 
@@ -1193,9 +1018,8 @@ bool CamImuCalib::optimizeWithParam(bool print_info,
   }
   if (!datasetReady()) return true;
   waitForDetection();
-  // WHY: the GUI sliders can be dragged past their range, and a Huber
-  // threshold of zero or less gives meaningless weights. The tick is cleared
-  // because the render loop would repeat the refusal on every frame.
+  // WHY: a Huber threshold of zero or less gives meaningless weights.
+  // Nothing sets one today; the check stays for the next caller that can.
   if (!(solver_opts_.huber_thresh > 0)) {
     std::cerr << "ERROR: huber_thresh must be above 0, got "
               << solver_opts_.huber_thresh
@@ -1305,12 +1129,6 @@ bool CamImuCalib::optimizeWithParam(bool print_info,
   // calib_opt->compute_error(error, num_points);
   // std::cerr << "after opt error: " << error << " num_points " <<
   // num_points << std::endl;
-
-  if (window_) {
-    computeProjections();
-    recomputeDataLog();
-    drawPlots();
-  }
 
   return converged;
 }
@@ -1427,367 +1245,6 @@ void CamImuCalib::saveMocapCalib() {
   std::cout << "Saved Mocap calibration in " << cache_path
             << "mocap_calibration.json" << std::endl;
   action_ok_ = true;
-}
-
-void CamImuCalib::drawImageOverlay(pangolin::View &v, size_t cam_id) {
-  UNUSED(v);
-
-  size_t frame_id = show_frame;
-
-  if (vio_dataset && frame_id < vio_dataset->get_image_timestamps().size()) {
-    int64_t timestamp_ns = vio_dataset->get_image_timestamps()[frame_id];
-    TimeCamId tcid(timestamp_ns, cam_id);
-
-    // WHY: the detection thread clears and fills the maps read below.
-    if (detecting_) {
-      pangolin::GlFont::I().Text("Detecting corners").Draw(5, 50);
-      return;
-    }
-
-    if (show_corners) {
-      glLineWidth(1.0);
-      glColor3f(1.0, 0.0, 0.0);
-      glEnable(GL_BLEND);
-      glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-      if (calib_corners.find(tcid) != calib_corners.end()) {
-        const CalibCornerData &cr = calib_corners.at(tcid);
-        const CalibCornerData &cr_rej =
-            cornersOrEmpty(calib_corners_rejected, tcid);
-
-        for (size_t i = 0; i < cr.corners.size(); i++) {
-          // the radius is the threshold used for maximum displacement. The
-          // search region is slightly larger.
-          const float radius = static_cast<float>(cr.radii[i]);
-          const Eigen::Vector2f c = cr.corners[i].cast<float>();
-          pangolin::glDrawCirclePerimeter(c[0], c[1], radius);
-
-          if (show_ids)
-            pangolin::GlFont::I().Text("%d", cr.corner_ids[i]).Draw(c[0], c[1]);
-        }
-
-        pangolin::GlFont::I()
-            .Text("Detected %d corners (%d rejected)", cr.corners.size(),
-                  cr_rej.corners.size())
-            .Draw(5, 50);
-
-        if (show_corners_rejected) {
-          glColor3f(1.0, 0.5, 0.0);
-
-          for (size_t i = 0; i < cr_rej.corners.size(); i++) {
-            // the radius is the threshold used for maximum displacement. The
-            // search region is slightly larger.
-            const float radius = static_cast<float>(cr_rej.radii[i]);
-            const Eigen::Vector2f c = cr_rej.corners[i].cast<float>();
-            pangolin::glDrawCirclePerimeter(c[0], c[1], radius);
-
-            if (show_ids)
-              pangolin::GlFont::I()
-                  .Text("%d", cr_rej.corner_ids[i])
-                  .Draw(c[0], c[1]);
-          }
-        }
-
-      } else {
-        glLineWidth(1.0);
-
-        pangolin::GlFont::I().Text("Corners not processed").Draw(5, 50);
-      }
-    }
-
-    if (show_init_reproj) {
-      glLineWidth(1.0);
-      glColor3f(1.0, 1.0, 0.0);
-      glEnable(GL_BLEND);
-      glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-      if (calib_init_poses.find(tcid) != calib_init_poses.end()) {
-        const CalibInitPoseData &cr = calib_init_poses.at(tcid);
-
-        for (size_t i = 0; i < cr.reprojected_corners.size(); i++) {
-          Eigen::Vector2d c = cr.reprojected_corners[i];
-          pangolin::glDrawCirclePerimeter(c[0], c[1], 3.0);
-
-          if (show_ids) pangolin::GlFont::I().Text("%d", i).Draw(c[0], c[1]);
-        }
-
-        pangolin::GlFont::I()
-            .Text("Initial pose with %d inliers", cr.num_inliers)
-            .Draw(5, 100);
-
-      } else {
-        pangolin::GlFont::I().Text("Initial pose not processed").Draw(5, 100);
-      }
-    }
-
-    if (show_opt) {
-      glLineWidth(1.0);
-      glColor3f(1.0, 0.0, 1.0);
-      glEnable(GL_BLEND);
-      glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-      if (reprojected_corners.find(tcid) != reprojected_corners.end()) {
-        if (calib_corners.count(tcid) > 0 &&
-            calib_corners.at(tcid).corner_ids.size() >= MIN_CORNERS) {
-          const auto &rc = reprojected_corners.at(tcid);
-
-          for (size_t i = 0; i < rc.corners_proj.size(); i++) {
-            if (!rc.corners_proj_success[i]) continue;
-
-            Eigen::Vector2d c = rc.corners_proj[i];
-            pangolin::glDrawCirclePerimeter(c[0], c[1], 3.0);
-
-            if (show_ids) pangolin::GlFont::I().Text("%d", i).Draw(c[0], c[1]);
-          }
-        } else {
-          pangolin::GlFont::I().Text("Too few corners detected.").Draw(5, 150);
-        }
-      }
-    }
-  }
-}
-
-void CamImuCalib::recomputeDataLog() {
-  imu_data_log.Clear();
-  pose_data_log.Clear();
-  mocap_data_log.Clear();
-
-  if (!vio_dataset || vio_dataset->get_accel_data().empty()) return;
-
-  double min_time = vio_dataset->get_accel_data()[0].timestamp_ns * 1e-9;
-
-  const size_t num_imu = std::min(vio_dataset->get_accel_data().size(),
-                                  vio_dataset->get_gyro_data().size());
-  for (size_t i = 0; i < num_imu; i++) {
-    const basalt::AccelData &ad = vio_dataset->get_accel_data()[i];
-    const basalt::GyroData &gd = vio_dataset->get_gyro_data()[i];
-
-    Eigen::Vector3d a_sp(0, 0, 0), g_sp(0, 0, 0);
-
-    if (calib_opt && calib_opt->calibInitialized() &&
-        calib_opt->initialized() &&
-        ad.timestamp_ns >= calib_opt->getSplineMinTimeNs() &&
-        ad.timestamp_ns < calib_opt->getSplineMaxTimeNs()) {
-      Sophus::SE3d pose_sp = calib_opt->getT_w_i(ad.timestamp_ns);
-      Eigen::Vector3d a_sp_w = calib_opt->getTransAccelWorld(ad.timestamp_ns);
-
-      a_sp = calib_opt->getAccelBias().invertCalibration(
-          pose_sp.so3().inverse() * (a_sp_w + calib_opt->getG()));
-
-      g_sp = calib_opt->getGyroBias().invertCalibration(
-          calib_opt->getRotVelBody(ad.timestamp_ns));
-    }
-
-    std::vector<float> vals;
-    double t = ad.timestamp_ns * 1e-9 - min_time;
-    vals.push_back(t);
-
-    for (int k = 0; k < 3; k++) vals.push_back(ad.data[k]);
-    for (int k = 0; k < 3; k++) vals.push_back(a_sp[k]);
-    for (int k = 0; k < 3; k++) vals.push_back(gd.data[k]);
-    for (int k = 0; k < 3; k++) vals.push_back(g_sp[k]);
-
-    imu_data_log.Log(vals);
-  }
-
-  for (size_t i = 0; i < vio_dataset->get_image_timestamps().size(); i++) {
-    int64_t timestamp_ns = vio_dataset->get_image_timestamps()[i];
-
-    TimeCamId tcid(timestamp_ns, 0);
-    const auto &it = calib_init_poses.find(tcid);
-
-    double t = timestamp_ns * 1e-9 - min_time;
-
-    Sophus::SE3d pose_sp, pose_meas;
-    if (calib_opt && calib_opt->initialized() &&
-        timestamp_ns >= calib_opt->getSplineMinTimeNs() &&
-        timestamp_ns < calib_opt->getSplineMaxTimeNs())
-      pose_sp = calib_opt->getT_w_i(timestamp_ns);
-
-    if (it != calib_init_poses.end() && it->second.num_inliers >= MIN_CORNERS &&
-        calib_opt && calib_opt->calibInitialized())
-      pose_meas = it->second.T_a_c * calib_opt->getCamT_i_c(0).inverse();
-
-    Eigen::Vector3d p_sp = pose_sp.translation();
-    Eigen::Vector3d p_meas = pose_meas.translation();
-
-    double angle =
-        pose_sp.unit_quaternion().angularDistance(pose_meas.unit_quaternion()) *
-        180 / M_PI;
-
-    pose_data_log.Log(t, p_meas[0], p_meas[1], p_meas[2], p_sp[0], p_sp[1],
-                      p_sp[2], angle);
-  }
-
-  for (size_t i = 0; i < vio_dataset->get_gt_timestamps().size(); i++) {
-    int64_t timestamp_ns = vio_dataset->get_gt_timestamps()[i];
-
-    if (calib_opt && calib_opt->calibInitialized())
-      timestamp_ns += calib_opt->getMocapTimeOffsetNs();
-
-    double t = timestamp_ns * 1e-9 - min_time;
-
-    Sophus::SE3d pose_sp, pose_mocap;
-    if (calib_opt && calib_opt->calibInitialized()) {
-      if (timestamp_ns < calib_opt->getMinTimeNs() ||
-          timestamp_ns > calib_opt->getMaxTimeNs())
-        continue;
-
-      pose_sp = calib_opt->getT_w_i(timestamp_ns);
-      pose_mocap = calib_opt->getT_w_moc() *
-                   vio_dataset->get_gt_pose_data()[i] *
-                   calib_opt->getT_mark_i();
-    }
-
-    Eigen::Vector3d p_sp = pose_sp.translation();
-    Eigen::Vector3d p_mocap = pose_mocap.translation();
-
-    double angle = pose_sp.unit_quaternion().angularDistance(
-                       pose_mocap.unit_quaternion()) *
-                   180 / M_PI;
-
-    Eigen::Vector3d rot_vel(0, 0, 0);
-    if (i > 0) {
-      double dt = (vio_dataset->get_gt_timestamps()[i] -
-                   vio_dataset->get_gt_timestamps()[i - 1]) *
-                  1e-9;
-
-      rot_vel = (vio_dataset->get_gt_pose_data()[i - 1].so3().inverse() *
-                 vio_dataset->get_gt_pose_data()[i].so3())
-                    .log() /
-                dt;
-    }
-
-    std::vector<double> valsd = {t,          p_mocap[0], p_mocap[1], p_mocap[2],
-                                 p_sp[0],    p_sp[1],    p_sp[2],    angle,
-                                 rot_vel[0], rot_vel[1], rot_vel[2]};
-
-    std::vector<float> vals(valsd.begin(), valsd.end());
-
-    mocap_data_log.Log(vals);
-  }
-}
-
-void CamImuCalib::drawPlots() {
-  plotter->ClearSeries();
-  plotter->ClearMarkers();
-
-  if (show_accel) {
-    if (show_data) {
-      plotter->AddSeries("$0", "$1", pangolin::DrawingModeDashed,
-                         pangolin::Colour::Red(), "a x");
-      plotter->AddSeries("$0", "$2", pangolin::DrawingModeDashed,
-                         pangolin::Colour::Green(), "a y");
-      plotter->AddSeries("$0", "$3", pangolin::DrawingModeDashed,
-                         pangolin::Colour::Blue(), "a z");
-    }
-
-    if (show_spline) {
-      plotter->AddSeries("$0", "$4", pangolin::DrawingModeLine,
-                         pangolin::Colour::Red(), "a x Spline");
-      plotter->AddSeries("$0", "$5", pangolin::DrawingModeLine,
-                         pangolin::Colour::Green(), "a y Spline");
-      plotter->AddSeries("$0", "$6", pangolin::DrawingModeLine,
-                         pangolin::Colour::Blue(), "a z Spline");
-    }
-  }
-
-  if (show_gyro) {
-    if (show_data) {
-      plotter->AddSeries("$0", "$7", pangolin::DrawingModeDashed,
-                         pangolin::Colour::Red(), "g x");
-      plotter->AddSeries("$0", "$8", pangolin::DrawingModeDashed,
-                         pangolin::Colour::Green(), "g y");
-      plotter->AddSeries("$0", "$9", pangolin::DrawingModeDashed,
-                         pangolin::Colour::Blue(), "g z");
-    }
-
-    if (show_spline) {
-      plotter->AddSeries("$0", "$10", pangolin::DrawingModeLine,
-                         pangolin::Colour::Red(), "g x Spline");
-      plotter->AddSeries("$0", "$11", pangolin::DrawingModeLine,
-                         pangolin::Colour::Green(), "g y Spline");
-      plotter->AddSeries("$0", "$12", pangolin::DrawingModeLine,
-                         pangolin::Colour::Blue(), "g z Spline");
-    }
-  }
-
-  if (show_pos) {
-    if (show_data) {
-      plotter->AddSeries("$0", "$1", pangolin::DrawingModeDashed,
-                         pangolin::Colour::Red(), "p x", &pose_data_log);
-      plotter->AddSeries("$0", "$2", pangolin::DrawingModeDashed,
-                         pangolin::Colour::Green(), "p y", &pose_data_log);
-      plotter->AddSeries("$0", "$3", pangolin::DrawingModeDashed,
-                         pangolin::Colour::Blue(), "p z", &pose_data_log);
-    }
-
-    if (show_spline) {
-      plotter->AddSeries("$0", "$4", pangolin::DrawingModeLine,
-                         pangolin::Colour::Red(), "p x Spline", &pose_data_log);
-      plotter->AddSeries("$0", "$5", pangolin::DrawingModeLine,
-                         pangolin::Colour::Green(), "p y Spline",
-                         &pose_data_log);
-      plotter->AddSeries("$0", "$6", pangolin::DrawingModeLine,
-                         pangolin::Colour::Blue(), "p z Spline",
-                         &pose_data_log);
-    }
-  }
-
-  if (show_rot_error) {
-    plotter->AddSeries("$0", "$7", pangolin::DrawingModeLine,
-                       pangolin::Colour::White(), "rot error", &pose_data_log);
-  }
-
-  if (show_mocap) {
-    if (show_data) {
-      plotter->AddSeries("$0", "$1", pangolin::DrawingModeDashed,
-                         pangolin::Colour::Red(), "p x", &mocap_data_log);
-      plotter->AddSeries("$0", "$2", pangolin::DrawingModeDashed,
-                         pangolin::Colour::Green(), "p y", &mocap_data_log);
-      plotter->AddSeries("$0", "$3", pangolin::DrawingModeDashed,
-                         pangolin::Colour::Blue(), "p z", &mocap_data_log);
-    }
-
-    if (show_spline) {
-      plotter->AddSeries("$0", "$4", pangolin::DrawingModeLine,
-                         pangolin::Colour::Red(), "p x Spline",
-                         &mocap_data_log);
-      plotter->AddSeries("$0", "$5", pangolin::DrawingModeLine,
-                         pangolin::Colour::Green(), "p y Spline",
-                         &mocap_data_log);
-      plotter->AddSeries("$0", "$6", pangolin::DrawingModeLine,
-                         pangolin::Colour::Blue(), "p z Spline",
-                         &mocap_data_log);
-    }
-  }
-
-  if (show_mocap_rot_error) {
-    plotter->AddSeries("$0", "$7", pangolin::DrawingModeLine,
-                       pangolin::Colour::White(), "rot error", &mocap_data_log);
-  }
-
-  if (show_mocap_rot_vel) {
-    plotter->AddSeries("$0", "$8", pangolin::DrawingModeLine,
-                       pangolin::Colour(1, 1, 0), "rot vel x", &mocap_data_log);
-    plotter->AddSeries("$0", "$9", pangolin::DrawingModeLine,
-                       pangolin::Colour(1, 0, 1), "rot vel y", &mocap_data_log);
-    plotter->AddSeries("$0", "$10", pangolin::DrawingModeLine,
-                       pangolin::Colour(0, 1, 1), "rot vel z", &mocap_data_log);
-  }
-
-  const size_t frame_id = shownFrame();
-  double min_time = vio_dataset->get_accel_data().empty()
-                        ? vio_dataset->get_image_timestamps()[0] * 1e-9
-                        : vio_dataset->get_accel_data()[0].timestamp_ns * 1e-9;
-
-  int64_t timestamp = vio_dataset->get_image_timestamps()[frame_id];
-  if (calib_opt && calib_opt->calibInitialized())
-    timestamp += calib_opt->getCamTimeOffsetNs();
-
-  double t = timestamp * 1e-9 - min_time;
-  plotter->AddMarker(pangolin::Marker::Vertical, t, pangolin::Marker::Equal,
-                     pangolin::Colour::White());
 }
 
 bool CamImuCalib::hasCorners() const { return !calib_corners.empty(); }

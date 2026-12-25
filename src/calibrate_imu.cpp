@@ -82,8 +82,7 @@ static bool optionsAreValid(const std::vector<double> &noise,
           gui_press.end();
   if (time_offset_asked && !solves) {
     std::cerr << "ERROR: --opt-cam-time-offset needs optimize or run_all in "
-                 "--gui-press; "
-                 "in the window, tick opt_cam_time_offset instead"
+                 "--gui-press; the app frees the offset by itself"
               << std::endl;
     return false;
   }
@@ -120,8 +119,8 @@ static void addScriptOptions(CLI::App &app,
                opt_cam_time_offset,
                "Whether the optimize of --gui-press also estimates the "
                "camera-IMU time offset, on by default: it solves with the "
-               "offset fixed until converged, then again with it free. No "
-               "effect on the window.");
+               "offset fixed until converged, then again with it free. The "
+               "app always does both.");
   app.add_flag("--opt-intr", opt_intr,
                "Start with opt_intr ticked, so optimize also changes the "
                "camera intrinsics. Not advised. Switched off again, with a "
@@ -207,10 +206,7 @@ int main(int argc, char **argv) {
 
   addScriptOptions(app, cam_topics, gui_press, gui_quit, opt_cam_time_offset,
                    opt_intr);
-  bool pangolin = false;
   bool no_browser = false;
-  app.add_flag("--pangolin", pangolin,
-               "Open the old Pangolin window instead of the browser app.");
   app.add_flag("--no-browser", no_browser,
                "Start the browser app without opening a browser; open the "
                "printed address yourself, for example over SSH.");
@@ -221,7 +217,7 @@ int main(int argc, char **argv) {
     return app.exit(e);
   }
   if (!runOptionsGiven(app, {"--dataset-path", "--dataset-type", "--aprilgrid", "--result-path"},
-                       !gui_quit && !pangolin && gui_press.empty())) {
+                       !gui_quit && gui_press.empty())) {
     return 1;
   }
 
@@ -231,12 +227,12 @@ int main(int argc, char **argv) {
   // matters for scripted presses.
   const bool time_offset_asked = opt_cam_time_offset &&
                                  app.count("--opt-cam-time-offset") > 0 &&
-                                 (gui_quit || pangolin || !gui_press.empty());
+                                 (gui_quit || !gui_press.empty());
   if (!optionsAreValid(noise, gui_press, time_offset_asked)) return 1;
 
   // Without presses the app starts at once, so a second start finds the
   // running one before reading anything.
-  const bool app_mode = !gui_quit && !pangolin;
+  const bool app_mode = !gui_quit;
   if (!app_mode || !gui_press.empty()) {
     // WHY: an exception from a stage, for example a file it cannot read, ended
     // the program with an abort instead of exit 1.
@@ -245,7 +241,7 @@ int main(int argc, char **argv) {
       basalt::CamImuCalib cv(
           dataset_path, dataset_type, aprilgrid_path, result_path,
           cache_dataset_name, skip_images, noise,
-          /*show_gui=*/true, save_yaml, /*open_window=*/pangolin && !gui_quit);
+          /*show_gui=*/true, save_yaml);
 
       cv.setCamTopics(cam_topics);
       cv.setOptCamTimeOffset(opt_cam_time_offset);
@@ -258,10 +254,6 @@ int main(int argc, char **argv) {
         code = cv.pressButton(gui_press[i]);
       }
       if (gui_quit) return code;
-      if (pangolin) {
-        cv.renderingLoop();
-        return 0;
-      }
     } catch (const std::exception &e) {
       std::cerr << "ERROR: " << e.what() << std::endl;
       return 1;

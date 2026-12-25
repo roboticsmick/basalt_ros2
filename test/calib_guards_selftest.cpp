@@ -41,7 +41,6 @@
 #include <basalt/serialization/headers_serialization.h>
 #include <basalt/utils/filesystem.h>
 #include <cereal/archives/json.hpp>
-#include <pangolin/var/var.h>
 #include <rosbag2_cpp/writer.hpp>
 #include <sensor_msgs/msg/image.hpp>
 
@@ -1668,37 +1667,6 @@ bool runAllResetsSolverOptions() {
   return check(ok, "run_all_resets_solver_options");
 }
 
-// A widget attached to a solver option reads and writes the field itself,
-// including the log-scale slider. Uses names no calibrator registers.
-bool windowWidgetsEditSolverOptions() {
-  // Static: Pangolin keeps a reference to an attached field until exit.
-  static basalt::CamSolverOptions opts;
-  static basalt::CamImuSolverOptions imu_opts;
-  basalt::CamCalib::attachSolverOptions(opts, "selftest");
-  basalt::CamImuCalib::attachSolverOptions(imu_opts, "selftest_imu");
-  pangolin::Var<bool> tick("selftest.opt_intr");
-  pangolin::Var<double> slider("selftest.stop_thresh");
-  tick = false;
-  slider = 2e-9;
-  bool ok = !opts.opt_intr && opts.stop_thresh == 2e-9;
-  opts.opt_intr = true;
-  opts.stop_thresh = 1e-6;
-  ok = ok && tick.Get() && slider.Get() == 1e-6 && slider.Meta().logscale;
-  pangolin::Var<bool> imu_tick("selftest_imu.opt_cam_time_offset");
-  imu_tick = true;
-  ok = ok && imu_opts.opt_cam_time_offset;
-  // A second attach under a used name throws, which is why only one
-  // calibrator with a window may exist per process.
-  bool threw = false;
-  try {
-    basalt::CamCalib::attachSolverOptions(opts, "selftest");
-  } catch (const std::exception &) {
-    threw = true;
-  }
-  ok = ok && threw;
-  return check(ok, "window_widgets_edit_solver_options");
-}
-
 // A four-term camera result switches opt_intr off in the camera-IMU step,
 // which would otherwise free k3 to k6. Any other result keeps it, with a
 // warning.
@@ -2075,7 +2043,6 @@ int main() {
   if (!splineKeepsItsCorners()) return 1;
   if (!recordedPoseRule()) return 1;
   if (!runAllResetsSolverOptions()) return 1;
-  if (!windowWidgetsEditSolverOptions()) return 1;
   if (!fourTermResultLocksIntrinsics()) return 1;
   if (!yamlAndJsonLoadTheSame()) return 1;
   if (!yamlReaderLimits()) return 1;

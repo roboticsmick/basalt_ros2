@@ -34,19 +34,13 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #pragma once
 
-#include <pangolin/var/var.h>
-#include <pangolin/display/image_view.h>
-#include <pangolin/gl/gldraw.h>
-#include <pangolin/image/image.h>
-#include <pangolin/image/image_io.h>
-#include <pangolin/image/typed_image.h>
-#include <pangolin/pangolin.h>
-
 #include <Eigen/Dense>
 
 #include <atomic>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <thread>
@@ -65,9 +59,8 @@ class SplineOptimization;
 
 class CamImuCalib {
  public:
-  /// @brief Read the grid and, with a window, open it. The dataset and the
-  /// camera calibration are read by load_dataset, and the solver is set up
-  /// there and by init_opt.
+  /// @brief Read the grid. The dataset and the camera calibration are read
+  /// by load_dataset, and the solver is set up there and by init_opt.
   /// @param dataset_path recording to read: folder or bag file.
   /// @param dataset_type reader for it, as --dataset-type.
   /// @param aprilgrid_path grid description JSON.
@@ -76,21 +69,17 @@ class CamImuCalib {
   /// @param skip_images as --skip-images.
   /// @param imu_noise accelerometer noise, gyroscope noise, accelerometer
   /// bias and gyroscope bias standard deviations, in that order.
-  /// @param show_gui false for a run with no buttons: no window, and corner
-  /// detection finishes before its call returns.
+  /// @param show_gui false for a run with no buttons: corner detection
+  /// finishes before its call returns.
   /// @param save_yaml also write calibration.yaml, the format
   /// visual_odometer_node reads.
-  /// @param open_window false for --gui-quit: the buttons behave as with
-  /// show_gui, but no window or plot is made. Ignored without show_gui.
   CamImuCalib(const std::string &dataset_path, const std::string &dataset_type,
               const std::string &aprilgrid_path, const std::string &cache_path,
               const std::string &cache_dataset_name, int skip_images,
               const std::vector<double> &imu_noise, bool show_gui = true,
-              bool save_yaml = false, bool open_window = true);
+              bool save_yaml = false);
 
   ~CamImuCalib();
-
-  void initGui();
 
   /// Upper bound on optimiser iterations of one pass of a scripted optimize
   /// press; setOptCamTimeOffset() adds a second pass.
@@ -147,12 +136,6 @@ class CamImuCalib {
   void shareCameraStep(VioDatasetPtr dataset, const CalibCornerMap &corners,
                        const CalibCornerMap &rejected);
 
-  void setNumCameras(size_t n);
-
-  void renderingLoop();
-
-  void computeProjections();
-
   /// @brief Detect the AprilGrid corners on a separate thread and cache them.
   /// Needs a dataset.
   void detectCorners();
@@ -192,24 +175,17 @@ class CamImuCalib {
   /// before init_mocap; reports a failed write.
   void saveMocapCalib();
 
-  void drawImageOverlay(pangolin::View &v, size_t cam_id);
-
-  void recomputeDataLog();
-
-  void drawPlots();
-
   bool hasCorners() const;
 
   void setOptIntrinsics(bool opt) { solver_opts_.opt_intr = opt; }
 
   /// @brief Make a scripted optimize press solve twice: with the camera time
   /// offset fixed until converged, then with it free. Off until called;
-  /// basalt_calibrate_imu turns it on. No effect on the optimize button and
-  /// opt_until_converge of the window.
+  /// basalt_calibrate_imu turns it on.
   void setOptCamTimeOffset(bool opt) { free_time_offset_ = opt; }
 
-  /// @brief Refuse a load that needs more than the free RAM, as a window
-  /// does, also without a window (the browser app).
+  /// @brief Refuse a load that needs more than the free RAM, for the browser
+  /// app.
   /// @param refuse true to refuse, false to warn only.
   void setRefuseLowRam(bool refuse) { refuse_low_ram_ = refuse; }
 
@@ -226,40 +202,10 @@ class CamImuCalib {
     cam_topics_ = topics;
   }
 
-  /// @brief Bind a window's solver option widgets to the fields of opts.
-  /// @param opts options the widgets read and write; Pangolin keeps a
-  /// reference to them until the process ends.
-  /// @param prefix widget name prefix, "ui" for the window's panel.
-  /// @throws std::runtime_error when a widget of that name exists already.
-  /// @note The panel lists widgets in registration order, so call this before
-  /// initGui, which adds the buttons after these.
-  static void attachSolverOptions(CamImuSolverOptions &opts,
-                                  const std::string &prefix) {
-    // WHY: Attach throws when the name exists, and Pangolin keeps a reference
-    // to the field until the process ends. Only one calibrator with a window
-    // may exist per process, which holds for both executables.
-    const auto tick = [&prefix](const char *name, bool &field) {
-      pangolin::Var<bool>::Attach(prefix + "." + name, field, false, true);
-    };
-    tick("opt_intr", opts.opt_intr);
-    tick("opt_poses", opts.opt_poses);
-    tick("opt_corners", opts.opt_corners);
-    tick("opt_cam_time_offset", opts.opt_cam_time_offset);
-    tick("opt_imu_scale", opts.opt_imu_scale);
-    tick("opt_mocap", opts.opt_mocap);
-    pangolin::Var<double>::Attach(prefix + ".huber_thresh", opts.huber_thresh,
-                                  0.1, 10.0);
-    tick("opt_until_converge", opts.opt_until_convg);
-    pangolin::Var<double>::Attach(prefix + ".stop_thresh", opts.stop_thresh,
-                                  1e-10, 0.01, true);
-  }
-
  private:
   /// @brief Print the opt_intr decision when it differs from the last one.
   /// @param rule result of CamImuSolverOptions::applyIntrinsicsRule.
   void reportIntrinsicsRule(IntrinsicsRule rule);
-
-  static constexpr int UI_WIDTH = 300;
 
   /// @brief Whether a dataset is loaded; prints an error when it is not.
   bool datasetReady() const;
@@ -268,9 +214,6 @@ class CamImuCalib {
   /// @return the dataset, or null after an error message when it cannot be
   /// read or has no image.
   VioDatasetPtr readDataset() const;
-
-  /// @brief Frame chosen on the slider, put back into its range first.
-  size_t shownFrame();
 
   /// @brief Load calibration.json into a new solver for loadDataset.
   /// @param num_cams cameras in the dataset.
@@ -329,11 +272,11 @@ class CamImuCalib {
                     Eigen::Vector3d &g_a_init) const;
 
   /// Action of a panel button. pressButton runs optimizeToConvergence for
-  /// "optimize"; a click runs one step.
+  /// "optimize".
   using ButtonAction = void (CamImuCalib::*)();
 
   /// @brief Every panel button with its action, in display order. The one
-  /// list behind initGui(), buttonNames() and pressButton().
+  /// list behind buttonNames() and pressButton().
   static const std::vector<std::pair<std::string, ButtonAction>> &buttons();
 
   /// @brief optimize for pressButton: iterate until converged, and once more
@@ -353,9 +296,6 @@ class CamImuCalib {
   /// because corner detection sets it from its own thread.
   std::atomic<bool> action_ok_{false};
 
-  /// The detection thread owns the corner maps while this is true.
-  std::atomic<bool> detecting_{false};
-
   VioDatasetPtr vio_dataset;
 
   CalibCornerMap calib_corners;
@@ -365,8 +305,6 @@ class CamImuCalib {
   std::shared_ptr<std::thread> processing_thread;
 
   std::shared_ptr<SplineOptimization<5, double>> calib_opt;
-
-  std::map<TimeCamId, ProjectedCornerData> reprojected_corners;
 
   std::string dataset_path;
   std::string dataset_type;
@@ -385,10 +323,6 @@ class CamImuCalib {
   std::vector<std::string> cam_topics_;  //!< empty = every image topic
 
   bool show_gui;
-  /// The Pangolin window and its plots exist. False with show_gui for
-  /// --gui-press with --gui-quit: the buttons behave as in the window, but
-  /// nothing is drawn.
-  bool window_;
   bool save_yaml_;
   bool free_time_offset_ = false;  //!< set by setOptCamTimeOffset()
 
@@ -406,7 +340,7 @@ class CamImuCalib {
   /// @return as for pressButton.
   int pressStep(const std::string &name);
 
-  /// @brief run_all as a window button; the result goes to action_ok_.
+  /// @brief run_all as an entry of buttons(); the result goes to action_ok_.
   void runAllButton();
 
   const size_t MIN_CORNERS = 15;
@@ -423,39 +357,10 @@ class CamImuCalib {
   };
   LastStep last_step_;
 
-  //////////////////////
-
-  pangolin::Var<int> show_frame;
-
-  pangolin::Var<bool> show_corners;
-  pangolin::Var<bool> show_corners_rejected;
-  pangolin::Var<bool> show_init_reproj;
-  pangolin::Var<bool> show_opt;
-  pangolin::Var<bool> show_ids;
-
-  pangolin::Var<bool> show_accel;
-  pangolin::Var<bool> show_gyro;
-  pangolin::Var<bool> show_pos;
-  pangolin::Var<bool> show_rot_error;
-
-  pangolin::Var<bool> show_mocap;
-  pangolin::Var<bool> show_mocap_rot_error;
-  pangolin::Var<bool> show_mocap_rot_vel;
-
-  pangolin::Var<bool> show_spline;
-  pangolin::Var<bool> show_data;
-
-  /// Solver options. With a window, its tick boxes and sliders edit these.
+  /// Solver options.
   CamImuSolverOptions solver_opts_;
   /// Last opt_intr decision printed by reportIntrinsicsRule.
   IntrinsicsRule last_intrinsics_rule_ = IntrinsicsRule::OFF;
-
-  pangolin::Plotter *plotter = nullptr;
-  pangolin::View *img_view_display = nullptr;
-
-  std::vector<std::shared_ptr<pangolin::ImageView>> img_view;
-
-  pangolin::DataLog imu_data_log, pose_data_log, mocap_data_log, vign_data_log;
 };
 
 }  // namespace basalt

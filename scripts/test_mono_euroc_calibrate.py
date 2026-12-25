@@ -844,34 +844,30 @@ def _run_gui(dataset: Path, result: Path, grid: Path, cam_types: list[str], pres
 
 
 def _no_window_env() -> dict[str, str]:
-    """Environment with no display and no Pangolin window address, so a run that opens a window fails."""
-    hidden = ('DISPLAY', 'WAYLAND_DISPLAY', 'PANGOLIN_WINDOW_URI')
+    """Environment with no display, so a run that needs one fails."""
+    hidden = ('DISPLAY', 'WAYLAND_DISPLAY')
     return {key: value for key, value in os.environ.items() if key not in hidden}
 
 
 def test_gui_quit_opens_no_window(tmp_path: Path, frames) -> None:
-    """--gui-press with --gui-quit needed a window, so scripts had to set PANGOLIN_WINDOW_URI=headless://."""
+    """--gui-press with --gui-quit runs with no display, and the old window's flag is gone."""
     grid = _aprilgrid(tmp_path)
     dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
     scripted = _run_gui(dataset, tmp_path / 'out', grid, ['pinhole'], ('load_dataset',))
     assert scripted.returncode == 0, scripted.stdout[-2000:] + scripted.stderr[-2000:]
-    # With --pangolin and without --gui-quit the window opens, which this environment refuses.
+    # The old window is removed, so its flag is refused before anything is read.
     cmd = [str(BINARY), '--pangolin', '--dataset-path', str(dataset), '--dataset-type', 'euroc', '--aprilgrid',
            str(grid), '--result-path', str(tmp_path / 'window'), '--cam-types', 'pinhole']
     window = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=_no_window_env())
-    assert window.returncode == 1 and 'Failed to open X display' in window.stderr, window.stderr[-2000:]
+    assert window.returncode != 0 and '--pangolin' in window.stderr, window.stderr[-2000:]
+    assert not (tmp_path / 'window').exists()
 
 
 CAMERA_BUTTONS = ('run_all', 'load_dataset', 'detect_corners', 'init_cam_intr', 'init_cam_poses', 'init_cam_extr',
                   'init_opt', 'optimize', 'save_calib', 'compute_vign')
-PANGOLIN_TEXT = ('Pangolin', 'X display', 'GL error')
 
 
 WARM_CAMERA_CODE = 0
-
-
-def _no_pangolin_text(proc: subprocess.CompletedProcess[str]) -> bool:
-    return not any(text in proc.stderr for text in PANGOLIN_TEXT)
 
 
 def test_gui_quit_presses_every_camera_button_without_a_window(tmp_path: Path, frames) -> None:
@@ -883,7 +879,6 @@ def test_gui_quit_presses_every_camera_button_without_a_window(tmp_path: Path, f
     press = ('load_dataset', *CAMERA_BUTTONS[2:], 'run_all', *CAMERA_BUTTONS[2:])
     proc = _run_gui(dataset, tmp_path / 'out', grid, ['pinhole-radtan8'], press)
     assert proc.returncode == WARM_CAMERA_CODE, proc.stdout[-3000:] + proc.stderr[-3000:]
-    assert _no_pangolin_text(cold) and _no_pangolin_text(proc), cold.stderr[-1000:] + proc.stderr[-1000:]
     assert 'run_all finished with exit code 0' in proc.stdout
 
 
@@ -2615,7 +2610,6 @@ def test_imu_gui_quit_presses_every_button_without_a_window(tmp_path: Path, moti
     after = _run_imu_gui(motion_bag, result, grid, (*IMU_SOLVE[:6], button))
     # save_mocap_calib needs init_mocap first; every other button works after a solve.
     assert after.returncode == (1 if button == 'save_mocap_calib' else 0), after.stdout[-2000:] + after.stderr[-2000:]
-    assert _no_pangolin_text(alone) and _no_pangolin_text(after), alone.stderr[-1000:] + after.stderr[-1000:]
     assert 'Optimization Converged !!' in after.stdout
 
 

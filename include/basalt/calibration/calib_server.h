@@ -47,7 +47,7 @@ bool showRunningApp(bool open_browser);
 int runCalibServer(CalibApp &app, const CalibServerOptions &options);
 
 /// @brief What basalt_calibrate and basalt_calibrate_imu do without
-/// --no-gui, --gui-quit or --pangolin: show the running app, or start one
+/// --no-gui or --gui-quit: show the running app, or start one
 /// with these settings and serve it.
 /// @param config settings from the command line.
 /// @param open_browser false for --no-browser.

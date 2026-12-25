@@ -131,20 +131,17 @@ static void addGuiScriptOptions(CLI::App &app,
                "converge, else 0.");
 }
 
-/// @brief Run the GUI: scripted button presses first, then the window.
-/// @return with gui_quit the worst exit code of the presses, else 0.
-static int runGui(basalt::CamCalib &cv,
-                  const std::vector<std::string> &gui_press, bool gui_quit) {
+/// @brief Press the --gui-press buttons in order.
+/// @return the worst exit code of the presses.
+static int pressButtons(basalt::CamCalib &cv,
+                        const std::vector<std::string> &gui_press) {
   int worst = 0;
   for (const std::string &name : gui_press) {
     worst = basalt::worseExitCode(worst, cv.pressButton(name));
   }
   // WHY: only the run_all code was returned, so a script whose stepwise
   // button failed still exited 0.
-  if (gui_quit) return worst;
-
-  cv.renderingLoop();
-  return 0;
+  return worst;
 }
 
 /// @brief Check that the options a run reads were all given, or, for the
@@ -193,7 +190,6 @@ int main(int argc, char **argv) {
   std::vector<std::string> gui_press;
   bool gui_quit = false;
   std::vector<std::string> cam_topics;
-  bool pangolin = false;
   bool no_browser = false;
   std::vector<double> imu_noise = {0.02, 0.0005, 0.001, 0.0001};
   CLI::App app{"Calibrate cameras"};
@@ -227,8 +223,6 @@ int main(int argc, char **argv) {
 
   addRunOptions(app, holdout_every, radtan8_terms, reject_px);
   addGuiScriptOptions(app, gui_press, gui_quit);
-  app.add_flag("--pangolin", pangolin,
-               "Open the old Pangolin window instead of the browser app.");
   app.add_flag("--no-browser", no_browser,
                "Start the browser app without opening a browser; open the "
                "printed address yourself, for example over SSH.");
@@ -247,7 +241,7 @@ int main(int argc, char **argv) {
     return app.exit(e);
   }
   if (!runOptionsGiven(app, {"--dataset-path", "--dataset-type", "--aprilgrid", "--result-path", "--cam-types"},
-                       !no_gui && !gui_quit && !pangolin && gui_press.empty())) {
+                       !no_gui && !gui_quit && gui_press.empty())) {
     return 1;
   }
 
@@ -258,17 +252,15 @@ int main(int argc, char **argv) {
 
   // Without presses the app starts at once, so a second start finds the
   // running one before reading anything.
-  const bool app_mode = !no_gui && !gui_quit && !pangolin;
+  const bool app_mode = !no_gui && !gui_quit;
   if (!app_mode || !gui_press.empty()) {
     // WHY: an exception from a stage, for example a file it cannot read, ended
     // the program with an abort instead of exit 1.
     try {
       const bool save_yaml = (output_format == "yaml");
-      // --gui-quit never shows the window, so it opens none and needs no
-      // display.
       basalt::CamCalib cv(dataset_path, dataset_type, aprilgrid_path, result_path,
                           cache_dataset_name, skip_images, cam_types, !no_gui,
-                          save_yaml, /*open_window=*/pangolin && !gui_quit);
+                          save_yaml);
 
       cv.setHoldoutEvery(holdout_every);
       cv.setRadtan8Terms(radtan8_terms);
@@ -276,9 +268,9 @@ int main(int argc, char **argv) {
       cv.setCamTopics(cam_topics);
 
       if (no_gui) return cv.runHeadless(basalt::CamCalib::MAX_OPT_ITERATIONS);
-      if (gui_quit || pangolin) return runGui(cv, gui_press, gui_quit);
-      // The browser app: scripted presses first, as before the window.
-      if (!gui_press.empty()) (void)runGui(cv, gui_press, /*gui_quit=*/true);
+      if (gui_quit) return pressButtons(cv, gui_press);
+      // The browser app: scripted presses first.
+      (void)pressButtons(cv, gui_press);
     } catch (const std::exception &e) {
       std::cerr << "ERROR: " << e.what() << std::endl;
       return 1;

@@ -59,7 +59,7 @@ CamCalib::CamCalib(const std::string &dataset_path,
                    const std::string &cache_path,
                    const std::string &cache_dataset_name, int skip_images,
                    const std::vector<std::string> &cam_types, bool show_gui,
-                   bool save_yaml, bool open_window)
+                   bool save_yaml)
     : dataset_path(dataset_path),
       dataset_type(dataset_type),
       april_grid(aprilgrid_path),
@@ -68,72 +68,13 @@ CamCalib::CamCalib(const std::string &dataset_path,
       skip_images(skip_images),
       cam_types(cam_types),
       show_gui(show_gui),
-      window_(show_gui && open_window),
-      save_yaml_(save_yaml),
-      show_frame("ui.show_frame", 0, 0, 1500),
-      show_corners("ui.show_corners", true, false, true),
-      show_corners_rejected("ui.show_corners_rejected", false, false, true),
-      show_init_reproj("ui.show_init_reproj", false, false, true),
-      show_opt("ui.show_opt", true, false, true),
-      show_vign("ui.show_vign", false, false, true),
-      show_ids("ui.show_ids", false, false, true) {
-  if (window_) {
-    attachSolverOptions(solver_opts_, "ui");
-    initGui();
-  }
-
+      save_yaml_(save_yaml) {
   if (!fs::exists(cache_path)) {
     fs::create_directory(cache_path);
-  }
-
-  pangolin::ColourWheel cw;
-  for (int i = 0; i < 20; i++) {
-    cam_colors.emplace_back(cw.GetUniqueColour());
   }
 }
 
 CamCalib::~CamCalib() { waitForDetection(); }
-
-void CamCalib::initGui() {
-  pangolin::CreateWindowAndBind("Main", 1600, 1000);
-
-  pangolin::CreatePanel("ui").SetBounds(0.0, 1.0, 0.0,
-                                        pangolin::Attach::Pix(UI_WIDTH));
-
-  img_view_display =
-      &pangolin::CreateDisplay()
-           .SetBounds(0.5, 1.0, pangolin::Attach::Pix(UI_WIDTH), 1.0)
-           .SetLayout(pangolin::LayoutEqual);
-
-  pangolin::View &vign_plot_display =
-      pangolin::CreateDisplay().SetBounds(0.0, 0.5, 0.72, 1.0);
-
-  vign_plotter.reset(new pangolin::Plotter(&vign_data_log, 0.0, 1000.0, 0.0,
-                                           1.0, 0.01f, 0.01f));
-  vign_plot_display.AddDisplay(*vign_plotter);
-
-  pangolin::View &polar_error_display = pangolin::CreateDisplay().SetBounds(
-      0.0, 0.5, pangolin::Attach::Pix(UI_WIDTH), 0.43);
-
-  polar_plotter.reset(
-      new pangolin::Plotter(nullptr, 0.0, 120.0, 0.0, 1.0, 0.01f, 0.01f));
-  polar_error_display.AddDisplay(*polar_plotter);
-
-  pangolin::View &azimuthal_plot_display =
-      pangolin::CreateDisplay().SetBounds(0.0, 0.5, 0.45, 0.7);
-
-  azimuth_plotter.reset(
-      new pangolin::Plotter(nullptr, -180.0, 180.0, 0.0, 1.0, 0.01f, 0.01f));
-  azimuthal_plot_display.AddDisplay(*azimuth_plotter);
-
-  for (const auto &button : buttons()) {
-    const ButtonAction action = button.second;
-    pangolin::Var<std::function<void(void)>> var(
-        "ui." + button.first, [this, action]() { (void)action(*this); });
-  }
-
-  setNumCameras(1);
-}
 
 const std::vector<std::pair<std::string, CamCalib::ButtonAction>> &
 CamCalib::buttons() {
@@ -563,94 +504,11 @@ bool CamCalib::computeVign() {
   ve.optimize();
   ve.compute_error(&reprojected_vignette_error);
 
-  std::vector<std::vector<float>> vign_data;
-  ve.compute_data_log(vign_data);
-  vign_data_log.Clear();
-  for (const auto &v : vign_data) vign_data_log.Log(v);
-
-  // WHY: vign_plotter exists only with a window, and --gui-press with
-  // --gui-quit presses this button without one.
-  if (window_) {
-    vign_plotter->ClearSeries();
-    vign_plotter->ClearMarkers();
-
-    for (size_t i = 0; i < calib_opt->calib->intrinsics.size(); i++) {
-      vign_plotter->AddSeries("$i", "$" + std::to_string(2 * i),
-                              pangolin::DrawingModeLine, cam_colors[i],
-                              "vignette camera " + std::to_string(i));
-    }
-
-    vign_plotter->ScaleViewSmooth(vign_data_log.Samples() / 1000.0f, 1.0f, 0.0f,
-                                  0.5f);
-  }
-
   calib_opt->setVignette(ve.get_vign_param());
 
   if (!ve.save_vign_png(cache_path)) return false;
   std::cout << "Saved vignette png files to " << cache_path << std::endl;
   return true;
-}
-
-void CamCalib::setNumCameras(size_t n) {
-  while (img_view.size() < n && window_) {
-    std::shared_ptr<pangolin::ImageView> iv(new pangolin::ImageView);
-
-    size_t idx = img_view.size();
-    img_view.push_back(iv);
-
-    img_view_display->AddDisplay(*iv);
-    iv->extern_draw_function = std::bind(&CamCalib::drawImageOverlay, this,
-                                         std::placeholders::_1, idx);
-  }
-}
-
-size_t CamCalib::shownFrame() {
-  BASALT_ASSERT(vio_dataset && !vio_dataset->get_image_timestamps().empty());
-  const int last =
-      static_cast<int>(vio_dataset->get_image_timestamps().size()) - 1;
-  const int frame = show_frame;
-  // WHY: a slider can be dragged past its range, which read past the last
-  // timestamp.
-  const int clamped = std::max(0, std::min(frame, last));
-  if (clamped != frame) show_frame = clamped;
-  return static_cast<size_t>(clamped);
-}
-
-void CamCalib::renderingLoop() {
-  while (!pangolin::ShouldQuit()) {
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-    if (vio_dataset.get()) {
-      if (show_frame.GuiChanged()) {
-        const size_t frame_id = shownFrame();
-        int64_t timestamp = vio_dataset->get_image_timestamps()[frame_id];
-
-        const std::vector<ImageData> &img_vec =
-            vio_dataset->get_image_data(timestamp);
-
-        for (size_t cam_id = 0; cam_id < vio_dataset->get_num_cams(); cam_id++)
-          if (img_vec[cam_id].img.get()) {
-            pangolin::GlPixFormat fmt;
-            fmt.glformat = GL_LUMINANCE;
-            fmt.gltype = GL_UNSIGNED_SHORT;
-            fmt.scalable_internal_format = GL_LUMINANCE16;
-
-            img_view[cam_id]->SetImage(
-                img_vec[cam_id].img->ptr, img_vec[cam_id].img->w,
-                img_vec[cam_id].img->h, img_vec[cam_id].img->pitch, fmt);
-          } else {
-            img_view[cam_id]->Clear();
-          }
-      }
-    }
-
-    if (solver_opts_.opt_until_convg && !manualSolveIsLocked()) {
-      bool converged = optimizeWithParam(true);
-      if (converged) solver_opts_.opt_until_convg = false;
-    }
-
-    pangolin::FinishFrame();
-  }
 }
 
 void CamCalib::computeProjections() {
@@ -659,24 +517,6 @@ void CamCalib::computeProjections() {
 
   if (!calib_opt.get() || !vio_dataset.get()) return;
 
-  constexpr int ANGLE_BIN_SIZE = 2;
-  std::vector<Eigen::Matrix<double, 180 / ANGLE_BIN_SIZE, 1>> polar_sum(
-      calib_opt->calib->intrinsics.size());
-  std::vector<Eigen::Matrix<int, 180 / ANGLE_BIN_SIZE, 1>> polar_num(
-      calib_opt->calib->intrinsics.size());
-
-  std::vector<Eigen::Matrix<double, 360 / ANGLE_BIN_SIZE, 1>> azimuth_sum(
-      calib_opt->calib->intrinsics.size());
-  std::vector<Eigen::Matrix<int, 360 / ANGLE_BIN_SIZE, 1>> azimuth_num(
-      calib_opt->calib->intrinsics.size());
-
-  for (size_t i = 0; i < calib_opt->calib->intrinsics.size(); i++) {
-    polar_sum[i].setZero();
-    polar_num[i].setZero();
-    azimuth_sum[i].setZero();
-    azimuth_num[i].setZero();
-  }
-
   for (size_t j = 0; j < vio_dataset->get_image_timestamps().size(); ++j) {
     int64_t timestamp_ns = vio_dataset->get_image_timestamps()[j];
 
@@ -684,7 +524,6 @@ void CamCalib::computeProjections() {
       TimeCamId tcid(timestamp_ns, i);
 
       ProjectedCornerData rc, rv;
-      Eigen::aligned_vector<Eigen::Vector2d> polar_azimuthal_angle;
 
       Sophus::SE3d T_c_w_ =
           (calib_opt->getT_w_i(timestamp_ns) * calib_opt->calib->T_i_c[i])
@@ -694,7 +533,7 @@ void CamCalib::computeProjections() {
 
       calib_opt->calib->intrinsics[i].project(
           april_grid.aprilgrid_corner_pos_3d, T_c_w, rc.corners_proj,
-          rc.corners_proj_success, polar_azimuthal_angle);
+          rc.corners_proj_success);
 
       calib_opt->calib->intrinsics[i].project(
           april_grid.aprilgrid_vignette_pos_3d, T_c_w, rv.corners_proj,
@@ -702,83 +541,7 @@ void CamCalib::computeProjections() {
 
       reprojected_corners.emplace(tcid, rc);
       reprojected_vignette.emplace(tcid, rv);
-
-      // Compute reprojection histogrames over polar and azimuth angle
-      auto it = calib_corners.find(tcid);
-      if (it != calib_corners.end()) {
-        for (size_t k = 0; k < it->second.corners.size(); k++) {
-          size_t id = it->second.corner_ids[k];
-
-          if (id < rc.corners_proj_success.size() &&
-              rc.corners_proj_success[id]) {
-            double error = (it->second.corners[k] - rc.corners_proj[id]).norm();
-
-            size_t polar_bin =
-                180 * polar_azimuthal_angle[id][0] / (M_PI * ANGLE_BIN_SIZE);
-
-            polar_sum[tcid.cam_id][polar_bin] += error;
-            polar_num[tcid.cam_id][polar_bin] += 1;
-
-            size_t azimuth_bin =
-                180 / ANGLE_BIN_SIZE + (180.0 * polar_azimuthal_angle[id][1]) /
-                                           (M_PI * ANGLE_BIN_SIZE);
-
-            azimuth_sum[tcid.cam_id][azimuth_bin] += error;
-            azimuth_num[tcid.cam_id][azimuth_bin] += 1;
-          }
-        }
-      }
     }
-  }
-
-  // WHY: the polar and azimuth plotters are created only by initGui(), so a
-  // no-GUI run dereferenced null plotters here from initOptimization(). The
-  // projections above are still needed for the per-image report.
-  if (!window_) return;
-
-  while (polar_data_log.size() < calib_opt->calib->intrinsics.size()) {
-    polar_data_log.emplace_back(new pangolin::DataLog);
-  }
-
-  while (azimuth_data_log.size() < calib_opt->calib->intrinsics.size()) {
-    azimuth_data_log.emplace_back(new pangolin::DataLog);
-  }
-
-  constexpr int MIN_POINTS_HIST = 3;
-  polar_plotter->ClearSeries();
-  azimuth_plotter->ClearSeries();
-
-  for (size_t c = 0; c < calib_opt->calib->intrinsics.size(); c++) {
-    polar_data_log[c]->Clear();
-    azimuth_data_log[c]->Clear();
-
-    for (int i = 0; i < polar_sum[c].rows(); i++) {
-      if (polar_num[c][i] > MIN_POINTS_HIST) {
-        double x_coord = ANGLE_BIN_SIZE * i + ANGLE_BIN_SIZE / 2.0;
-        double mean_reproj = polar_sum[c][i] / polar_num[c][i];
-
-        polar_data_log[c]->Log(x_coord, mean_reproj);
-      }
-    }
-
-    polar_plotter->AddSeries(
-        "$0", "$1", pangolin::DrawingModeLine, cam_colors[c],
-        "mean error(pix) vs polar angle(deg) for cam" + std::to_string(c),
-        polar_data_log[c].get());
-
-    for (int i = 0; i < azimuth_sum[c].rows(); i++) {
-      if (azimuth_num[c][i] > MIN_POINTS_HIST) {
-        double x_coord = ANGLE_BIN_SIZE * i + ANGLE_BIN_SIZE / 2.0 - 180.0;
-        double mean_reproj = azimuth_sum[c][i] / azimuth_num[c][i];
-
-        azimuth_data_log[c]->Log(x_coord, mean_reproj);
-      }
-    }
-
-    azimuth_plotter->AddSeries(
-        "$0", "$1", pangolin::DrawingModeLine, cam_colors[c],
-        "mean error(pix) vs azimuth angle(deg) for cam" + std::to_string(c),
-        azimuth_data_log[c].get());
   }
 }
 
@@ -791,13 +554,11 @@ void CamCalib::detectCorners() {
   waitForDetection();
 
   // WHY: the poses belong to the corners being replaced. Cleared here and not
-  // on the detection thread, because the window draws them meanwhile.
+  // on the detection thread, which owns only the corner maps.
   calib_init_poses.clear();
 
-  detecting_ = true;
   processing_thread.reset(new std::thread([this]() {
     detectAndCacheCorners();
-    detecting_ = false;
   }));
 
   if (!show_gui || blocking_detect_) waitForDetection();
@@ -1079,7 +840,7 @@ void CamCalib::initCamIntrinsics() {
               << calib_opt->calib->intrinsics[j].getParam().transpose()
               << std::endl;
   }
-  std::cout << "\nNext steps in GUI:" << std::endl;
+  std::cout << "\nNext steps:" << std::endl;
   std::cout << "  1. init_cam_poses  - Estimate camera poses from corners" << std::endl;
   std::cout << "  2. init_cam_extr   - Compute camera-to-camera transforms" << std::endl;
   std::cout << "  3. init_opt        - Initialize optimization" << std::endl;
@@ -1477,7 +1238,7 @@ void CamCalib::loadDataset() {
   // Releases the one-large-run lock on every refusal below.
   LargeRunLockGuard lock_guard;
   if (!reserveMemoryForRun(dataset_type, dataset_path, cam_topics_,
-                           window_ || refuse_low_ram_)) {
+                           refuse_low_ram_)) {
     return;
   }
   basalt::DatasetIoInterfacePtr dataset_io =
@@ -1499,15 +1260,13 @@ void CamCalib::loadDataset() {
     return;
   }
 
-  // WHY: the frame slider's range is the frame count less one, which wrapped
-  // around for a dataset without images, and the window then read past it.
+  // A dataset without images has nothing to calibrate; refuse it at load
+  // with its own message.
   if (vio_dataset->get_image_timestamps().empty()) {
     std::cerr << "ERROR: dataset has no images: " << dataset_path << std::endl;
     vio_dataset.reset();
     return;
   }
-
-  setNumCameras(vio_dataset->get_num_cams());
 
   if (skip_images > 1) {
     std::vector<int64_t> new_image_timestamps;
@@ -1523,13 +1282,6 @@ void CamCalib::loadDataset() {
 
   loadCachedInitPoses();
   lock_guard.keep();
-
-  if (window_) {
-    show_frame = 0;
-
-    show_frame.Meta().range[1] = vio_dataset->get_image_timestamps().size() - 1;
-    show_frame.Meta().gui_changed = true;
-  }
 }
 
 void CamCalib::loadSavedCalib() {
@@ -1587,7 +1339,7 @@ void CamCalib::optimize() {
 
 bool CamCalib::optimizeWithParam(bool print_info,
                                  std::map<std::string, double> *stats) {
-  // The render loop calls this too, while the detection thread may be running.
+  // The detection thread may still be running.
   waitForDetection();
   if (calib_init_poses.empty()) {
     std::cerr << "No initial camera poses. Press init_cam_poses initialize "
@@ -1611,13 +1363,12 @@ bool CamCalib::optimizeWithParam(bool print_info,
     double reprojection_error;
     int num_points;
 
-    // WHY: the GUI sliders can be dragged past their range, and a Huber
-    // threshold of zero or less gives meaningless weights. Refuse the step.
+    // WHY: a Huber threshold of zero or less gives meaningless weights.
+    // Nothing sets one today; the check stays for the next caller that can.
     if (!(solver_opts_.huber_thresh > 0)) {
       std::cerr << "ERROR: huber_thresh must be above 0, got "
                 << solver_opts_.huber_thresh
                 << "; step skipped" << std::endl;
-      // The render loop would repeat this on every frame.
       solver_opts_.opt_until_convg = false;
       return false;
     }
@@ -1691,161 +1442,6 @@ bool CamCalib::recordCamTopics(const std::string &folder) const {
   return replaceFile(folder + CALIB_TOPICS_FILE, [this](std::ofstream &os) {
     for (const std::string &topic : cam_topics_) os << topic << '\n';
   });
-}
-
-void CamCalib::drawImageOverlay(pangolin::View &v, size_t cam_id) {
-  UNUSED(v);
-
-  size_t frame_id = show_frame;
-
-  if (vio_dataset && frame_id < vio_dataset->get_image_timestamps().size()) {
-    int64_t timestamp_ns = vio_dataset->get_image_timestamps()[frame_id];
-    TimeCamId tcid(timestamp_ns, cam_id);
-
-    // WHY: the detection thread clears and fills the maps read below.
-    if (detecting_) {
-      pangolin::GlFont::I().Text("Detecting corners").Draw(5, 50);
-      return;
-    }
-
-    if (show_corners) {
-      glLineWidth(1.0);
-      glColor3f(1.0, 0.0, 0.0);
-      glEnable(GL_BLEND);
-      glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-      if (calib_corners.find(tcid) != calib_corners.end()) {
-        const CalibCornerData &cr = calib_corners.at(tcid);
-        const CalibCornerData &cr_rej =
-            cornersOrEmpty(calib_corners_rejected, tcid);
-
-        for (size_t i = 0; i < cr.corners.size(); i++) {
-          // the radius is the threshold used for maximum displacement. The
-          // search region is slightly larger.
-          const float radius = static_cast<float>(cr.radii[i]);
-          const Eigen::Vector2f c = cr.corners[i].cast<float>();
-          pangolin::glDrawCirclePerimeter(c[0], c[1], radius);
-
-          if (show_ids)
-            pangolin::GlFont::I().Text("%d", cr.corner_ids[i]).Draw(c[0], c[1]);
-        }
-
-        pangolin::GlFont::I()
-            .Text("Detected %d corners (%d rejected)", cr.corners.size(),
-                  cr_rej.corners.size())
-            .Draw(5, 50);
-
-        if (show_corners_rejected) {
-          glColor3f(1.0, 0.5, 0.0);
-
-          for (size_t i = 0; i < cr_rej.corners.size(); i++) {
-            // the radius is the threshold used for maximum displacement. The
-            // search region is slightly larger.
-            const float radius = static_cast<float>(cr_rej.radii[i]);
-            const Eigen::Vector2f c = cr_rej.corners[i].cast<float>();
-            pangolin::glDrawCirclePerimeter(c[0], c[1], radius);
-
-            if (show_ids)
-              pangolin::GlFont::I()
-                  .Text("%d", cr_rej.corner_ids[i])
-                  .Draw(c[0], c[1]);
-          }
-        }
-
-      } else {
-        glLineWidth(1.0);
-
-        pangolin::GlFont::I().Text("Corners not processed").Draw(5, 50);
-      }
-    }
-
-    if (show_init_reproj) {
-      glLineWidth(1.0);
-      glColor3f(1.0, 1.0, 0.0);
-      glEnable(GL_BLEND);
-      glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-      if (calib_init_poses.find(tcid) != calib_init_poses.end()) {
-        const CalibInitPoseData &cr = calib_init_poses.at(tcid);
-
-        for (size_t i = 0; i < cr.reprojected_corners.size(); i++) {
-          Eigen::Vector2d c = cr.reprojected_corners[i];
-          pangolin::glDrawCirclePerimeter(c[0], c[1], 3.0);
-
-          if (show_ids) pangolin::GlFont::I().Text("%d", i).Draw(c[0], c[1]);
-        }
-
-        pangolin::GlFont::I()
-            .Text("Initial pose with %d inliers", cr.num_inliers)
-            .Draw(5, 100);
-
-      } else {
-        pangolin::GlFont::I().Text("Initial pose not processed").Draw(5, 100);
-      }
-    }
-
-    if (show_opt) {
-      glLineWidth(1.0);
-      glColor3f(1.0, 0.0, 1.0);
-      glEnable(GL_BLEND);
-      glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-      if (reprojected_corners.find(tcid) != reprojected_corners.end()) {
-        if (calib_corners.count(tcid) > 0 &&
-            calib_corners.at(tcid).corner_ids.size() >= MIN_CORNERS) {
-          const auto &rc = reprojected_corners.at(tcid);
-
-          for (size_t i = 0; i < rc.corners_proj.size(); i++) {
-            if (!rc.corners_proj_success[i]) continue;
-
-            Eigen::Vector2d c = rc.corners_proj[i];
-            pangolin::glDrawCirclePerimeter(c[0], c[1], 3.0);
-
-            if (show_ids) pangolin::GlFont::I().Text("%d", i).Draw(c[0], c[1]);
-          }
-        } else {
-          pangolin::GlFont::I().Text("Too few corners detected.").Draw(5, 150);
-        }
-      }
-    }
-
-    if (show_vign) {
-      glLineWidth(1.0);
-      glColor3f(1.0, 1.0, 0.0);
-      glEnable(GL_BLEND);
-      glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-      if (reprojected_vignette.find(tcid) != reprojected_vignette.end()) {
-        if (calib_corners.count(tcid) > 0 &&
-            calib_corners.at(tcid).corner_ids.size() >= MIN_CORNERS) {
-          const auto &rc = reprojected_vignette.at(tcid);
-
-          bool has_errors = false;
-          auto it = reprojected_vignette_error.find(tcid);
-          if (it != reprojected_vignette_error.end()) has_errors = true;
-
-          for (size_t i = 0; i < rc.corners_proj.size(); i++) {
-            if (!rc.corners_proj_success[i]) continue;
-
-            Eigen::Vector2d c = rc.corners_proj[i].head<2>();
-            pangolin::glDrawCirclePerimeter(c[0], c[1], 3.0);
-
-            if (show_ids) {
-              if (has_errors) {
-                pangolin::GlFont::I()
-                    .Text("%d(%f)", i, it->second[i])
-                    .Draw(c[0], c[1]);
-              } else {
-                pangolin::GlFont::I().Text("%d", i).Draw(c[0], c[1]);
-              }
-            }
-          }
-        } else {
-          pangolin::GlFont::I().Text("Too few corners detected.").Draw(5, 200);
-        }
-      }
-    }
-  }
 }
 
 bool CamCalib::hasCorners() const { return !calib_corners.empty(); }
