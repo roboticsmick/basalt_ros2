@@ -43,6 +43,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <tbb/concurrent_unordered_map.h>
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdlib>
 #include <ctime>
 #include <deque>
@@ -87,9 +89,9 @@ using CalibCornerMap = tbb::concurrent_unordered_map<TimeCamId, CalibCornerData,
 /// @param corners map to look in.
 /// @param tcid frame time and camera.
 /// @return a reference that stays valid while the map is not cleared.
-// WHY: the window drew rejected corners with corners_rejected.at(tcid),
-// which throws in the render loop for a frame present in the detected
-// corners and not in the rejected ones.
+// WHY: a view drew rejected corners with corners_rejected.at(tcid), which
+// throws for a frame present in the detected corners and not in the
+// rejected ones.
 inline const CalibCornerData& cornersOrEmpty(const CalibCornerMap& corners,
                                              const TimeCamId& tcid) {
   static const CalibCornerData no_corners;
@@ -495,9 +497,144 @@ struct CornerRejection {
   bool operator!=(const CornerRejection& o) const { return !(*this == o); }
 };
 
-/// @brief Solver options of the camera step. The window's sliders and tick
-/// boxes edit these fields directly; the defaults are what --no-gui and
-/// run_all use.
+/// @brief How one camera's frame took part in a solve, for the image view.
+struct FrameOverlayState {
+  bool has_pose = false;  //!< the solver holds a pose, so solved marks exist
+  bool held_out = false;  //!< kept out of the solve by --holdout-every
+  bool dropped = false;   //!< dropped whole by --reject-px
+  /// Indices into CalibCornerData::corners left out by --reject-px, ascending.
+  std::vector<size_t> rejected;
+};
+
+/// @brief Work out FrameOverlayState for one frame and camera.
+/// @param tcid frame time and camera.
+/// @param num_corners corners detected in it.
+/// @param min_corners fewest corners a frame needs to get a pose.
+/// @param solver_has_pose the solver holds a pose for the frame time.
+/// @param holdout_frames times held out of the solve.
+/// @param rejection what --reject-px left out.
+/// @return the state; has_pose is false for a dropped frame.
+// WHY: the solver answers a frame it has no pose for with an identity pose,
+// so marks projected for such a frame are wrong and must not be drawn.
+inline FrameOverlayState frameOverlayState(
+    const TimeCamId& tcid, size_t num_corners, size_t min_corners,
+    bool solver_has_pose, const std::set<int64_t>& holdout_frames,
+    const CornerRejection& rejection) {
+  FrameOverlayState st;
+  st.dropped = rejection.frames.count(tcid) > 0;
+  st.has_pose = num_corners >= min_corners && solver_has_pose && !st.dropped;
+  st.held_out = holdout_frames.count(tcid.frame_id) > 0;
+  const auto it = rejection.corners.find(tcid);
+  if (it != rejection.corners.end()) st.rejected = it->second;
+  return st;
+}
+
+/// @brief A point in full-size image pixels.
+using OverlayPoint = std::array<float, 2>;
+
+/// @brief Marks of one camera in one frame, as plain data for an image view.
+struct FrameOverlay {
+  FrameOverlayState state;
+  std::vector<OverlayPoint> corners;   //!< detected corners
+  std::vector<int> corner_ids;         //!< grid corner number of each
+  std::vector<OverlayPoint> detector_rejected;  //!< refused by the detector
+  std::vector<OverlayPoint> first_guess;  //!< grid corners at the first pose
+  std::vector<OverlayPoint> solved;    //!< grid corners at the solved pose
+  std::vector<int> solved_ids;         //!< grid corner number of each solved
+};
+
+/// @brief Copy the marks of one frame and camera into plain data.
+/// @param detected corners the detector kept.
+/// @param detector_rejected corners the detector refused.
+/// @param first_guess the frame's initial pose data, or nullptr.
+/// @param projected every grid corner projected with the solved pose, or
+/// nullptr; read only when state.has_pose.
+/// @param state how the frame took part in the solve.
+/// @return the marks; solved is empty for a frame without a pose.
+inline FrameOverlay makeFrameOverlay(const CalibCornerData& detected,
+                                     const CalibCornerData& detector_rejected,
+                                     const CalibInitPoseData* first_guess,
+                                     const ProjectedCornerData* projected,
+                                     FrameOverlayState state) {
+  BASALT_ASSERT(detected.corners.size() == detected.corner_ids.size());
+  const auto point = [](const Eigen::Vector2d& p) {
+    return OverlayPoint{static_cast<float>(p[0]), static_cast<float>(p[1])};
+  };
+  FrameOverlay out;
+  out.state = std::move(state);
+  out.corner_ids = detected.corner_ids;
+  for (const auto& c : detected.corners) out.corners.push_back(point(c));
+  for (const auto& c : detector_rejected.corners) {
+    out.detector_rejected.push_back(point(c));
+  }
+  if (first_guess != nullptr) {
+    for (const auto& c : first_guess->reprojected_corners) {
+      out.first_guess.push_back(point(c));
+    }
+  }
+  if (projected != nullptr && out.state.has_pose) {
+    BASALT_ASSERT(projected->corners_proj.size() ==
+                  projected->corners_proj_success.size());
+    for (size_t i = 0; i < projected->corners_proj.size(); i++) {
+      if (!projected->corners_proj_success[i]) continue;
+      out.solved.push_back(point(projected->corners_proj[i]));
+      out.solved_ids.push_back(static_cast<int>(i));
+    }
+  }
+  return out;
+}
+
+/// @brief Mean distance between detected and solved marks of one frame, the
+/// number the reprojection report gives for it.
+/// @param frame marks of one frame and camera.
+/// @return the mean in px over corners in the solve, or a negative value
+/// when the frame has no pose or no corner with a solved mark.
+inline double frameOverlayMeanPx(const FrameOverlay& frame) {
+  if (!frame.state.has_pose) return -1.0;
+  BASALT_ASSERT(frame.corners.size() == frame.corner_ids.size());
+  BASALT_ASSERT(frame.solved.size() == frame.solved_ids.size());
+  std::unordered_map<int, size_t> solved_at;
+  for (size_t i = 0; i < frame.solved_ids.size(); i++) {
+    solved_at[frame.solved_ids[i]] = i;
+  }
+  double sum = 0;
+  size_t n = 0;
+  for (size_t k = 0; k < frame.corners.size(); k++) {
+    if (std::binary_search(frame.state.rejected.begin(),
+                           frame.state.rejected.end(), k)) {
+      continue;
+    }
+    const auto it = solved_at.find(frame.corner_ids[k]);
+    if (it == solved_at.end()) continue;
+    const OverlayPoint& s = frame.solved[it->second];
+    sum += std::hypot(static_cast<double>(frame.corners[k][0]) - s[0],
+                      static_cast<double>(frame.corners[k][1]) - s[1]);
+    n++;
+  }
+  return n > 0 ? sum / static_cast<double>(n) : -1.0;
+}
+
+/// @brief Everything an image view draws for one calibration step. Built by
+/// the thread that owns the calibrator and never changed afterwards, so any
+/// thread may read it.
+struct CalibOverlay {
+  std::vector<int64_t> timestamps;  //!< frame times, index = frame number
+  size_t num_cams = 0;
+  bool solved = false;  //!< a calibration exists, so frames may have solved marks
+  std::unordered_map<TimeCamId, FrameOverlay> frames;
+
+  /// @brief Marks of one frame and camera.
+  /// @return an empty set when the frame has none.
+  const FrameOverlay& at(size_t frame, size_t cam) const {
+    static const FrameOverlay none;
+    if (frame >= timestamps.size()) return none;
+    const auto it = frames.find(TimeCamId(timestamps[frame], cam));
+    return it == frames.end() ? none : it->second;
+  }
+};
+
+/// @brief Solver options of the camera step. Single steps use the fields as
+/// they are set; the defaults are what --no-gui and run_all use.
 struct CamSolverOptions {
   static constexpr double DEFAULT_HUBER_THRESH = 4.0;  //!< px
   /// Largest undamped increment that counts as converged.
@@ -511,9 +648,9 @@ struct CamSolverOptions {
   /// @brief Set the options run_all must use back to their defaults, and
   /// stop the window's stepping.
   /// @return true when huber_thresh, stop_thresh or opt_intr was changed.
-  // WHY: run_all is the --no-gui run with a window, and its files are compared
-  // with headless ones. A slider left at another value would change the
-  // result without any record of it in run_status.json.
+  // WHY: run_all is the --no-gui run started from the app, and its files are
+  // compared with headless ones. An option left at another value would change
+  // the result without any record of it in run_status.json.
   bool resetForRunAll() {
     const bool changed = huber_thresh != DEFAULT_HUBER_THRESH ||
                          stop_thresh != DEFAULT_STOP_THRESH || !opt_intr;
@@ -560,8 +697,8 @@ enum class IntrinsicsRule {
   ON_WARNING,   //!< opt_intr is on for another result; warn
 };
 
-/// @brief Solver options of the camera-IMU step. The window's tick boxes and
-/// sliders edit these fields directly. The scripted optimize sets
+/// @brief Solver options of the camera-IMU step. Single steps use the fields
+/// as they are set. The scripted optimize sets
 /// opt_cam_time_offset itself for its two passes.
 struct CamImuSolverOptions {
   bool opt_intr = false;  //!< solve the camera intrinsics as well

@@ -227,6 +227,108 @@ bool rejectedCornerLookupIsChecked() {
   return check(ok, "rejected_corner_lookup_is_checked");
 }
 
+/// H-G7i2: how a frame took part in the solve, for the image view.
+bool frameOverlayStateCase() {
+  const basalt::TimeCamId cam0(1000, 0);
+  const basalt::TimeCamId cam1(1000, 1);
+  const std::set<int64_t> no_holdout;
+  const basalt::CornerRejection no_rejection;
+  const size_t min_corners = 15;
+
+  const auto plain = basalt::frameOverlayState(cam0, 20, min_corners, true,
+                                               no_holdout, no_rejection);
+  bool ok = plain.has_pose && !plain.held_out && !plain.dropped &&
+            plain.rejected.empty();
+  // Too few corners, or no pose in the solver: no solved marks.
+  ok = ok && !basalt::frameOverlayState(cam0, 14, min_corners, true,
+                                        no_holdout, no_rejection)
+                  .has_pose;
+  ok = ok && basalt::frameOverlayState(cam0, 15, min_corners, true, no_holdout,
+                                       no_rejection)
+                 .has_pose;
+  ok = ok && !basalt::frameOverlayState(cam0, 20, min_corners, false,
+                                        no_holdout, no_rejection)
+                  .has_pose;
+
+  const std::set<int64_t> holdout = {1000};
+  const auto held = basalt::frameOverlayState(cam0, 20, min_corners, true,
+                                              holdout, no_rejection);
+  ok = ok && held.held_out && held.has_pose && !held.dropped;
+  ok = ok && !basalt::frameOverlayState(basalt::TimeCamId(2000, 0), 20,
+                                        min_corners, true, holdout,
+                                        no_rejection)
+                  .held_out;
+
+  basalt::CornerRejection rejection;
+  rejection.frames.insert(cam0);
+  rejection.corners[cam1] = {2, 5};
+  const auto dropped = basalt::frameOverlayState(cam0, 20, min_corners, true,
+                                                 no_holdout, rejection);
+  ok = ok && dropped.dropped && !dropped.has_pose && dropped.rejected.empty();
+  const auto partly = basalt::frameOverlayState(cam1, 20, min_corners, true,
+                                                no_holdout, rejection);
+  ok = ok && !partly.dropped && partly.has_pose &&
+       partly.rejected == std::vector<size_t>({2, 5});
+  return check(ok, "frame_overlay_state");
+}
+
+/// The marks of a frame: solved points only with a pose, and the mean the
+/// reprojection report gives (rejected and unprojected corners left out).
+bool frameOverlayMarks() {
+  basalt::CalibCornerData detected;
+  detected.corner_ids = {3, 7, 9};
+  detected.corners.emplace_back(10.0, 10.0);
+  detected.corners.emplace_back(50.0, 20.0);
+  detected.corners.emplace_back(90.0, 30.0);
+  basalt::CalibCornerData refused;
+  refused.corners.emplace_back(5.0, 6.0);
+  refused.corner_ids.push_back(11);
+  basalt::CalibInitPoseData guess;
+  guess.reprojected_corners.emplace_back(1.0, 2.0);
+  basalt::ProjectedCornerData projected;
+  for (int i = 0; i < 12; i++) {
+    projected.corners_proj.emplace_back(0.0, 0.0);
+    projected.corners_proj_success.push_back(i != 9);
+  }
+  projected.corners_proj[3] = Eigen::Vector2d(10.0, 110.0);  // 100 px off
+  projected.corners_proj[7] = Eigen::Vector2d(53.0, 24.0);   // 5 px off
+  projected.corners_proj[9] = Eigen::Vector2d(90.0, 30.0);   // not projected
+
+  basalt::FrameOverlayState state;
+  state.has_pose = true;
+  state.rejected = {0};  // the corner with id 3
+  const basalt::FrameOverlay with_pose = basalt::makeFrameOverlay(
+      detected, refused, &guess, &projected, state);
+  bool ok = with_pose.corners.size() == 3 && with_pose.corner_ids[1] == 7 &&
+            with_pose.detector_rejected.size() == 1 &&
+            with_pose.first_guess.size() == 1 &&
+            with_pose.solved.size() == 11 && with_pose.solved_ids.size() == 11;
+  for (const int id : with_pose.solved_ids) ok = ok && id != 9;
+  // Only id 7 counts: id 3 is rejected and id 9 has no solved mark.
+  ok = ok && std::abs(basalt::frameOverlayMeanPx(with_pose) - 5.0) < 1e-6;
+
+  state.rejected.clear();
+  const basalt::FrameOverlay all = basalt::makeFrameOverlay(
+      detected, refused, &guess, &projected, state);
+  ok = ok && std::abs(basalt::frameOverlayMeanPx(all) - 52.5) < 1e-6;
+
+  state.has_pose = false;
+  const basalt::FrameOverlay no_pose = basalt::makeFrameOverlay(
+      detected, refused, nullptr, &projected, state);
+  ok = ok && no_pose.solved.empty() && no_pose.solved_ids.empty() &&
+       no_pose.first_guess.empty() && no_pose.corners.size() == 3 &&
+       basalt::frameOverlayMeanPx(no_pose) < 0;
+
+  basalt::CalibOverlay overlay;
+  overlay.timestamps = {1000, 2000};
+  overlay.num_cams = 1;
+  overlay.frames.emplace(basalt::TimeCamId(2000, 0), with_pose);
+  ok = ok && overlay.at(0, 0).corners.empty() &&
+       overlay.at(1, 0).corners.size() == 3 &&
+       overlay.at(2, 0).corners.empty() && overlay.at(1, 1).corners.empty();
+  return check(ok, "frame_overlay_marks");
+}
+
 /// H-G1: the relative cost test fires only on a small, non-negative drop.
 bool costDropDecision() {
   using PO = basalt::PosesOptimization;
@@ -2008,6 +2110,8 @@ int main() {
   if (!lmStepRejectsLostCorners()) return 1;
   if (!incrementTestRemovesDamping()) return 1;
   if (!rejectedCornerLookupIsChecked()) return 1;
+  if (!frameOverlayStateCase()) return 1;
+  if (!frameOverlayMarks()) return 1;
   if (!costDropDecision()) return 1;
   if (!fixedIntrinsicsStayFixed()) return 1;
   if (!fourTermSolveFindsFourTerms()) return 1;

@@ -114,15 +114,20 @@ def _poses(n: int) -> list[tuple[np.ndarray, np.ndarray]]:
     return poses
 
 
-def _render(tex: np.ndarray, R: np.ndarray, t: np.ndarray,
-            K: np.ndarray = K_TRUE, size: tuple[int, int] = (W, H)) -> np.ndarray | None:
-    """Render the board, or None if any grid corner falls near the image edge."""
+def _corner_pixels(R: np.ndarray, t: np.ndarray, K: np.ndarray = K_TRUE) -> tuple[np.ndarray, np.ndarray]:
+    """Every grid corner in the camera frame and in pixels, tag by tag."""
     corners = np.array([[x * TAG_SIZE * (1 + TAG_SPACING) + dx, y * TAG_SIZE * (1 + TAG_SPACING) + dy, 0]
                         for y in range(TAG_ROWS) for x in range(TAG_COLS)
                         for dx, dy in ((0, 0), (TAG_SIZE, 0), (TAG_SIZE, TAG_SIZE), (0, TAG_SIZE))])
     cam = (R @ corners.T).T + t
     px = (K @ cam.T).T
-    px = px[:, :2] / px[:, 2:]
+    return cam, px[:, :2] / px[:, 2:]
+
+
+def _render(tex: np.ndarray, R: np.ndarray, t: np.ndarray,
+            K: np.ndarray = K_TRUE, size: tuple[int, int] = (W, H)) -> np.ndarray | None:
+    """Render the board, or None if any grid corner falls near the image edge."""
+    cam, px = _corner_pixels(R, t, K)
     w, h = size
     if cam[:, 2].min() <= 0.1 or px[:, 0].min() < 30 or px[:, 0].max() > w - 30 \
             or px[:, 1].min() < 30 or px[:, 1].max() > h - 30:
@@ -132,18 +137,28 @@ def _render(tex: np.ndarray, R: np.ndarray, t: np.ndarray,
                                borderMode=cv2.BORDER_CONSTANT, borderValue=128)
 
 
-def _render_set(n: int) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Render n frames as (cam0, cam1) images; cam1 sits BASELINE from cam0."""
+def _render_set_with_poses(n: int) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Render n frames as (cam0, cam1, R, t); cam1 sits BASELINE from cam0."""
     tex = _board_texture()
     frames = []
     for R, t in _poses(4 * n):
         img0 = _render(tex, R, t)
         img1 = _render(tex, R, t - BASELINE)
         if img0 is not None and img1 is not None:
-            frames.append((img0, img1))
+            frames.append((img0, img1, R, t))
         if len(frames) == n:
             return frames
     raise AssertionError(f'only {len(frames)} of {n} frames fit in the image')
+
+
+def _render_set(n: int) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Render n frames as (cam0, cam1) images; cam1 sits BASELINE from cam0."""
+    return [(img0, img1) for img0, img1, _, _ in _render_set_with_poses(n)]
+
+
+def _true_corners(n: int) -> list[np.ndarray]:
+    """Where the grid corners really are in cam0 of each frame of _render_set(n), in pixels."""
+    return [_corner_pixels(R, t)[1] for _, _, R, t in _render_set_with_poses(n)]
 
 
 def _aprilgrid(tmp_path: Path) -> Path:

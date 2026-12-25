@@ -84,8 +84,8 @@ CamCalib::buttons() {
   static const std::vector<std::pair<std::string, ButtonAction>> table = {
       {"run_all", [](CamCalib &c) { return c.runAll(); }},
       {"load_dataset", [](CamCalib &c) { return c.guiLoadDataset(); }},
-      // NOTE: detection runs on its own thread, so a click reports only
-      // the start; pressButton checks the result after the thread ends.
+      // NOTE: detection runs on its own thread, so this reports only the
+      // start; pressButton checks the result after the thread ends.
       {"detect_corners",
        [](CamCalib &c) {
          c.detectCorners();
@@ -135,9 +135,9 @@ int CamCalib::pressButton(const std::string &name) {
     return 1;
   }
   const int code = it->second(*this);
-  // WHY: a click returns while corner detection is still running. A scripted
-  // press of the next button then read the corner map half filled, found
-  // "No corners detected" and the script went on.
+  // WHY: the action returns while corner detection is still running. A
+  // scripted press of the next button then read the corner map half filled,
+  // found "No corners detected" and the script went on.
   waitForDetection();
   if (name == "detect_corners" && code == 0) {
     return (detectedAnyCorner() && !detect_failed_) ? 0 : 1;
@@ -543,6 +543,37 @@ void CamCalib::computeProjections() {
       reprojected_vignette.emplace(tcid, rv);
     }
   }
+}
+
+std::shared_ptr<const CalibOverlay> CamCalib::overlay() const {
+  auto out = std::make_shared<CalibOverlay>();
+  if (!vio_dataset) return out;
+  out->timestamps = vio_dataset->get_image_timestamps();
+  out->num_cams = vio_dataset->get_num_cams();
+  BASALT_ASSERT(calib_opt == nullptr || !calib_opt->calibInitialized() ||
+                calib_opt->calib->intrinsics.size() == out->num_cams);
+  out->solved = calib_opt != nullptr && !reprojected_corners.empty();
+  for (const int64_t t_ns : out->timestamps) {
+    for (size_t cam_id = 0; cam_id < out->num_cams; cam_id++) {
+      const TimeCamId tcid(t_ns, cam_id);
+      const auto cc_it = calib_corners.find(tcid);
+      if (cc_it == calib_corners.end()) continue;
+      const auto init_it = calib_init_poses.find(tcid);
+      const auto proj_it = reprojected_corners.find(tcid);
+      FrameOverlayState state = frameOverlayState(
+          tcid, cc_it->second.corner_ids.size(), MIN_CORNERS,
+          out->solved && calib_opt->hasPose(t_ns), holdout_frames_,
+          rejection_);
+      out->frames.emplace(
+          tcid,
+          makeFrameOverlay(
+              cc_it->second, cornersOrEmpty(calib_corners_rejected, tcid),
+              init_it == calib_init_poses.end() ? nullptr : &init_it->second,
+              proj_it == reprojected_corners.end() ? nullptr : &proj_it->second,
+              std::move(state)));
+    }
+  }
+  return out;
 }
 
 void CamCalib::detectCorners() {
@@ -1890,6 +1921,7 @@ int CamCalib::runStages(int max_iterations, bool &saved) {
   if (calib_corners.empty()) detectCorners();
   if (stoppedByCancel()) return 1;
   if (!writeDatasetStamp(true)) return 1;
+  if (corners_ready_observer_) corners_ready_observer_();
 
   size_t frames_with_corners = 0;
   for (const auto &kv : calib_corners) {

@@ -282,6 +282,60 @@ void addSessionRoutes(httplib::Server &svr, CalibApp &app) {
   });
 }
 
+/// @brief A whole number from a query, within [0, limit).
+/// @return false when it is missing, not a number or out of range.
+bool queryIndex(const httplib::Request &req, const char *name, size_t limit,
+                size_t &value) {
+  const std::string text = req.get_param_value(name);
+  if (text.empty() || text.size() > 9 ||
+      text.find_first_not_of("0123456789") != std::string::npos) {
+    return false;
+  }
+  value = static_cast<size_t>(std::strtoul(text.c_str(), nullptr, 10));
+  return value < limit;
+}
+
+/// @brief Pictures and marks for the image view.
+void addViewRoutes(httplib::Server &svr, CalibApp &app) {
+  constexpr size_t MAX_FRAMES = 10000000;
+  constexpr size_t MAX_CAMS = 16;
+  svr.Get("/api/frame", [&app](const httplib::Request &req,
+                               httplib::Response &res) {
+    size_t frame = 0;
+    size_t cam = 0;
+    if (!queryIndex(req, "i", MAX_FRAMES, frame) ||
+        !queryIndex(req, "cam", MAX_CAMS, cam)) {
+      return sendError(res, "say which frame and camera");
+    }
+    std::string jpeg;
+    int width = 0;
+    int height = 0;
+    if (!app.frameJpeg(frame, cam, jpeg, width, height)) {
+      return sendError(res, "there is no such picture to show", 404);
+    }
+    res.set_header("Cache-Control", "no-store");
+    res.set_header("X-Full-Width", std::to_string(width));
+    res.set_header("X-Full-Height", std::to_string(height));
+    res.set_content(jpeg, "image/jpeg");
+  });
+  svr.Get("/api/overlay", [&app](const httplib::Request &req,
+                                 httplib::Response &res) {
+    size_t frame = 0;
+    size_t cam = 0;
+    const std::string step = req.get_param_value("step");
+    if ((step != "camera" && step != "imu") ||
+        !queryIndex(req, "i", MAX_FRAMES, frame) ||
+        !queryIndex(req, "cam", MAX_CAMS, cam)) {
+      return sendError(res, "say which step, frame and camera");
+    }
+    const nlohmann::json marks = app.frameMarks(step, frame, cam);
+    if (marks.is_null()) {
+      return sendError(res, "there are no marks to show", 404);
+    }
+    sendJson(res, marks);
+  });
+}
+
 /// @brief Folder browser, recording and grid inspection, result folder check.
 void addBrowseRoutes(httplib::Server &svr, CalibApp &app) {
   svr.Get("/api/browse", [](const httplib::Request &req, httplib::Response &res) {
@@ -436,6 +490,7 @@ int runCalibServer(CalibApp &app, const CalibServerOptions &options) {
   addStaticRoutes(svr);
   addSessionRoutes(svr, app);
   addBrowseRoutes(svr, app);
+  addViewRoutes(svr, app);
   svr.Get("/api/events", [&](const httplib::Request &, httplib::Response &res) {
     ++clients;
     had_client = true;

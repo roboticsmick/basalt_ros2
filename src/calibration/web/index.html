@@ -90,18 +90,17 @@
       <label class="field"><span>Gyro bias</span><input type="number" step="any" id="s3"></label>
       <label class="field"><span>Accel bias</span><input type="number" step="any" id="s2"></label></div></details>
     <details id="d-view" open><summary>View</summary><div>
-      <label class="off"><input type="checkbox" checked disabled><span>Corners</span></label>
-      <label class="off"><input type="checkbox" checked disabled><span>Where the solve puts them</span></label>
-      <label class="off"><input type="checkbox" checked disabled><span>Rejected corners</span></label>
-      <label class="off"><input type="checkbox" disabled><span>First guess</span></label>
-      <label class="off"><input type="checkbox" disabled><span>Corner numbers</span></label>
-      <div class="note">For the image view, which is not built yet.</div></div></details>
+      <label><input type="checkbox" id="v-corners" checked><span>Corners</span></label>
+      <label><input type="checkbox" id="v-solve" checked><span>Where the solve puts them</span></label>
+      <label><input type="checkbox" id="v-rejected" checked><span>Rejected corners</span></label>
+      <label><input type="checkbox" id="v-init"><span>First guess</span></label>
+      <label><input type="checkbox" id="v-ids"><span>Corner numbers</span></label></div></details>
   </aside>
   <section class="work">
     <div id="banner" class="banner" hidden><div class="grow"><b id="banner-title"></b><span id="banner-text" class="why"></span></div></div>
     <div class="images" id="images"></div>
-    <div class="panel scrub"><span id="scrub-label">Frame</span><button disabled aria-label="Previous frame">&lt;</button><input type="range" id="frame" min="0" max="0" value="0" disabled aria-label="Frame"><button disabled aria-label="Next frame">&gt;</button>
-      <span class="num" id="frameno">-</span><span class="note">Not built yet</span></div>
+    <div class="panel scrub"><span id="scrub-label">Frame</span><button id="b-prev" disabled aria-label="Previous frame">&lt;</button><input type="range" id="frame" min="0" max="0" value="0" disabled aria-label="Frame"><button id="b-next" disabled aria-label="Next frame">&gt;</button>
+      <span class="num" id="frameno">-</span><div class="legend" id="legend"></div></div>
     <div class="lower">
       <div class="panel plotbox">
         <div class="plottabs" id="plottabs"></div>

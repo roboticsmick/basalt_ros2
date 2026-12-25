@@ -6,6 +6,13 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ## 2026-12-25
 
+### Added
+
+- Calibration app, tab 1: an image view. Each camera's picture is shown with its detected corners, the corners the detector refused, the corners `--reject-px` left out, the first guess and the points where the solve puts the grid. A slider and two buttons step through the frames, and the View tick boxes turn each kind of mark on and off. Used, held-out, rejected, refused and no-pose marks differ by shape as well as colour. Pictures and corners show once detection ends; solved points show when the step ends.
+- `GET /api/frame` (one picture as JPEG, at most 1600 px wide) and `GET /api/overlay` (the marks of one picture as JSON), both behind the token.
+- `frameOverlayState`, `makeFrameOverlay`, `frameOverlayMeanPx` and the plain structs `FrameOverlay` and `CalibOverlay` in `calibration_helper.h`; `CamCalib::overlay()` and `CamCalib::setCornersReadyObserver()`.
+- `scripts/page_check_calib_app.py --image-view`: checks the pictures, marks, frame controls and tick boxes in Chrome, and the time one frame takes.
+
 ### Removed
 
 - The Pangolin calibration windows and the `--pangolin` flag of `basalt_calibrate` and `basalt_calibrate_imu`. The browser app, `--gui-press` with `--gui-quit`, and `--no-gui` are the ways to run a calibration. The window's image overlay and its vignette, polar, azimuth, accel, gyro and position plots went with it.

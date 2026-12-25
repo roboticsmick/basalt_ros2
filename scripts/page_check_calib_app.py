@@ -5,12 +5,18 @@ against an app that is already running:
 
     BASALT_CALIB_URL=URL dev/scratch/playwright_venv/bin/python scripts/page_check_calib_app.py \
         [--shots DIR] [--run all|camera|imu] [--sizes 1280x720,640x480] \
+        [--image-view [--frame-ms 100]] \
         [--mockup MOCKUP.html --compare DIR]
 
 It fails, with exit 1, on a page error, a control outside its panel or the
 window and not reachable by scrolling, two controls overlapping, a page that
 scrolls as a whole, a camera count written as "camera(s)", or (with --run) a
 run that does not end saved.
+
+With --image-view, the cameras tab must show a picture per camera with the
+marks the server holds for the frame, drawn on their corners; the frame
+slider, its buttons and the View tick boxes must work; and no frame may take
+longer than --frame-ms.
 
 With --mockup, each view is also shown at 1280x720 beside the same view of the
 approved mockup, saved as one picture per view in --compare, and the order of
@@ -139,7 +145,18 @@ def check_views(page: Page, size: str, shots: Path | None, errors: list[str], pr
     page.click('#dlg-cancel')
 
 
-def run_from_page(page: Page, step: str, shots: Path | None, problems: list[str]) -> dict:
+def time_frames_during_run(page: Page, view: dict) -> dict:
+    """Step through frames while the solve runs; the times the page took, ms."""
+    go(page, 'cam')
+    last = view['frames'] - 1
+    times = [show_frame(page, frame) for frame in range(0, min(last, 20) + 1)]
+    # Jumps as well: a far frame is not in any cache.
+    times += [show_frame(page, frame) for frame in (last, last // 2, last // 3, 2 * last // 3)]
+    ordered = sorted(times)
+    return {'median_ms': round(ordered[len(ordered) // 2], 1), 'slowest_ms': round(ordered[-1], 1), 'frames_timed': len(times)}
+
+
+def run_from_page(page: Page, step: str, shots: Path | None, problems: list[str], timing: dict | None = None) -> dict:
     go(page, 'open')
     if not page.is_checked('#f-gridok'):
         page.check('#f-gridok')
@@ -159,10 +176,12 @@ def run_from_page(page: Page, step: str, shots: Path | None, problems: list[str]
         s = state(page)
         if not s['running'] and s['progress']['job'] != 'running':
             break
+        if timing is not None and not timing and s['view']['camera'] and s['progress']['stage'] == 'solve':
+            timing.update(time_frames_during_run(page, s['view']['camera']))
         if time.monotonic() > deadline:
             problems.append('run did not end')
             return s
-        time.sleep(2)
+        time.sleep(0.3 if timing is not None and not timing else 2)
     page.wait_for_timeout(1500)
     shot(page, shots, f'run_{step}_end')
     go(page, 'cam')
@@ -171,6 +190,112 @@ def run_from_page(page: Page, step: str, shots: Path | None, problems: list[str]
         go(page, 'imu')
         shot(page, shots, f'run_{step}_imu')
     return s
+
+
+# Runs in the page: what each camera's picture shows against the marks the
+# server holds for that frame. Returns the problems found.
+IMAGE_VIEW_JS = r"""
+async (frame) => {
+  const bad = [];
+  const token = new URLSearchParams(location.search).get('t');
+  const shown = window.calibMarks();
+  const canvases = [...document.querySelectorAll('#images canvas')];
+  if (!shown.length || shown.length !== canvases.length) return ['no picture is shown'];
+  for (let cam = 0; cam < shown.length; cam++) {
+    const s = shown[cam], cv = canvases[cam], at = `frame ${frame} cam ${cam}: `;
+    if (!s.loaded || s.frame !== frame) { bad.push(at + 'picture not loaded'); continue; }
+    const m = await (await fetch(`/api/overlay?step=camera&i=${frame}&cam=${cam}`, { headers: { 'X-Calib-Token': token } })).json();
+    const want = m.corners.length + m.detector_rejected.length + (m.solved && m.has_pose ? m.solved_points.length : 0);
+    if (s.marks.length !== want) bad.push(at + `${s.marks.length} marks drawn, ${want} expected`);
+    const W = cv.clientWidth, H = cv.clientHeight, scale = Math.min(W / s.fullW, H / s.fullH);
+    const x0 = (W - s.fullW * scale) / 2, y0 = (H - s.fullH * scale) / 2;
+    const corners = s.marks.filter((k) => ['used', 'held', 'rej', 'nopose'].includes(k.kind));
+    corners.forEach((k, i) => {
+      if (Math.abs(k.x - m.corners[i][0]) > 0.01 || Math.abs(k.y - m.corners[i][1]) > 0.01) bad.push(at + `corner ${i} is not the server's`);
+    });
+    for (const k of s.marks) {
+      if (Math.abs(k.px - (x0 + k.x * scale)) > 1 || Math.abs(k.py - (y0 + k.y * scale)) > 1) { bad.push(at + 'a mark is drawn off its place'); break; }
+      if (['solve', 'init'].includes(k.kind)) continue;  // a corner out of view is solved outside the picture
+      if (k.px < x0 - 1 || k.px > x0 + s.fullW * scale + 1 || k.py < y0 - 1 || k.py > y0 + s.fullH * scale + 1) { bad.push(at + 'a mark is outside the picture'); break; }
+    }
+    const kinds = new Set(s.marks.map((k) => k.kind));
+    if (m.dropped ? !kinds.has('rej') : m.solved && !m.has_pose ? !kinds.has('nopose') : m.held_out ? !kinds.has('held') : m.rejected.length === m.corners.length ? false : !kinds.has('used')) bad.push(at + 'the frame is drawn with the wrong mark');
+    // The picture itself is drawn: its pixels are not all one value.
+    const g = cv.getContext('2d'), dpr = cv.width / W;
+    const d = g.getImageData(Math.round((x0 + 2) * dpr), Math.round((y0 + s.fullH * scale / 2) * dpr), Math.round((s.fullW * scale - 4) * dpr), 1).data;
+    let lo = 255, hi = 0;
+    for (let i = 0; i < d.length; i += 4) { lo = Math.min(lo, d[i]); hi = Math.max(hi, d[i]); }
+    if (hi - lo < 10) bad.push(at + 'the picture is blank');
+    if (!s.caption || /not built/.test(s.caption)) bad.push(at + `caption reads "${s.caption}"`);
+  }
+  return bad;
+}
+"""
+
+
+def wait_shown(page: Page, frame: int) -> None:
+    """Wait until every camera shows the frame."""
+    # NOTE: not page.wait_for_function, which the page's script rules refuse.
+    deadline = time.monotonic() + 20
+    while not page.evaluate('(n) => window.calibMarks().length > 0 && window.calibMarks().every((c) => c.frame === n)', frame):
+        if time.monotonic() > deadline:
+            raise TimeoutError(f'frame {frame} was not shown')
+        page.wait_for_timeout(20)
+
+
+def show_frame(page: Page, frame: int) -> float:
+    """Move the frame slider and wait for the pictures; the time the page took, ms."""
+    page.evaluate("(n) => { const f = document.getElementById('frame'); f.value = n; f.dispatchEvent(new Event('input')); }", frame)
+    wait_shown(page, frame)
+    return float(page.evaluate('() => window.calibMarks()[0].ms'))
+
+
+def check_image_view(page: Page, problems: list[str], limit_ms: float) -> dict:
+    """Checklist 15a: pictures with the server's marks on them, the frame
+    controls, the View tick boxes, and the time one frame takes."""
+    go(page, 'cam')
+    view = state(page)['view']['camera']
+    if not view or not view['frames']:
+        problems.append('image view: the app holds no pictures; run the camera step first (--run)')
+        return {}
+    last = view['frames'] - 1
+    times = []
+    for frame in sorted({0, last // 2, last}):
+        times.append(show_frame(page, frame))
+        problems.extend('image view: ' + p for p in page.evaluate(IMAGE_VIEW_JS, frame))
+    # Stepping, for the time per frame, and the buttons.
+    show_frame(page, 0)
+    for frame in range(1, min(last, 30) + 1):
+        page.click('#b-next')
+        wait_shown(page, frame)
+        times.append(float(page.evaluate('() => window.calibMarks()[0].ms')))
+    page.click('#b-prev')
+    if page.input_value('#frame') != str(max(0, min(last, 30) - 1)):
+        problems.append(f'image view: the previous button left the slider at {page.input_value("#frame")}')
+    if max(times) > limit_ms:
+        problems.append(f'image view: a frame took {max(times):.0f} ms, over {limit_ms:.0f} ms')
+    # Each View tick box takes its marks away.
+    show_frame(page, last // 2)
+    count = lambda kinds: page.evaluate('(k) => window.calibMarks()[0].marks.filter((m) => k.includes(m.kind)).length', kinds)  # noqa: E731
+    for box, kinds in (('#v-corners', ['used', 'held', 'nopose']), ('#v-solve', ['solve']), ('#v-rejected', ['rej', 'detector'])):
+        before = count(kinds)
+        page.uncheck(box)
+        if count(kinds) != 0:
+            problems.append(f'image view: {box} off still draws its marks')
+        page.check(box)
+        if count(kinds) != before:
+            problems.append(f'image view: {box} on again does not draw its marks')
+    before = count(['init'])
+    page.check('#v-init')
+    if view['solved'] and count(['init']) == 0:
+        problems.append('image view: First guess draws nothing')
+    page.uncheck('#v-init')
+    if count(['init']) != before:
+        problems.append('image view: First guess off still draws')
+    if page.locator('#legend span').count() < 5:
+        problems.append('image view: the legend is missing')
+    ordered = sorted(times)
+    return {'frames': view['frames'], 'median_ms': round(ordered[len(ordered) // 2], 1), 'slowest_ms': round(ordered[-1], 1)}
 
 
 # The same view of the app and of the mockup. The mockup is driven by its
@@ -290,6 +415,9 @@ def main() -> int:
     ap.add_argument('--shots', type=Path)
     ap.add_argument('--run', choices=['all', 'camera', 'imu'])
     ap.add_argument('--sizes', default='1280x720,640x480,1600x1000,4920x1920')
+    ap.add_argument('--image-view', action='store_true',
+                    help='check the pictures and marks of the cameras tab; needs a camera step run in this app')
+    ap.add_argument('--frame-ms', type=float, default=100.0, help='longest time one frame may take, ms')
     ap.add_argument('--mockup', type=Path, help='the approved mockup page, for --compare')
     ap.add_argument('--compare', type=Path, help='folder for the side-by-side pictures')
     ap.add_argument('--setup', choices=sorted(MOCKUP_SETUPS), default='two',
@@ -303,6 +431,8 @@ def main() -> int:
         args.shots.mkdir(parents=True, exist_ok=True)
     problems: list[str] = []
     result = None
+    image_view: dict = {}
+    during_run: dict = {}
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel='chrome', headless=True)
         for size in args.sizes.split(','):
@@ -320,13 +450,23 @@ def main() -> int:
             page.wait_for_selector('nav button.on, #view-open:not([hidden])', timeout=20000)
             check_views(page, size, args.shots, errors, problems)
             if args.run and size == args.sizes.split(',')[0]:
-                result = run_from_page(page, args.run, args.shots, problems)
+                result = run_from_page(page, args.run, args.shots, problems, during_run if args.image_view else None)
                 check_layout(page, f'{size} after run', errors, problems)
+            if args.image_view and size == args.sizes.split(',')[0]:
+                image_view = check_image_view(page, problems, args.frame_ms)
+                check_layout(page, f'{size} image view', errors, problems)
+                shot(page, args.shots, f'{size}_image_view')
             page.close()
         if args.mockup:
             compare_with_mockup(browser, args.url, args.mockup, args.compare, args.setup, problems)
         browser.close()
-    report = {'problems': problems}
+    report: dict = {'problems': problems}
+    if image_view:
+        report['image_view'] = image_view
+    if during_run:
+        report['image_view_during_solve'] = during_run
+        if during_run['slowest_ms'] > args.frame_ms:
+            problems.append(f"image view: a frame took {during_run['slowest_ms']:.0f} ms during the solve, over {args.frame_ms:.0f} ms")
     if result:
         report['progress'] = {k: result['progress'][k] for k in ('job', 'camera_state', 'imu_state', 'exit_code', 'stopped_reason', 'last_error')}
         report['results'] = {k: (v['grade'] if v else None) for k, v in result['results'].items()}

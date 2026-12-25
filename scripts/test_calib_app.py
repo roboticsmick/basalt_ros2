@@ -14,9 +14,12 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import cv2
+import numpy as np
 import pytest
 
-from test_mono_euroc_calibrate import BINARY, IMU_BINARY, _aprilgrid, _mono_dataset, _render_set, _run
+from test_mono_euroc_calibrate import (BINARY, IMU_BINARY, _aprilgrid, _mono_dataset, _outlier_frames, _render_set,
+                                       _run, _shuffled_frames, _true_corners)
 
 START_WAIT_S = 30.0
 RUN_WAIT_S = 600.0
@@ -50,6 +53,15 @@ class App:
             return reply.status, json.loads(data)
         except ValueError:
             return reply.status, data.decode(errors='replace')
+
+    def raw(self, path: str) -> tuple[int, dict[str, str], bytes]:
+        """GET with the token; status, headers and the body as bytes."""
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=30)
+        conn.request('GET', path, headers={'Host': f'127.0.0.1:{self.port}', 'X-Calib-Token': self.token})
+        reply = conn.getresponse()
+        data = reply.read()
+        conn.close()
+        return reply.status, dict(reply.getheaders()), data
 
     def wait_idle(self) -> dict[str, Any]:
         deadline = time.monotonic() + RUN_WAIT_S
@@ -143,6 +155,116 @@ def test_app_run_all_gives_the_files_of_a_no_gui_run(app: App, tmp_path: Path) -
     assert ref.returncode == 0, ref.stderr[-2000:]
     for name in ('calibration.json', 'per_image_reprojection.csv', 'run_status.json'):
         assert (Path(cfg['result_path']) / name).read_bytes() == (reference / name).read_bytes(), name
+
+
+def test_image_view_gives_pictures_and_the_marks_of_the_report(app: App, app_frames) -> None:
+    """Checklist 15a: pictures and marks only after a run, and the marks agree with the report."""
+    state = app.request('GET', '/api/state')[1]
+    assert state['view']['camera'] is None and state['view']['imu'] is None
+    assert app.request('GET', '/api/frame?i=0&cam=0')[0] == 404
+    assert app.request('GET', '/api/overlay?step=camera&i=0&cam=0')[0] == 404
+    assert app.request('GET', '/api/frame?i=0&cam=0', token=False)[0] == 403
+    assert app.request('GET', '/api/overlay?step=camera&i=0&cam=0', token=False)[0] == 403
+
+    assert app.request('POST', '/api/config', {'grid_confirmed': True})[1]['ok']
+    assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+    state = app.wait_idle()
+    assert state['progress']['camera_state'] == 'saved', state['progress']
+    n = len(app_frames)
+    assert state['view']['camera'] == {'frames': n, 'cams': 1, 'solved': True}, state['view']
+    assert state['view']['imu'] is None
+
+    report = (Path(state['config']['result_path']) / 'per_image_reprojection.csv').read_text().splitlines()[1:]
+    assert len(report) == n
+    height, width = app_frames[0][0].shape[:2]
+    true_corners = _true_corners(n)
+
+    def off_a_corner(points: list, frame: int) -> float:
+        """Largest distance from a mark to the nearest real grid corner, px."""
+        d = np.linalg.norm(np.asarray(points)[:, None, :] - true_corners[frame][None, :, :], axis=2)
+        return float(d.min(axis=1).max())
+
+    for i, row in enumerate(report):
+        fields = row.split(',')
+        status, marks = app.request('GET', f'/api/overlay?step=camera&i={i}&cam=0')
+        assert status == 200 and marks['ok'], marks
+        assert len(marks['corners']) == len(marks['ids']) == int(fields[2])
+        assert marks['has_pose'] and marks['solved'] and not marks['held_out'] and not marks['dropped']
+        assert marks['mean_px'] == pytest.approx(float(fields[5]), abs=1e-3)
+        assert len(marks['solved_points']) == len(marks['solved_ids']) > 0
+        assert all(0 <= x < width and 0 <= y < height for x, y in marks['corners'])
+        # The marks sit on the corners that were rendered into the frame.
+        assert off_a_corner(marks['corners'], i) < 1.0, i
+        assert off_a_corner(marks['solved_points'], i) < 1.0, i
+    status, headers, jpeg = app.raw('/api/frame?i=3&cam=0')
+    assert status == 200 and headers['Content-Type'] == 'image/jpeg'
+    picture = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_UNCHANGED)
+    assert (int(headers['X-Full-Width']), int(headers['X-Full-Height'])) == (width, height)
+    assert picture.shape == (height, width) if width <= 1600 else picture.shape[1] == 1600
+    # The same picture as the recording's, within JPEG loss.
+    assert float(np.mean(np.abs(picture.astype(float) - app_frames[3][0].astype(float)))) < 4.0
+    assert app.raw('/api/frame?i=3&cam=0')[2] == jpeg  # the kept copy
+
+    for path in (f'/api/frame?i={n}&cam=0', '/api/frame?i=0&cam=1', f'/api/overlay?step=camera&i={n}&cam=0',
+                 '/api/overlay?step=camera&i=0&cam=1', '/api/overlay?step=imu&i=0&cam=0'):
+        assert app.request('GET', path)[0] == 404, path
+    for path in ('/api/frame?i=x&cam=0', '/api/frame?cam=0', '/api/frame?i=-1&cam=0', '/api/frame?i=0&cam=99',
+                 '/api/overlay?step=other&i=0&cam=0', '/api/overlay?step=camera&i=1e3&cam=0'):
+        assert app.request('GET', path)[0] == 400, path
+
+
+def test_image_view_marks_held_out_and_rejected_corners(tmp_path: Path, app_frames) -> None:
+    """Checklist 15a: held-out frames, rejected corners and a dropped frame are told apart."""
+    few, many = _outlier_frames()
+    images = [f[0] for f in app_frames] + [few, many]  # 12 and 13 are training frames
+    args = ['--dataset-path', str(_mono_dataset(tmp_path, images)), '--dataset-type', 'euroc',
+            '--aprilgrid', str(_aprilgrid(tmp_path)), '--result-path', str(tmp_path / 'result'), '--cam-types', 'pinhole']
+    log = tmp_path / 'app.log'
+    proc = _start_app(args, log)
+    app = App(proc, *_address(proc, log), log)
+    try:
+        assert app.request('POST', '/api/config', {'grid_confirmed': True, 'holdout_every': 4, 'reject_px': 2.0})[1]['ok']
+        assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+        state = app.wait_idle()
+        assert state['view']['camera'] == {'frames': len(images), 'cams': 1, 'solved': True}, state['progress']
+        report = (Path(state['config']['result_path']) / 'per_image_reprojection.csv').read_text().splitlines()
+        assert report[0].endswith('holdout,num_rejected,frame_dropped')
+        marks = [app.request('GET', f'/api/overlay?step=camera&i={i}&cam=0')[1] for i in range(len(images))]
+        for i, (m, row) in enumerate(zip(marks, report[1:], strict=True)):
+            fields = row.split(',')
+            assert m['held_out'] == (fields[7] == '1'), (i, row)
+            assert m['dropped'] == (fields[9] == '1'), (i, row)
+            assert m['dropped'] or len(m['rejected']) == int(fields[8]), (i, row)
+            assert all(0 <= k < len(m['corners']) for k in m['rejected'])
+            # A dropped frame has no pose, so no solved marks and no mean.
+            assert m['has_pose'] != m['dropped'] and (m['mean_px'] is None) == m['dropped'], (i, row)
+            assert bool(m['solved_points']) == m['has_pose']
+        assert [i for i, m in enumerate(marks) if m['held_out']] == [3, 7, 11]
+        assert len(marks[12]['rejected']) > 0 and not marks[12]['dropped']
+        assert marks[13]['dropped']
+    finally:
+        _stop(app)
+
+
+def test_image_view_of_a_failed_step_has_no_solved_points(tmp_path: Path) -> None:
+    """A step that fails after detection shows its corners, and nothing the stopped solve left."""
+    args = ['--dataset-path', str(_mono_dataset(tmp_path, _shuffled_frames(6))), '--dataset-type', 'euroc',
+            '--aprilgrid', str(_aprilgrid(tmp_path)), '--result-path', str(tmp_path / 'result'), '--cam-types', 'pinhole']
+    log = tmp_path / 'app.log'
+    proc = _start_app(args, log)
+    app = App(proc, *_address(proc, log), log)
+    try:
+        assert app.request('POST', '/api/config', {'grid_confirmed': True})[1]['ok']
+        assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+        state = app.wait_idle()
+        assert state['progress']['camera_state'] == 'failed', state['progress']
+        assert state['view']['camera'] == {'frames': 6, 'cams': 1, 'solved': False}, state['view']
+        marks = app.request('GET', '/api/overlay?step=camera&i=0&cam=0')[1]
+        assert len(marks['corners']) > 0 and not marks['solved_points'] and marks['mean_px'] is None
+        assert not marks['has_pose'] and not marks['solved']
+        assert app.raw('/api/frame?i=0&cam=0')[0] == 200
+    finally:
+        _stop(app)
 
 
 def test_app_events_report_progress(app: App) -> None:

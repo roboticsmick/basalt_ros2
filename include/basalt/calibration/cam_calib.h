@@ -108,8 +108,7 @@ class CamCalib {
    *
    * For scripted runs and tests (--gui-press).
    *
-   * Waits for corner detection to end before it returns, which a click
-   * does not.
+   * Waits for corner detection to end before it returns.
    *
    * @param name one of buttonNames().
    * @return 0 when the action did its work, 1 when it could not or the name
@@ -170,6 +169,21 @@ class CamCalib {
   /// @brief The rejected corners, for the camera-IMU step of the same app.
   const CalibCornerMap &rejectedCorners() const {
     return calib_corners_rejected;
+  }
+
+  /// @brief Copy what an image view draws: corners, first guess, solved
+  /// points and how each frame took part in the solve.
+  /// @return a copy that no later call changes; empty before a load.
+  /// Call on the thread that runs the calibrator.
+  std::shared_ptr<const CalibOverlay> overlay() const;
+
+  /// @brief Have runAll call back once the corners of its recording are
+  /// ready, before it solves, so a view can show them during the solve.
+  /// @param observer called on the thread that runs runAll; empty for none.
+  // DEVIATION P10-9: a std::function, so the app can pass a lambda that
+  // captures its session; it is called from one place in runStages.
+  void setCornersReadyObserver(std::function<void()> observer) {
+    corners_ready_observer_ = std::move(observer);
   }
 
   /**
@@ -502,6 +516,7 @@ class CamCalib {
   bool reject_stable_ = false;  //!< rejected set stopped changing
   std::vector<double> train_errors_px_;    //!< per-corner, filled by report
   std::vector<double> holdout_errors_px_;  //!< per-corner, filled by report
+  std::function<void()> corners_ready_observer_;  //!< may be empty
   bool blocking_detect_ = false;  //!< detectCorners waits; set by runAll
   /// The last detection threw or could not write its cache or stamp.
   /// Written on the detection thread.

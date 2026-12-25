@@ -5,9 +5,11 @@
  */
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <streambuf>
@@ -21,6 +23,8 @@ namespace basalt {
 
 class CamCalib;
 class CamImuCalib;
+class VioDataset;
+struct CalibOverlay;
 
 /// @brief The settings of one session, from the command line or the page.
 struct CalibAppConfig {
@@ -129,6 +133,32 @@ class CalibApp {
   /// the run needs, when known) and available (MemAvailable now).
   nlohmann::json state() const;
 
+  /// @brief Marks of one picture of the image view.
+  /// @param step "camera" or "imu".
+  /// @param frame frame number, from 0.
+  /// @param cam camera number, from 0.
+  /// @return corners, first guess, solved points and how the frame took part
+  /// in the solve, in full-size image pixels; null when the step has nothing
+  /// to show or frame or cam is out of range.
+  nlohmann::json frameMarks(const std::string &step, size_t frame,
+                            size_t cam) const;
+
+  /// @brief One picture of the recording the image view shows, as JPEG.
+  /// @param frame frame number, from 0.
+  /// @param cam camera number, from 0.
+  /// @param[out] jpeg the picture, at most FRAME_MAX_WIDTH wide.
+  /// @param[out] full_width width of the picture in the recording, px.
+  /// @param[out] full_height height of the picture in the recording, px.
+  /// @return false when no recording is held, frame or cam is out of range
+  /// or the picture cannot be read.
+  bool frameJpeg(size_t frame, size_t cam, std::string &jpeg, int &full_width,
+                 int &full_height) const;
+
+  /// Widest picture frameJpeg sends; larger ones are scaled down.
+  static constexpr int FRAME_MAX_WIDTH = 1600;
+  /// Encoded pictures kept, so stepping back does not decode again.
+  static constexpr size_t FRAME_CACHE_SIZE = 64;
+
   /// @brief Counts every change to state(), so the event stream sends only
   /// news.
   uint64_t version() const { return version_; }
@@ -170,6 +200,20 @@ class CalibApp {
   /// mutex_ and only when the recording or its topics change.
   void refreshRam(const CalibAppConfig &config);
 
+  /// @brief Give the image view a step's marks and the recording they
+  /// belong to. Called on the worker thread.
+  /// @param imu false for the camera step, true for the camera-IMU step.
+  /// @param overlay the marks; never changed afterwards.
+  /// @param dataset the recording the pictures come from.
+  void publishView(bool imu, std::shared_ptr<const CalibOverlay> overlay,
+                   std::shared_ptr<VioDataset> dataset);
+
+  /// @brief Take both steps' marks and the recording away from the image
+  /// view.
+  // WHY: the view shares the recording with the calibrator; kept across a
+  // new load it would hold the old recording in RAM beside the new one.
+  void dropViews();
+
   /// @brief Change the progress record under the mutex.
   void setStage(const std::string &step, const std::string &stage);
 
@@ -184,6 +228,26 @@ class CalibApp {
   std::string stall_key_;     ///< stallKey of the step that left finished_not_saved
   std::deque<std::pair<uint64_t, std::string>> log_;
   uint64_t log_count_ = 0;
+  /// Marks for the image view, camera step then camera-IMU step; null
+  /// when a step has nothing to show.
+  std::array<std::shared_ptr<const CalibOverlay>, 2> view_;
+  /// The recording the view's pictures come from. Only read after its load.
+  std::shared_ptr<VioDataset> view_dataset_;
+  uint64_t view_id_ = 0;  ///< counts publishView and dropViews
+  uint64_t view_dataset_id_ = 0;  ///< counts changes of view_dataset_
+
+  mutable std::mutex frame_mutex_;  ///< guards the two below
+  /// An encoded picture and its size in the recording.
+  struct CachedFrame {
+    std::string jpeg;
+    int full_width = 0;
+    int full_height = 0;
+  };
+  /// Keyed by frame number and camera.
+  mutable std::map<std::pair<size_t, size_t>, CachedFrame> frame_cache_;
+  mutable std::deque<std::pair<size_t, size_t>> frame_cache_order_;
+  /// view_dataset_id_ of the recording the cache was made from.
+  mutable uint64_t frame_cache_view_ = 0;
 
   std::atomic<bool> running_{false};
   std::atomic<uint64_t> version_{1};

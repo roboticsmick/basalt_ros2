@@ -19,6 +19,9 @@
 #include <fstream>
 #include <iostream>
 
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
+
 #include <sys/stat.h>
 
 namespace basalt {
@@ -434,10 +437,177 @@ void CalibApp::join() {
   if (worker_.joinable()) worker_.join();
 }
 
+namespace {
+
+/// @brief Points as [[x, y], ...] with two decimals, which keeps the answer
+/// short; a mark is drawn several pixels wide.
+nlohmann::json pointsJson(const std::vector<OverlayPoint> &points) {
+  nlohmann::json out = nlohmann::json::array();
+  for (const OverlayPoint &p : points) {
+    out.push_back({std::round(static_cast<double>(p[0]) * 100.0) / 100.0,
+                   std::round(static_cast<double>(p[1]) * 100.0) / 100.0});
+  }
+  return out;
+}
+
+/// @brief What the page needs to know about a step's marks.
+nlohmann::json viewSummary(const std::shared_ptr<const CalibOverlay> &view) {
+  if (!view) return nullptr;
+  return {{"frames", view->timestamps.size()},
+          {"cams", view->num_cams},
+          {"solved", view->solved}};
+}
+
+/// @brief One camera's picture as 8-bit grey JPEG, scaled to max_width.
+/// @return false when the picture is empty or cannot be encoded.
+bool encodeJpeg(const ManagedImage<uint16_t> &img, int max_width,
+                std::string &jpeg) {
+  BASALT_ASSERT(max_width > 0);
+  if (img.w == 0 || img.h == 0 || img.ptr == nullptr) return false;
+  const cv::Mat full(static_cast<int>(img.h), static_cast<int>(img.w), CV_16UC1,
+                     img.ptr, img.pitch);
+  cv::Mat grey;
+  // Dividing by 256 maps the 16-bit range onto 8 bits; 8-bit recordings are
+  // held shifted up by 8 bits, so they come back unchanged.
+  full.convertTo(grey, CV_8UC1, 1.0 / 256.0);
+  if (grey.cols > max_width) {
+    const double scale = static_cast<double>(max_width) / grey.cols;
+    cv::resize(grey, grey, cv::Size(), scale, scale, cv::INTER_AREA);
+  }
+  std::vector<uchar> bytes;
+  if (!cv::imencode(".jpg", grey, bytes, {cv::IMWRITE_JPEG_QUALITY, 85})) {
+    return false;
+  }
+  jpeg.assign(bytes.begin(), bytes.end());
+  return true;
+}
+
+}  // namespace
+
+void CalibApp::publishView(bool imu, std::shared_ptr<const CalibOverlay> overlay,
+                           std::shared_ptr<VioDataset> dataset) {
+  BASALT_ASSERT(overlay != nullptr);
+  // A step that loaded nothing has nothing to show.
+  if (overlay->timestamps.empty() || dataset == nullptr) return;
+  BASALT_ASSERT(overlay->num_cams == dataset->get_num_cams());
+  // NOTE: the old marks and recording are let go after the unlock, so a
+  // large free never holds up the event stream.
+  const std::lock_guard<std::mutex> lock(mutex_);
+  view_[imu ? 1 : 0].swap(overlay);
+  if (view_dataset_ != dataset) ++view_dataset_id_;
+  view_dataset_.swap(dataset);
+  ++view_id_;
+  ++version_;
+}
+
+void CalibApp::dropViews() {
+  std::array<std::shared_ptr<const CalibOverlay>, 2> old_views;
+  std::shared_ptr<VioDataset> old_dataset;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    old_views.swap(view_);
+    old_dataset.swap(view_dataset_);
+    ++view_dataset_id_;
+    ++view_id_;
+    ++version_;
+  }
+  const std::lock_guard<std::mutex> lock(frame_mutex_);
+  frame_cache_.clear();
+  frame_cache_order_.clear();
+}
+
+nlohmann::json CalibApp::frameMarks(const std::string &step, size_t frame,
+                                    size_t cam) const {
+  std::shared_ptr<const CalibOverlay> view;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    view = view_[step == "imu" ? 1 : 0];
+  }
+  if (!view || frame >= view->timestamps.size() || cam >= view->num_cams) {
+    return nullptr;
+  }
+  const FrameOverlay &f = view->at(frame, cam);
+  BASALT_ASSERT(f.corners.size() == f.corner_ids.size());
+  BASALT_ASSERT(f.solved.size() == f.solved_ids.size());
+  const double mean = frameOverlayMeanPx(f);
+  nlohmann::json out = {{"ok", true},
+                        {"solved", view->solved},
+                        {"has_pose", f.state.has_pose},
+                        {"held_out", f.state.held_out},
+                        {"dropped", f.state.dropped},
+                        {"rejected", f.state.rejected},
+                        {"corners", pointsJson(f.corners)},
+                        {"ids", f.corner_ids},
+                        {"detector_rejected", pointsJson(f.detector_rejected)},
+                        {"first_guess", pointsJson(f.first_guess)},
+                        {"solved_points", pointsJson(f.solved)},
+                        {"solved_ids", f.solved_ids}};
+  out["mean_px"] = nullptr;
+  if (mean >= 0) out["mean_px"] = mean;
+  return out;
+}
+
+bool CalibApp::frameJpeg(size_t frame, size_t cam, std::string &jpeg,
+                         int &full_width, int &full_height) const {
+  std::shared_ptr<VioDataset> dataset;
+  uint64_t view_id = 0;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    dataset = view_dataset_;
+    view_id = view_dataset_id_;
+  }
+  if (!dataset) return false;
+  const std::pair<size_t, size_t> key(frame, cam);
+  {
+    const std::lock_guard<std::mutex> lock(frame_mutex_);
+    if (frame_cache_view_ != view_id) {
+      frame_cache_.clear();
+      frame_cache_order_.clear();
+      frame_cache_view_ = view_id;
+    }
+    const auto hit = frame_cache_.find(key);
+    if (hit != frame_cache_.end()) {
+      jpeg = hit->second.jpeg;
+      full_width = hit->second.full_width;
+      full_height = hit->second.full_height;
+      return true;
+    }
+  }
+  // NOTE: read without a lock on the recording. After its load both readers
+  // only read, and corner detection already calls this from many threads.
+  const std::vector<int64_t> &times = dataset->get_image_timestamps();
+  if (frame >= times.size() || cam >= dataset->get_num_cams()) return false;
+  const std::vector<ImageData> images = dataset->get_image_data(times[frame]);
+  if (cam >= images.size() || !images[cam].img) return false;
+  CachedFrame made;
+  made.full_width = static_cast<int>(images[cam].img->w);
+  made.full_height = static_cast<int>(images[cam].img->h);
+  if (!encodeJpeg(*images[cam].img, FRAME_MAX_WIDTH, made.jpeg)) return false;
+  BASALT_ASSERT(made.full_width > 0 && made.full_height > 0);
+  jpeg = made.jpeg;
+  full_width = made.full_width;
+  full_height = made.full_height;
+
+  const std::lock_guard<std::mutex> lock(frame_mutex_);
+  // Another recording was published meanwhile: its cache is not this one's.
+  if (frame_cache_view_ != view_id) return true;
+  if (frame_cache_.emplace(key, std::move(made)).second) {
+    frame_cache_order_.push_back(key);
+  }
+  if (frame_cache_order_.size() > FRAME_CACHE_SIZE) {
+    frame_cache_.erase(frame_cache_order_.front());
+    frame_cache_order_.pop_front();
+  }
+  return true;
+}
+
 nlohmann::json CalibApp::state() const {
   const std::lock_guard<std::mutex> lock(mutex_);
   return {{"progress", progress_},
           {"results", results_},
+          {"view", {{"id", view_id_},
+                    {"camera", viewSummary(view_[0])},
+                    {"imu", viewSummary(view_[1])}}},
           {"config", configToJson(config_)},
           {"ram", {{"known", ram_["known"]},
                    {"needed", ram_["needed"]},
@@ -674,6 +844,7 @@ int CalibApp::runCameraStep(const CalibAppConfig &c) {
     progress_["imu_state"] = "not_run";
   }
   // The recording of an earlier step is released before this one loads.
+  dropViews();
   imu_.reset();
   cam_.reset();
   releaseLargeRunLock();
@@ -687,7 +858,14 @@ int CalibApp::runCameraStep(const CalibAppConfig &c) {
   cam_->setRejectPx(c.reject_px);
   cam_->setCamTopics(c.cam_topics);
   cam_->setRefuseLowRam(true);
+  cam_->setCornersReadyObserver(
+      [this]() { publishView(false, cam_->overlay(), cam_->dataset()); });
   const int code = cam_->pressButton("run_all");
+  // WHY: a failed step can leave corners of another recording (a refused
+  // cache) or points of a solve that stopped part way, and the view drew
+  // them on this recording's pictures. The corners published when they were
+  // ready stay.
+  if (code != 1) publishView(false, cam_->overlay(), cam_->dataset());
   // WHY: after a failed step the maps may hold corners of another
   // recording (a refused cache); sharing them would stamp them as this one's.
   if (code != 1) cam_session_key_ = sessionKey(c);
@@ -701,6 +879,7 @@ int CalibApp::runImuStep(const CalibAppConfig &c) {
                      cam_session_key_ == sessionKey(c);
   if (!share && cam_) {
     // Another recording: the first is released before the second loads.
+    dropViews();
     cam_.reset();
     releaseLargeRunLock();
   }

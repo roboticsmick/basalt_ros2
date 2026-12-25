@@ -465,23 +465,213 @@ function renderSide(step) {
   for (const id of ['o-reject', 'o-holdout', 'o-terms', 's0', 's1', 's2', 's3']) $(id).disabled = S.running;
 }
 
-let imagesKey = '';
+// ---------- image view ----------
 
-/** One empty image slot per camera, until the image view is built. */
+// Shapes and colours of the marks, as the approved mockup. Each kind differs
+// by shape as well as colour.
+const MARK_COLOUR = { used: '#0CFFE1', held: '#ffb000', rej: '#ff6b6b', nopose: '#ffd93d',
+  solve: '#ffffff', detector: '#ff0083', init: '#785ef0' };
+const LEGEND = [['used', 'used'], ['solve', 'solved'], ['held', 'held out'], ['rej', 'rejected'],
+  ['detector', 'refused by the detector'], ['nopose', 'no pose']];
+const SHOW_IDS = { corners: 'v-corners', solve: 'v-solve', rejected: 'v-rejected', init: 'v-init', ids: 'v-ids' };
+
+let imagesKey = '';
+let viewFrame = 0;       // frame number shown
+let viewLoading = false; // a frame is being fetched
+let viewWanted = null;   // frame asked for while another was loading
+let viewShownId = -1;    // S.view.id the pictures belong to
+let viewCams = [];       // per camera: { canvas, info, picture, marks, fullW, fullH, shown }
+let viewLastMs = 0;      // time the last frame took from the request to the drawing
+
+/** Draw one mark of size s at (x, y). */
+function drawMark(g, kind, x, y, s) {
+  g.strokeStyle = MARK_COLOUR[kind];
+  g.beginPath();
+  if (kind === 'used') g.arc(x, y, s, 0, 7);
+  else if (kind === 'held') g.rect(x - s, y - s, 2 * s, 2 * s);
+  else if (kind === 'nopose') { g.moveTo(x, y - s * 1.2); g.lineTo(x + s * 1.1, y + s * 0.8); g.lineTo(x - s * 1.1, y + s * 0.8); g.closePath(); }
+  else if (kind === 'rej') { g.moveTo(x - s, y - s); g.lineTo(x + s, y + s); g.moveTo(x + s, y - s); g.lineTo(x - s, y + s); }
+  else if (kind === 'detector') { g.moveTo(x, y - s); g.lineTo(x + s, y); g.lineTo(x, y + s); g.lineTo(x - s, y); g.closePath(); }
+  else if (kind === 'solve') { g.moveTo(x - s, y); g.lineTo(x + s, y); g.moveTo(x, y - s); g.lineTo(x, y + s); }
+  else g.arc(x, y, s * 0.6, 0, 7);
+  g.stroke();
+}
+
+function renderLegend() {
+  if ($('legend').children.length) return;
+  for (const [kind, name] of LEGEND) {
+    const c = el('canvas', { width: 24, height: 24 });
+    const g = c.getContext('2d');
+    g.lineWidth = 3;
+    drawMark(g, kind, 12, 12, 8);
+    $('legend').append(el('span', {}, c, name));
+  }
+}
+
+/** The step whose marks the tab shows, and what the server holds for it. */
+function viewStep() { return tab === 'imu' ? 'imu' : 'camera'; }
+function viewInfo() { const v = S && S.view ? S.view[viewStep()] : null; return v && v.frames ? v : null; }
+
+/** The marks of one picture as a list of { kind, x, y }, in image pixels. */
+function marksOf(m, show) {
+  const out = [];
+  if (!m) return out;
+  const rejected = new Set(m.rejected);
+  m.corners.forEach(([x, y], k) => {
+    const bad = m.dropped || rejected.has(k);
+    const kind = bad ? 'rej' : m.solved && !m.has_pose ? 'nopose' : m.held_out ? 'held' : 'used';
+    if (bad ? show.rejected : show.corners) out.push({ kind, x, y, id: m.ids[k] });
+  });
+  if (show.rejected) for (const [x, y] of m.detector_rejected) out.push({ kind: 'detector', x, y });
+  if (show.init) for (const [x, y] of m.first_guess) out.push({ kind: 'init', x, y });
+  if (show.solve && m.solved && m.has_pose) m.solved_points.forEach(([x, y], i) => out.push({ kind: 'solve', x, y, id: m.solved_ids[i] }));
+  return out;
+}
+
+function captionOf(m, info) {
+  if (!m) return info ? 'no picture' : '';
+  const n = m.corners.length;
+  if (!n) return 'no corners found';
+  const rej = m.dropped ? n : m.rejected.length;
+  let text = plural(n, 'corner', 'corners');
+  if (m.dropped) return text + ', frame dropped';
+  if (rej) text += `, ${rej} rejected`;
+  if (m.solved && !m.has_pose) return text + ', no pose';
+  if (m.held_out) text += ', held out';
+  if (m.mean_px !== null) text += `, mean ${fmt(m.mean_px, 2)} px`;
+  return text;
+}
+
+function drawCam(cam) {
+  const cv = cam.canvas;
+  const dpr = window.devicePixelRatio || 1;
+  const W = cv.clientWidth, H = cv.clientHeight;
+  if (W < 20 || H < 20) return;
+  cv.width = Math.round(W * dpr);
+  cv.height = Math.round(H * dpr);
+  const g = cv.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  cam.drawn = [];
+  cam.info.textContent = captionOf(cam.marks, viewInfo());
+  if (!cam.picture) return;
+  const ar = cam.fullW / cam.fullH;
+  const w = Math.min(W, H * ar), h = w / ar, x0 = (W - w) / 2, y0 = (H - h) / 2;
+  g.drawImage(cam.picture, x0, y0, w, h);
+  // Solved and first-guess points of corners out of view fall outside the
+  // picture; they are not drawn over the panel.
+  g.save();
+  g.beginPath();
+  g.rect(x0, y0, w, h);
+  g.clip();
+  const scale = w / cam.fullW;
+  const s = Math.max(3, Math.min(6, w / 130));
+  const show = {};
+  for (const [k, id] of Object.entries(SHOW_IDS)) show[k] = $(id).checked;
+  g.lineWidth = 1.5;
+  g.font = '600 11px sans-serif';
+  for (const m of marksOf(cam.marks, show)) {
+    const x = x0 + m.x * scale, y = y0 + m.y * scale;
+    drawMark(g, m.kind, x, y, m.kind === 'solve' ? s * 0.6 : s);
+    if (show.ids && m.id !== undefined && m.kind !== 'solve') { g.fillStyle = '#fff'; g.fillText(m.id, x + s + 1, y - s); }
+    cam.drawn.push({ kind: m.kind, x: m.x, y: m.y, px: x, py: y });
+  }
+  g.restore();
+}
+
+/** For the page check: what each camera's picture shows now. */
+window.calibMarks = () => viewCams.map((c) => ({ frame: c.shown, loaded: !!c.picture, ms: viewLastMs, fullW: c.fullW, fullH: c.fullH, caption: c.info.textContent, marks: c.drawn || [] }));
+
+async function fetchPicture(i, cam) {
+  const r = await fetch(`/api/frame?i=${i}&cam=${cam}`, { headers: { 'X-Calib-Token': TOKEN } });
+  if (!r.ok) return null;
+  const picture = await createImageBitmap(await r.blob());
+  return { picture, fullW: Number(r.headers.get('X-Full-Width')), fullH: Number(r.headers.get('X-Full-Height')) };
+}
+
+/** Fetch and draw frame i; a newer request made meanwhile is loaded after. */
+async function loadFrame(i) {
+  if (viewLoading) { viewWanted = i; return; }
+  viewLoading = true;
+  const step = viewStep();
+  const cams = viewCams;
+  const began = performance.now();
+  try {
+    const got = await Promise.all(viewCams.map(async (_, cam) => {
+      const [pic, marks] = await Promise.all([fetchPicture(i, cam).catch(() => null),
+        api(`/api/overlay?step=${step}&i=${i}&cam=${cam}`)]);
+      return { pic, marks: marks.ok === false ? null : marks };
+    }));
+    // WHY: a load that ended after a tab switch or a new recording wrote its
+    // pictures into the new view's slots. Its result is dropped; the request
+    // the new view made meanwhile is queued in viewWanted.
+    if (cams === viewCams && step === viewStep()) got.forEach((g, cam) => {
+      const c = cams[cam];
+      c.picture = g.pic ? g.pic.picture : null;
+      c.fullW = g.pic ? g.pic.fullW : 0;
+      c.fullH = g.pic ? g.pic.fullH : 0;
+      c.marks = g.marks;
+      c.shown = i;
+      drawCam(c);
+    });
+    viewLastMs = performance.now() - began;
+  } finally {
+    viewLoading = false;
+  }
+  // WHY: skipping a queued request for the same frame lost the reload that
+  // new marks ask for, so solved points stayed missing until the slider moved.
+  if (viewWanted !== null) { const next = viewWanted; viewWanted = null; loadFrame(next); }
+}
+
+function setFrame(n) {
+  const info = viewInfo();
+  if (!info || !info.frames) return;
+  viewFrame = Math.max(0, Math.min(info.frames - 1, n));
+  $('frame').value = viewFrame;
+  $('frameno').textContent = `${viewFrame} / ${info.frames - 1}`;
+  loadFrame(viewFrame);
+}
+
+/** One picture per camera with its marks, or a note while there is none. */
 function renderImages() {
+  renderLegend();
   const names = cameraNames();
-  const key = [...names, frameCount(), rec ? rec.dataset_type : ''].join('\n');
-  if (key === imagesKey && $('images').children.length) return;
-  imagesKey = key;
-  const slot = (title, sub) => el('div', { class: 'panel cam' },
-    el('div', { class: 'cap' }, el('b', {}, title), el('span', { class: 'dim cut' }, sub)),
-    el('div', { class: 'pic' }, el('div', { class: 'empty' }, 'Images with corners: not built yet')));
-  const slots = names.map((n, i) => slot('cam ' + i, n));
-  $('images').replaceChildren(...(slots.length ? slots : [slot('No camera', 'Choose a recording on Open recording')]));
-  const frames = frameCount();
+  const info = viewInfo();
+  const step = viewStep();
+  const count = info ? info.cams : names.length;
+  const key = [step, count, info ? info.frames : -1, ...names].join('\n');
+  if (key !== imagesKey || !$('images').children.length) {
+    imagesKey = key;
+    viewCams = [];
+    const st = stepState(step);
+    const why = S.running && S.progress.step === step ? 'corners not detected yet'
+      : st === 'earlier' || st === 'saved' || st === 'saved_missed_limit' ? `Pictures show after ${step === 'imu' ? 'RUN IMU STEP' : 'RUN ALL'} has run in this session`
+        : 'No pictures yet';
+    const slots = [];
+    for (let i = 0; i < Math.max(1, count); i++) {
+      const title = count ? 'cam ' + i : 'No camera';
+      const cap = el('span', { class: 'dim cut num' }, count ? (info ? '' : names[i] || '') : 'Choose a recording on Open recording');
+      const pic = el('div', { class: 'pic' });
+      if (info) {
+        const canvas = el('canvas', {});
+        pic.append(canvas);
+        viewCams.push({ canvas, info: cap, picture: null, marks: null, fullW: 0, fullH: 0, drawn: [], shown: -1 });
+      } else pic.append(el('div', { class: 'empty' }, why));
+      slots.push(el('div', { class: 'panel cam' }, el('div', { class: 'cap' }, el('b', {}, title), cap), pic));
+    }
+    $('images').replaceChildren(...slots);
+    viewShownId = -1;
+  }
+  const frames = info ? info.frames : 0;
+  for (const id of ['frame', 'b-prev', 'b-next']) $(id).disabled = !frames;
   $('frame').max = Math.max(0, frames - 1);
-  $('frameno').textContent = frames ? `- / ${frames - 1}` : '-';
   $('scrub-label').textContent = rec && rec.dataset_type === 'euroc' ? 'Photo' : 'Frame';
+  if (!frames) { $('frameno').textContent = '-'; return; }
+  // New marks or another recording: draw the frame again.
+  if (S.view.id !== viewShownId) {
+    viewShownId = S.view.id;
+    setFrame(viewFrame);
+  }
 }
 
 function renderHeader() {
@@ -677,6 +867,11 @@ $('o-holdout').addEventListener('change', () => sendSide({ holdout_every: Number
 $('o-terms').addEventListener('change', () => sendSide({ radtan8_terms: Number($('o-terms').value) }));
 for (const i of [0, 1, 2, 3]) $('s' + i).addEventListener('change', () => sendSide({ imu_noise: [0, 1, 2, 3].map((k) => Number($('s' + k).value)) }));
 for (const b of document.querySelectorAll('[data-tab]')) b.addEventListener('click', () => setTab(b.dataset.tab));
+$('frame').addEventListener('input', () => setFrame(Number($('frame').value)));
+$('b-prev').onclick = () => setFrame(viewFrame - 1);
+$('b-next').onclick = () => setFrame(viewFrame + 1);
+for (const id of Object.values(SHOW_IDS)) $(id).addEventListener('change', () => viewCams.forEach(drawCam));
+new ResizeObserver(() => viewCams.forEach(drawCam)).observe($('images'));
 $('b-log').onclick = () => { $('log').hidden = !$('log').hidden; $('b-log').textContent = $('log').hidden ? 'Show log' : 'Hide log'; if (!$('log').hidden) addLog([]); };
 
 // ---------- events ----------
