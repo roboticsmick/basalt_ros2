@@ -75,8 +75,10 @@ struct ResultLimits {
 /// @brief Grade a step's status file against ResultLimits.
 /// @param status run_status.json or run_status_imu.json, parsed.
 /// @param imu true for the camera-IMU step.
-/// @return {"rows": [...], "pass": bool}; each row has name, value, unit,
-/// target and grade ("pass", "amber", "fail" or "info").
+/// @return {"rows": [...], "pass": bool, "missed": [...]}; each row has name,
+/// value, unit, target and grade ("pass", "amber", "fail" or "info"), and
+/// the Rejected corners and Held-out error rows can have a note (string);
+/// missed lists in words each limit that was not met.
 nlohmann::json gradeResult(const nlohmann::json &status, bool imu);
 
 /**
@@ -179,6 +181,15 @@ class CalibApp {
  private:
   /// @brief Body of the worker thread.
   void runJob(const std::string &what, CalibAppConfig config);
+
+  /// @brief Record how the camera step ended, and why RUN ALL stops there.
+  /// @param what the job: "camera" or "all".
+  /// @param config the job's settings.
+  /// @param code the camera step's exit code.
+  /// @param has_imu the recording has IMU data.
+  /// @return true when the job goes on to the camera-IMU step.
+  bool recordCameraStep(const std::string &what, const CalibAppConfig &config,
+                        int code, bool has_imu);
 
   /// @brief The camera step; also keeps its recording for the IMU step.
   int runCameraStep(const CalibAppConfig &config);

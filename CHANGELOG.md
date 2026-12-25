@@ -14,10 +14,18 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 - `scripts/page_check_calib_app.py --image-view`: checks the pictures, marks, frame controls and tick boxes in Chrome, and the time one frame takes.
 - Calibration app, tab 2: the same image view on the camera + IMU step. The solved points are the grid projected with the solved motion at the image time plus the camera time offset, for the frames the solver was given. A frame left out of the solve (under 15 corners in any camera, within 100 ms of the ends of the IMU data, or moved off the spline by the camera time offset) is drawn with the no-pose mark and no solved points. Pictures and corners show once the corners are ready, solved points when the step ends saved or not converged; a failed or cancelled step shows none. The legend on tab 2 leaves out the held-out and rejected marks, which that step never makes.
 - `CamImuCalib::overlay()`, `CamImuCalib::dataset()` and `CamImuCalib::setCornersReadyObserver()`.
+- Calibration app, results table: a "Rejected corners" row when "Drop corners above" is on (corners left out, frames dropped, whether the set settled; FAIL when it did not) and a "Held-out error" row when "Hold out every Nth frame" is on (mean px; a caution when the held-out fit did not converge, not a gate, because that fit runs after the result is saved).
+- `grade.missed` in `/api/state`: each limit a step did not meet, in words. `progress.has_imu` and `progress.imu_step_skipped` say whether the recording has IMU data and whether RUN ALL stopped before an IMU step it would have run.
+- `scripts/page_check_calib_app.py --banner` and `--banner-without`: text the Cameras tab banner must and must not hold after a run.
 
 ### Changed
 
 - `scripts/page_check_calib_app.py --image-view` checks each tab whose step has run, and times frames during the solve of each step.
+
+### Fixed
+
+- Calibration app: the "Saved, but a limit was missed" banner now names the limit (mean error, not converged, rejected corners did not settle). It read "RUN ALL stopped before the IMU step" for a recording with no IMU data, and every results row read PASS when the rejected set had not settled. The IMU step is mentioned only when the recording has IMU data.
+- Calibration app: the stop reason of RUN ALL gives the missed limit in words, not the internal state name.
 
 ### Removed
 

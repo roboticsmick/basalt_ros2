@@ -195,6 +195,19 @@ def run_from_page(page: Page, step: str, shots: Path | None, problems: list[str]
     return s
 
 
+def check_banner(page: Page, want: str | None, without: str | None, problems: list[str]) -> None:
+    """The Cameras tab banner after a run: it names what happened, and nothing that did not."""
+    if want is None and without is None:
+        return
+    go(page, 'cam')
+    shown = page.is_visible('#banner')
+    text = f"{page.inner_text('#banner-title')} {page.inner_text('#banner-text')}" if shown else ''
+    if want is not None and want not in text:
+        problems.append(f'banner: "{want}" is not in "{text}"')
+    if without is not None and without in text:
+        problems.append(f'banner: "{without}" is in "{text}"')
+
+
 # Runs in the page: what each camera's picture shows against the marks the
 # server holds for that frame. Returns the problems found.
 IMAGE_VIEW_JS = r"""
@@ -426,6 +439,8 @@ def main() -> int:
     ap.add_argument('--image-view', action='store_true',
                     help='check the pictures and marks of each tab whose step has run in this app')
     ap.add_argument('--frame-ms', type=float, default=100.0, help='longest time one frame may take, ms')
+    ap.add_argument('--banner', help='text the Cameras tab banner must hold after --run')
+    ap.add_argument('--banner-without', help='text the Cameras tab banner must not hold after --run')
     ap.add_argument('--mockup', type=Path, help='the approved mockup page, for --compare')
     ap.add_argument('--compare', type=Path, help='folder for the side-by-side pictures')
     ap.add_argument('--setup', choices=sorted(MOCKUP_SETUPS), default='two',
@@ -433,6 +448,8 @@ def main() -> int:
     args = ap.parse_args()
     if not args.url:
         ap.error('give the address, or set BASALT_CALIB_URL')
+    if (args.banner is not None or args.banner_without is not None) and not args.run:
+        ap.error('--banner and --banner-without need --run')
     if bool(args.mockup) != bool(args.compare):
         ap.error('--mockup and --compare go together')
     if args.shots:
@@ -460,6 +477,7 @@ def main() -> int:
             if args.run and size == args.sizes.split(',')[0]:
                 result = run_from_page(page, args.run, args.shots, problems, during_run if args.image_view else None)
                 check_layout(page, f'{size} after run', errors, problems)
+                check_banner(page, args.banner, args.banner_without, problems)
             if args.image_view and size == args.sizes.split(',')[0]:
                 for step in ('camera', 'imu'):
                     checked = check_image_view(page, problems, args.frame_ms, step)

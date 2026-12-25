@@ -14,6 +14,7 @@
 #include <basalt/utils/filesystem.h>
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
@@ -71,6 +72,29 @@ double numberAfter(const std::string &line, const std::string &key) {
 double num(const nlohmann::json &j, const char *key) {
   if (!j.is_object() || !j.contains(key) || !j[key].is_number()) return NAN;
   return j[key].get<double>();
+}
+
+/// @brief A true or false field, fallback when it is missing or not a bool.
+bool flag(const nlohmann::json &j, const char *key, bool fallback) {
+  if (!j.is_object() || !j.contains(key) || !j[key].is_boolean()) {
+    return fallback;
+  }
+  return j[key].get<bool>();
+}
+
+/// @brief A count field as text, "0" when it is missing or not a number.
+std::string countText(const nlohmann::json &j, const char *key) {
+  const double value = num(j, key);
+  // NaN and out-of-range values must not reach the cast.
+  if (!(value >= 0 && value < 1e15)) return "0";
+  return std::to_string(static_cast<long long>(value));
+}
+
+/// @brief A limit as text for a reason, e.g. 1, 0.15 or 9.81.
+std::string limitText(double limit) {
+  char text[32];
+  std::snprintf(text, sizeof(text), "%g", limit);
+  return text;
 }
 
 /// @brief One row of the results table.
@@ -274,15 +298,60 @@ bool configFromJson(const nlohmann::json &j, CalibAppConfig &config,
   return true;
 }
 
+namespace {
+
+/// @brief The "Rejected corners" and "Held-out error" rows of a camera
+/// result, for the options that were on in the run.
+/// @param status run_status.json, parsed.
+/// @param[out] rows gets the rows.
+/// @param[out] missed gets the reason when the rejected set did not settle.
+/// @return false when the rejected set did not settle.
+bool gradeCameraOptions(const nlohmann::json &status, nlohmann::json &rows,
+                        nlohmann::json &missed) {
+  bool settled = true;
+  if (status.contains("reject") && status["reject"].is_object()) {
+    const nlohmann::json &r = status["reject"];
+    settled = flag(r, "stable", false);
+    const std::string refits = countText(r, "refits") + " refit(s)";
+    nlohmann::json line =
+        row("Rejected corners", num(r, "corners_rejected"), "corners",
+            "settles", settled ? "pass" : "fail");
+    line["note"] =
+        countText(r, "frames_dropped") + " frame(s) dropped, " +
+        (settled ? "settled after " : "not settled after ") + refits;
+    rows.push_back(line);
+    if (!settled) {
+      missed.push_back("the rejected corners did not settle in " + refits);
+    }
+  }
+  if (status.contains("holdout") && status["holdout"].is_object()) {
+    // NOTE: not a gate. The held-out fit runs after the result is written,
+    // so it cannot change the saved calibration or the exit code.
+    const bool fitted = flag(status, "holdout_converged", true);
+    nlohmann::json line =
+        row("Held-out error", num(status["holdout"], "mean_px"), "px",
+            "not a gate", fitted ? "info" : "amber");
+    if (!fitted) line["note"] = "the held-out fit did not converge";
+    rows.push_back(line);
+  }
+  return settled;
+}
+
+}  // namespace
+
 nlohmann::json gradeResult(const nlohmann::json &status, bool imu) {
   using L = ResultLimits;
   nlohmann::json rows = nlohmann::json::array();
-  if (!status.is_object()) return {{"rows", rows}, {"pass", false}};
+  nlohmann::json missed = nlohmann::json::array();
+  if (!status.is_object()) {
+    return {{"rows", rows}, {"pass", false}, {"missed", missed}};
+  }
   const nlohmann::json stats =
       imu ? status
           : (status.contains("train") ? status["train"] : nlohmann::json::object());
   const double mean = num(stats, "mean_px");
   bool pass = std::isfinite(mean);
+  if (!pass) missed.push_back("the result has no mean error");
   if (imu) {
     const std::string grade = !(mean < L::IMU_MEAN_PX) ? "fail"
                               : mean >= L::IMU_AMBER_PX ? "amber"
@@ -291,6 +360,14 @@ nlohmann::json gradeResult(const nlohmann::json &status, bool imu) {
     const double g = num(status, "gravity_m_s2");
     const bool g_ok = std::fabs(g - L::GRAVITY) <= L::GRAVITY_TOL;
     rows.push_back(row("Gravity", g, "m/s2", "9.81 +- 0.15", g_ok ? "pass" : "fail"));
+    if (pass && grade == "fail") {
+      missed.push_back("the mean error is not under " +
+                       limitText(L::IMU_MEAN_PX) + " px");
+    }
+    if (!g_ok) {
+      missed.push_back("gravity is not within " + limitText(L::GRAVITY_TOL) +
+                       " m/s2 of " + limitText(L::GRAVITY));
+    }
     pass = pass && grade != "fail" && g_ok;
   } else {
     const bool mean_ok = mean < L::CAMERA_MEAN_PX;
@@ -299,14 +376,20 @@ nlohmann::json gradeResult(const nlohmann::json &status, bool imu) {
     const double rms = num(stats, "rms_px");
     rows.push_back(row("RMS error", rms, "px", "not a gate",
                        rms > L::CAMERA_RMS_PX ? "amber" : "info"));
-    pass = pass && mean_ok;
+    if (pass && !mean_ok) {
+      missed.push_back("the mean error is not under " +
+                       limitText(L::CAMERA_MEAN_PX) + " px");
+    }
+    // WHY: a rejected set that did not settle saves with exit 2, and every
+    // row still read PASS, so nothing on the page said which limit it was.
+    const bool settled = gradeCameraOptions(status, rows, missed);
+    pass = pass && mean_ok && settled;
   }
-  const bool converged =
-      status.contains("converged") && status["converged"].is_boolean() &&
-      status["converged"].get<bool>();
+  const bool converged = flag(status, "converged", false);
   rows.push_back(row("Converged", converged ? 1 : 0, "", "yes",
                      converged ? "pass" : "fail"));
-  return {{"rows", rows}, {"pass", pass && converged}};
+  if (!converged) missed.push_back("the solve did not converge");
+  return {{"rows", rows}, {"pass", pass && converged}, {"missed", missed}};
 }
 
 /// Copies one standard stream into CalibApp::addLogLine, line by line, and
@@ -366,6 +449,7 @@ CalibApp::CalibApp(CalibAppConfig config) : config_(std::move(config)) {
                {"iteration", 0},          {"pass", 1},
                {"mean_px", nullptr},      {"last_error", ""},
                {"stopped_reason", ""},    {"started_at", 0},
+               {"has_imu", nullptr},      {"imu_step_skipped", false},
                {"history", nlohmann::json::array()}};
   results_ = {{"camera", nullptr}, {"imu", nullptr}};
   ram_ = {{"known", false}, {"needed", 0}, {"available", 0}};
@@ -770,6 +854,7 @@ bool CalibApp::start(const std::string &what, std::string &error) {
     progress_["exit_code"] = nullptr;
     progress_["last_error"] = "";
     progress_["stopped_reason"] = "";
+    progress_["imu_step_skipped"] = false;
     progress_["started_at"] = static_cast<int64_t>(std::time(nullptr));
     ++version_;
   }
@@ -805,7 +890,52 @@ std::string stepState(bool imu, int code, bool cancelled,
   return pass ? "saved" : "saved_missed_limit";
 }
 
+/// @brief Why a camera step did not pass, for the stop reason.
+/// @param state the step's state, from stepState.
+/// @param result the step's graded result, possibly null.
+/// @return the reasons joined by "; ", or a general line when the result
+/// lists none.
+std::string missedText(const std::string &state,
+                       const nlohmann::json &result) {
+  // NOTE: called under mutex_, so nothing is printed here.
+  std::string text;
+  if (state == "saved_missed_limit" && result.is_object() &&
+      result.contains("grade") && result["grade"].contains("missed")) {
+    for (const nlohmann::json &reason : result["grade"]["missed"]) {
+      if (!reason.is_string()) continue;
+      text += (text.empty() ? "" : "; ") + reason.get<std::string>();
+    }
+  }
+  if (!text.empty()) return text;
+  return state == "saved_missed_limit" ? "a limit was missed; see the results"
+         : state == "cancelled"        ? "it was cancelled"
+                                       : "it failed";
+}
+
 }  // namespace
+
+bool CalibApp::recordCameraStep(const std::string &what,
+                                const CalibAppConfig &c, int code,
+                                bool has_imu) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  const std::string state =
+      stepState(false, code, cancelRequested(), results_["camera"]);
+  progress_["camera_state"] = state;
+  const bool passed = state == "saved";
+  const bool imu_due = what == "all" && c.continue_to_imu && has_imu;
+  // WHY: the page names the IMU step only from these two; a fixed text told
+  // runs on stills that RUN ALL stopped before the IMU step.
+  progress_["has_imu"] = has_imu;
+  progress_["imu_step_skipped"] = imu_due && !passed;
+  if (what == "all" && !(imu_due && passed)) {
+    progress_["stopped_reason"] =
+        !passed ? "the camera step did not pass: " +
+                      missedText(state, results_["camera"])
+        : !c.continue_to_imu ? "Continue to the IMU step is off"
+                             : "the recording has no IMU data";
+  }
+  return imu_due && passed;
+}
 
 void CalibApp::runJob(const std::string &what, CalibAppConfig c) {
   int code = 0;
@@ -821,19 +951,7 @@ void CalibApp::runJob(const std::string &what, CalibAppConfig c) {
       // NOTE: outside the lock: anything printed goes through the tee,
       // which takes mutex_ too.
       const bool has_imu = recordingHasImu(c.dataset_path, c.dataset_type);
-      const std::lock_guard<std::mutex> lock(mutex_);
-      progress_["camera_state"] =
-          stepState(false, code, cancelRequested(), results_["camera"]);
-      const bool passed = progress_["camera_state"] == "saved";
-      do_imu = what == "all" && passed && c.continue_to_imu && has_imu;
-      if (what == "all" && !do_imu) {
-        progress_["stopped_reason"] =
-            !passed ? "the camera step did not pass (" +
-                          progress_["camera_state"].get<std::string>() + ")"
-            : !c.continue_to_imu ? "Continue to the IMU step is off"
-            : !has_imu ? "the recording has no IMU data"
-                       : "";
-      }
+      do_imu = recordCameraStep(what, c, code, has_imu);
     }
     if (do_imu && cancelRequested()) {
       const std::lock_guard<std::mutex> lock(mutex_);

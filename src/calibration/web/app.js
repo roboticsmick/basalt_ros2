@@ -363,8 +363,10 @@ function resultRows(step) {
   const rows = [];
   if (!r) return rows;
   for (const g of r.grade.rows) {
-    const value = g.name === 'Converged' ? (g.value ? 'yes' : 'no') : fmt(g.value, g.unit === 'px' ? 3 : 2) + ' ' + g.unit;
-    rows.push([g.name, value, g.target, g.grade]);
+    const value = g.name === 'Converged' ? (g.value ? 'yes' : 'no')
+      : g.unit === 'corners' ? String(g.value ?? '-') + ' corners'
+      : fmt(g.value, g.unit === 'px' ? 3 : 2) + ' ' + g.unit;
+    rows.push([g.name, g.note ? [value, g.note] : value, g.target, g.grade]);
   }
   const cal = r.calibration;
   if (cal) {
@@ -406,7 +408,18 @@ function renderBanner(step) {
   const p = S.progress;
   const st = stepState(step);
   let title = '', text = '', warn = true, info = false;
-  if (step === 'camera' && st === 'saved_missed_limit') { title = 'Saved, but a limit was missed'; text = 'RUN ALL stopped before the IMU step. Check the results; you can still run the IMU step on tab 2.'; }
+  if (step === 'camera' && st === 'saved_missed_limit') {
+    // WHY: this banner named no limit, and spoke of the IMU step for
+    // recordings that have no IMU data.
+    const missed = (S.results.camera && S.results.camera.grade.missed) || [];
+    title = 'Saved, but a limit was missed';
+    text = missed.length ? 'Missed: ' + missed.join('; ') + '.' : 'Check the results.';
+    // NOTE: has_imu and imu_step_skipped describe the last camera run, so
+    // they count only for the recording chosen now and until tab 2 has run.
+    const imuOpen = !imuTabBlock() && p.imu_state === 'not_run';
+    if (imuOpen && p.imu_step_skipped) text += ' RUN ALL stopped before the IMU step; you can still run it on tab 2.';
+    else if (imuOpen && p.has_imu) text += ' You can still run the IMU step on tab 2.';
+  }
   else if (step === 'imu' && st === 'finished_not_saved' && p.job === 'failed' && p.last_error) { title = 'SAVE did not save'; text = p.last_error; warn = false; }
   else if (step === 'imu' && st === 'finished_not_saved') {
     title = 'The IMU step did not converge; nothing was saved';

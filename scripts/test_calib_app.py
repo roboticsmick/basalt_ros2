@@ -274,6 +274,8 @@ def test_image_view_of_a_failed_step_has_no_solved_points(tmp_path: Path) -> Non
 # 60 ms before the IMU, so the first frames are left out of the solve.
 VIEW_IMAGE_LATE_NS = 20_000_000
 VIEW_FRAME_HZ = 20
+# Drop corners above this many px: on app_frames and on late_bag the rejected set does not settle.
+REJECT_UNSETTLED = 0.35
 
 
 @pytest.fixture(scope='module')
@@ -654,6 +656,101 @@ def test_results_are_graded_against_the_limits(tmp_path: Path, camera_mean, imu_
         cam = {r['name']: r['grade'] for r in res['camera']['grade']['rows']}
         imu = {r['name']: r['grade'] for r in res['imu']['grade']['rows']}
         assert (cam['Mean error'], imu['Mean error'], imu['Gravity']) == grades
+    finally:
+        _stop(app)
+
+
+_SETTLE = 'the rejected corners did not settle in 6 refit(s)'
+
+
+@pytest.mark.parametrize('extra,grades,notes,missed', [
+    ({}, {}, {}, []),
+    ({'reject': {'px_at_800': 1, 'refits': 2, 'stable': True, 'corners_rejected': 40, 'frames_dropped': 1},
+      'holdout_every': 5, 'holdout_converged': True, 'holdout': {'mean_px': 0.6}},
+     {'Rejected corners': ('pass', 40), 'Held-out error': ('info', 0.6)},
+     {'Rejected corners': '1 frame(s) dropped, settled after 2 refit(s)'}, []),
+    ({'exit_code': 2, 'reject': {'px_at_800': 1, 'refits': 6, 'stable': False, 'corners_rejected': 90,
+                                 'frames_dropped': 0},
+      'holdout_every': 5, 'holdout_converged': False, 'holdout': {'mean_px': 0.7}},
+     {'Rejected corners': ('fail', 90), 'Held-out error': ('amber', 0.7)},
+     {'Rejected corners': '0 frame(s) dropped, not settled after 6 refit(s)',
+      'Held-out error': 'the held-out fit did not converge'}, [_SETTLE]),
+    ({'exit_code': 2, 'converged': False, 'train': {'mean_px': 1.2, 'rms_px': 0.5}}, {}, {},
+     ['the mean error is not under 1 px', 'the solve did not converge']),
+    ({'train': {'mean_px': None}}, {}, {}, ['the result has no mean error']),
+    ({'reject': {'stable': None}}, {'Rejected corners': ('fail', None)},
+     {'Rejected corners': '0 frame(s) dropped, not settled after 0 refit(s)'},
+     ['the rejected corners did not settle in 0 refit(s)']),
+    ({'reject': {'stable': True, 'refits': -3, 'frames_dropped': 1e20, 'corners_rejected': 5}},
+     {'Rejected corners': ('pass', 5)}, {'Rejected corners': '0 frame(s) dropped, settled after 0 refit(s)'}, []),
+    ({'reject': 3, 'holdout': [1]}, {}, {}, []),
+])
+def test_results_say_which_limit_was_missed(tmp_path: Path, extra, grades, notes, missed) -> None:
+    """Checklist 15j: a rejected set that did not settle saved with exit 2 while every results row read PASS."""
+    status = {'exit_code': 0, 'converged': True, 'train': {'mean_px': 0.4, 'rms_px': 0.5}, **extra}
+    app = _app_on(tmp_path, str(_status_folder(tmp_path / 'r', status, None)))
+    try:
+        grade = app.request('GET', '/api/state')[1]['results']['camera']['grade']
+        rows = {r['name']: r for r in grade['rows']}
+        assert [r['name'] for r in grade['rows']] == ['Mean error', 'RMS error', *grades, 'Converged']
+        assert {n: (rows[n]['grade'], rows[n]['value']) for n in grades} == grades
+        assert {n: r['note'] for n, r in rows.items() if 'note' in r} == notes
+        assert grade['missed'] == missed and grade['pass'] is (not missed)
+    finally:
+        _stop(app)
+
+
+def test_imu_results_say_which_limit_was_missed(tmp_path: Path) -> None:
+    result = _status_folder(tmp_path / 'r', None, {'converged': False, 'mean_px': 2.5, 'gravity_m_s2': 9.5})
+    app = _app_on(tmp_path, str(result))
+    try:
+        grade = app.request('GET', '/api/state')[1]['results']['imu']['grade']
+        assert grade['missed'] == ['the mean error is not under 2 px', 'gravity is not within 0.15 m/s2 of 9.81',
+                                   'the solve did not converge']
+    finally:
+        _stop(app)
+
+
+def test_stills_run_that_misses_a_limit_says_which_and_names_no_imu_step(app: App) -> None:
+    """Checklist 15j: the banner read "RUN ALL stopped before the IMU step" for stills, and named no limit."""
+    assert app.request('POST', '/api/config', {'grid_confirmed': True, 'reject_px': REJECT_UNSETTLED})[1]['ok']
+    assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+    state = app.wait_idle()
+    progress, result = state['progress'], state['results']['camera']
+    assert progress['camera_state'] == 'saved_missed_limit' and progress['exit_code'] == 2, progress
+    assert result['status']['reject']['stable'] is False
+    refits = result['status']['reject']['refits']
+    reason = f'the rejected corners did not settle in {refits} refit(s)'
+    assert result['grade']['missed'] == [reason]
+    rejected = next(r for r in result['grade']['rows'] if r['name'] == 'Rejected corners')
+    assert (rejected['grade'], rejected['value']) == ('fail', result['status']['reject']['corners_rejected'])
+    assert progress['has_imu'] is False and progress['imu_step_skipped'] is False
+    assert progress['stopped_reason'] == 'the camera step did not pass: ' + reason
+
+
+def test_run_all_that_stops_before_the_imu_step_says_so(tmp_path: Path, late_bag: Path) -> None:
+    """Checklist 15j: only a RUN ALL that had an IMU step to go on to reports that it stopped before it."""
+    log = tmp_path / 'app.log'
+    proc = _start_app(['--dataset-path', str(late_bag), '--dataset-type', 'bag2', '--aprilgrid',
+                       str(_aprilgrid(tmp_path)), '--result-path', str(tmp_path / 'result'), '--cam-types', 'pinhole',
+                       '--gyro-noise-std', '0.0005', '--accel-noise-std', '0.02'], log)
+    app = App(proc, *_address(proc, log), log)
+    try:
+        assert app.request('POST', '/api/config', {'grid_confirmed': True, 'reject_px': REJECT_UNSETTLED})[1]['ok']
+        assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+        progress = app.wait_idle()['progress']
+        assert progress['camera_state'] == 'saved_missed_limit' and progress['imu_state'] == 'not_run', progress
+        assert progress['has_imu'] is True and progress['imu_step_skipped'] is True
+        assert 'did not settle' in progress['stopped_reason']
+        # The camera step alone, or with "Continue to the IMU step" off, skips nothing.
+        assert app.request('POST', '/api/run', {'step': 'camera'})[0] == 200
+        progress = app.wait_idle()['progress']
+        assert progress['camera_state'] == 'saved_missed_limit', progress
+        assert progress['has_imu'] is True and progress['imu_step_skipped'] is False
+        assert app.request('POST', '/api/config', {'continue_to_imu': False})[1]['ok']
+        assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+        progress = app.wait_idle()['progress']
+        assert progress['camera_state'] == 'saved_missed_limit' and progress['imu_step_skipped'] is False, progress
     finally:
         _stop(app)
 
