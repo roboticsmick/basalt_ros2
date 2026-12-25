@@ -490,6 +490,18 @@ void CalibApp::publishView(bool imu, std::shared_ptr<const CalibOverlay> overlay
   // A step that loaded nothing has nothing to show.
   if (overlay->timestamps.empty() || dataset == nullptr) return;
   BASALT_ASSERT(overlay->num_cams == dataset->get_num_cams());
+  // WHY: /api/frame takes a frame number and no step, so both steps' marks
+  // must number the frames of the one recording kept here. Checked outside
+  // mutex_: a failed assertion prints through the log copy, which takes it.
+  bool one_recording = true;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::shared_ptr<const CalibOverlay> &other = view_[imu ? 0 : 1];
+    one_recording = other == nullptr ||
+                    (view_dataset_ == dataset &&
+                     other->timestamps == overlay->timestamps);
+  }
+  BASALT_ASSERT(one_recording);
   // NOTE: the old marks and recording are let go after the unlock, so a
   // large free never holds up the event stream.
   const std::lock_guard<std::mutex> lock(mutex_);
@@ -514,6 +526,22 @@ void CalibApp::dropViews() {
   const std::lock_guard<std::mutex> lock(frame_mutex_);
   frame_cache_.clear();
   frame_cache_order_.clear();
+}
+
+void CalibApp::dropImuView() {
+  std::shared_ptr<const CalibOverlay> old_view;
+  bool has_recording = true;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (view_[1] == nullptr) return;
+    has_recording = view_dataset_ != nullptr;
+    old_view.swap(view_[1]);
+    ++view_id_;
+    ++version_;
+  }
+  // Marks are only ever published with their recording. Outside mutex_, as
+  // in publishView.
+  BASALT_ASSERT(has_recording);
 }
 
 nlohmann::json CalibApp::frameMarks(const std::string &step, size_t frame,
@@ -874,12 +902,20 @@ int CalibApp::runCameraStep(const CalibAppConfig &c) {
 
 int CalibApp::runImuStep(const CalibAppConfig &c) {
   setStage("imu", "load");
-  imu_.reset();
   const bool share = cam_ && cam_->dataset() && c.skip_images == 1 &&
                      cam_session_key_ == sessionKey(c);
+  // WHY: the view holds the recording. Dropped after imu_.reset() or not at
+  // all, the old recording stays in RAM beside the new load; and on a shared
+  // recording the solved points of the IMU run before would show until this
+  // one ends.
+  if (share) {
+    dropImuView();
+  } else {
+    dropViews();
+  }
+  imu_.reset();
   if (!share && cam_) {
     // Another recording: the first is released before the second loads.
-    dropViews();
     cam_.reset();
     releaseLargeRunLock();
   }
@@ -896,7 +932,13 @@ int CalibApp::runImuStep(const CalibAppConfig &c) {
     imu_->shareCameraStep(cam_->dataset(), cam_->corners(),
                           cam_->rejectedCorners());
   }
-  return imu_->runAll();
+  imu_->setCornersReadyObserver(
+      [this]() { publishView(true, imu_->overlay(), imu_->dataset()); });
+  const int code = imu_->runAll();
+  // WHY: as in runCameraStep, a failed or cancelled step can leave a solve
+  // that stopped part way. Exit 2 is published: it is the result SAVE keeps.
+  if (code != 1) publishView(true, imu_->overlay(), imu_->dataset());
+  return code;
 }
 
 int CalibApp::saveKeptImuResult(const CalibAppConfig &c) {

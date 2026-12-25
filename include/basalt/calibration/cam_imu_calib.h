@@ -37,6 +37,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <Eigen/Dense>
 
 #include <atomic>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -176,6 +177,28 @@ class CamImuCalib {
   void saveMocapCalib();
 
   bool hasCorners() const;
+
+  /// @brief The recording of the last load, for an image view. Null before a
+  /// load and after a refused one.
+  VioDatasetPtr dataset() const { return vio_dataset; }
+
+  /// @brief Copy what an image view draws: corners, first guess, and the
+  /// grid projected with the solved motion for the frames in the solve.
+  /// @pre called on the thread that runs the calibrator, with no detection
+  /// running.
+  /// @return a copy that no later call changes; empty before a load and
+  /// after a refused one. A frame that init_opt left out, or that the camera
+  /// time offset moves off the spline, has no solved points.
+  std::shared_ptr<const CalibOverlay> overlay() const;
+
+  /// @brief Have runAll call back once the corners of its recording are
+  /// ready, before it solves, so a view can show them during the solve.
+  /// @param observer called on the thread that runs runAll; empty for none.
+  // DEVIATION P10-9: a std::function, so the app can pass a lambda that
+  // captures its session; it is called from one place in runAll.
+  void setCornersReadyObserver(std::function<void()> observer) {
+    corners_ready_observer_ = std::move(observer);
+  }
 
   void setOptIntrinsics(bool opt) { solver_opts_.opt_intr = opt; }
 
@@ -330,6 +353,9 @@ class CamImuCalib {
   VioDatasetPtr shared_dataset_;  //!< from shareCameraStep, else null
   CalibCornerMap shared_corners_;  //!< from shareCameraStep
   CalibCornerMap shared_rejected_;  //!< from shareCameraStep
+  std::function<void()> corners_ready_observer_;  //!< may be empty
+  /// Image times init_opt gave the solver; empty before it.
+  std::set<int64_t> solve_frames_;
 
   /// @brief Write the corner maps and the dataset stamp to this step's cache.
   /// @return false, after a message, when either cannot be written.

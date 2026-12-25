@@ -13,10 +13,11 @@ window and not reachable by scrolling, two controls overlapping, a page that
 scrolls as a whole, a camera count written as "camera(s)", or (with --run) a
 run that does not end saved.
 
-With --image-view, the cameras tab must show a picture per camera with the
-marks the server holds for the frame, drawn on their corners; the frame
-slider, its buttons and the View tick boxes must work; and no frame may take
-longer than --frame-ms.
+With --image-view, each tab whose step has run in this app must show a picture
+per camera with the marks the server holds for the frame, drawn on their
+corners; the frame slider, its buttons and the View tick boxes must work; the
+legend must name only the marks the step can make; and no frame may take
+longer than --frame-ms, during the solve of each step as well.
 
 With --mockup, each view is also shown at 1280x720 beside the same view of the
 approved mockup, saved as one picture per view in --compare, and the order of
@@ -145,9 +146,9 @@ def check_views(page: Page, size: str, shots: Path | None, errors: list[str], pr
     page.click('#dlg-cancel')
 
 
-def time_frames_during_run(page: Page, view: dict) -> dict:
-    """Step through frames while the solve runs; the times the page took, ms."""
-    go(page, 'cam')
+def time_frames_during_run(page: Page, view: dict, step: str) -> dict:
+    """Step through the frames of the step's tab while its solve runs; the times the page took, ms."""
+    go(page, 'imu' if step == 'imu' else 'cam')
     last = view['frames'] - 1
     times = [show_frame(page, frame) for frame in range(0, min(last, 20) + 1)]
     # Jumps as well: a far frame is not in any cache.
@@ -176,12 +177,14 @@ def run_from_page(page: Page, step: str, shots: Path | None, problems: list[str]
         s = state(page)
         if not s['running'] and s['progress']['job'] != 'running':
             break
-        if timing is not None and not timing and s['view']['camera'] and s['progress']['stage'] == 'solve':
-            timing.update(time_frames_during_run(page, s['view']['camera']))
+        now = s['progress']['step']
+        untimed = timing is not None and now in ('camera', 'imu') and now not in timing
+        if untimed and s['view'][now] and s['progress']['stage'] == 'solve':
+            timing[now] = time_frames_during_run(page, s['view'][now], now)
         if time.monotonic() > deadline:
             problems.append('run did not end')
             return s
-        time.sleep(0.3 if timing is not None and not timing else 2)
+        time.sleep(0.3 if untimed else 2)
     page.wait_for_timeout(1500)
     shot(page, shots, f'run_{step}_end')
     go(page, 'cam')
@@ -195,7 +198,7 @@ def run_from_page(page: Page, step: str, shots: Path | None, problems: list[str]
 # Runs in the page: what each camera's picture shows against the marks the
 # server holds for that frame. Returns the problems found.
 IMAGE_VIEW_JS = r"""
-async (frame) => {
+async ([frame, step]) => {
   const bad = [];
   const token = new URLSearchParams(location.search).get('t');
   const shown = window.calibMarks();
@@ -204,7 +207,7 @@ async (frame) => {
   for (let cam = 0; cam < shown.length; cam++) {
     const s = shown[cam], cv = canvases[cam], at = `frame ${frame} cam ${cam}: `;
     if (!s.loaded || s.frame !== frame) { bad.push(at + 'picture not loaded'); continue; }
-    const m = await (await fetch(`/api/overlay?step=camera&i=${frame}&cam=${cam}`, { headers: { 'X-Calib-Token': token } })).json();
+    const m = await (await fetch(`/api/overlay?step=${step}&i=${frame}&cam=${cam}`, { headers: { 'X-Calib-Token': token } })).json();
     const want = m.corners.length + m.detector_rejected.length + (m.solved && m.has_pose ? m.solved_points.length : 0);
     if (s.marks.length !== want) bad.push(at + `${s.marks.length} marks drawn, ${want} expected`);
     const W = cv.clientWidth, H = cv.clientHeight, scale = Math.min(W / s.fullW, H / s.fullH);
@@ -250,19 +253,20 @@ def show_frame(page: Page, frame: int) -> float:
     return float(page.evaluate('() => window.calibMarks()[0].ms'))
 
 
-def check_image_view(page: Page, problems: list[str], limit_ms: float) -> dict:
-    """Checklist 15a: pictures with the server's marks on them, the frame
-    controls, the View tick boxes, and the time one frame takes."""
-    go(page, 'cam')
-    view = state(page)['view']['camera']
+def check_image_view(page: Page, problems: list[str], limit_ms: float, step: str) -> dict:
+    """Checklist 15a and 15b: pictures with the server's marks on them, the
+    frame controls, the View tick boxes, the legend, and the time one frame
+    takes, on the tab of step ('camera' or 'imu')."""
+    all_problems, problems = problems, []
+    go(page, 'imu' if step == 'imu' else 'cam')
+    view = state(page)['view'][step]
     if not view or not view['frames']:
-        problems.append('image view: the app holds no pictures; run the camera step first (--run)')
         return {}
     last = view['frames'] - 1
     times = []
     for frame in sorted({0, last // 2, last}):
         times.append(show_frame(page, frame))
-        problems.extend('image view: ' + p for p in page.evaluate(IMAGE_VIEW_JS, frame))
+        problems.extend('image view: ' + p for p in page.evaluate(IMAGE_VIEW_JS, [frame, step]))
     # Stepping, for the time per frame, and the buttons.
     show_frame(page, 0)
     for frame in range(1, min(last, 30) + 1):
@@ -292,8 +296,12 @@ def check_image_view(page: Page, problems: list[str], limit_ms: float) -> dict:
     page.uncheck('#v-init')
     if count(['init']) != before:
         problems.append('image view: First guess off still draws')
-    if page.locator('#legend span').count() < 5:
-        problems.append('image view: the legend is missing')
+    # The camera + IMU step holds no frame out and rejects no corner.
+    legend = page.evaluate("() => [...document.querySelectorAll('#legend span')].filter((e) => e.checkVisibility()).map((e) => e.dataset.kind)")
+    wanted = ['used', 'solve', 'detector', 'nopose'] if step == 'imu' else ['used', 'solve', 'held', 'rej', 'detector', 'nopose']
+    if legend != wanted:
+        problems.append(f'image view: the legend shows {legend}, not {wanted}')
+    all_problems.extend(p.replace('image view:', f'image view, {step} step:', 1) for p in problems)
     ordered = sorted(times)
     return {'frames': view['frames'], 'median_ms': round(ordered[len(ordered) // 2], 1), 'slowest_ms': round(ordered[-1], 1)}
 
@@ -416,7 +424,7 @@ def main() -> int:
     ap.add_argument('--run', choices=['all', 'camera', 'imu'])
     ap.add_argument('--sizes', default='1280x720,640x480,1600x1000,4920x1920')
     ap.add_argument('--image-view', action='store_true',
-                    help='check the pictures and marks of the cameras tab; needs a camera step run in this app')
+                    help='check the pictures and marks of each tab whose step has run in this app')
     ap.add_argument('--frame-ms', type=float, default=100.0, help='longest time one frame may take, ms')
     ap.add_argument('--mockup', type=Path, help='the approved mockup page, for --compare')
     ap.add_argument('--compare', type=Path, help='folder for the side-by-side pictures')
@@ -453,9 +461,15 @@ def main() -> int:
                 result = run_from_page(page, args.run, args.shots, problems, during_run if args.image_view else None)
                 check_layout(page, f'{size} after run', errors, problems)
             if args.image_view and size == args.sizes.split(',')[0]:
-                image_view = check_image_view(page, problems, args.frame_ms)
-                check_layout(page, f'{size} image view', errors, problems)
-                shot(page, args.shots, f'{size}_image_view')
+                for step in ('camera', 'imu'):
+                    checked = check_image_view(page, problems, args.frame_ms, step)
+                    if not checked:
+                        continue
+                    image_view[step] = checked
+                    check_layout(page, f'{size} image view, {step} step', errors, problems)
+                    shot(page, args.shots, f'{size}_image_view_{step}')
+                if not image_view:
+                    problems.append('image view: the app holds no pictures; run a step first (--run)')
             page.close()
         if args.mockup:
             compare_with_mockup(browser, args.url, args.mockup, args.compare, args.setup, problems)
@@ -465,8 +479,9 @@ def main() -> int:
         report['image_view'] = image_view
     if during_run:
         report['image_view_during_solve'] = during_run
-        if during_run['slowest_ms'] > args.frame_ms:
-            problems.append(f"image view: a frame took {during_run['slowest_ms']:.0f} ms during the solve, over {args.frame_ms:.0f} ms")
+        for step, timed in during_run.items():
+            if timed['slowest_ms'] > args.frame_ms:
+                problems.append(f"image view: a frame took {timed['slowest_ms']:.0f} ms during the {step} solve, over {args.frame_ms:.0f} ms")
     if result:
         report['progress'] = {k: result['progress'][k] for k in ('job', 'camera_state', 'imu_state', 'exit_code', 'stopped_reason', 'last_error')}
         report['results'] = {k: (v['grade'] if v else None) for k, v in result['results'].items()}

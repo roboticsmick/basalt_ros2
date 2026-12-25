@@ -214,6 +214,10 @@ class CalibApp {
   // new load it would hold the old recording in RAM beside the new one.
   void dropViews();
 
+  /// @brief Take the camera-IMU step's marks away and keep the camera
+  /// step's and the recording, for a step that runs on the same recording.
+  void dropImuView();
+
   /// @brief Change the progress record under the mutex.
   void setStage(const std::string &step, const std::string &stage);
 

@@ -16,10 +16,13 @@ from typing import Any
 
 import cv2
 import numpy as np
+import numpy.typing as npt
 import pytest
 
-from test_mono_euroc_calibrate import (BINARY, IMU_BINARY, _aprilgrid, _mono_dataset, _outlier_frames, _render_set,
-                                       _run, _shuffled_frames, _true_corners)
+from test_mono_euroc_calibrate import (BAG_TOPICS, BINARY, IMU_BINARY, IMU_IN_CAMERA, _aprilgrid, _board_texture, _camera_stage,
+                                       _corner_pixels, _mono_dataset, _motion_pose, _outlier_frames, _render,
+                                       _render_set, _run, _run_bag, _shuffled_frames, _true_corners, _write_bag,
+                                       _write_motion_bag)
 
 START_WAIT_S = 30.0
 RUN_WAIT_S = 600.0
@@ -263,6 +266,172 @@ def test_image_view_of_a_failed_step_has_no_solved_points(tmp_path: Path) -> Non
         assert len(marks['corners']) > 0 and not marks['solved_points'] and marks['mean_px'] is None
         assert not marks['has_pose'] and not marks['solved']
         assert app.raw('/api/frame?i=0&cam=0')[0] == 200
+    finally:
+        _stop(app)
+
+
+# Each image is stamped 20 ms late, which moves a mark by up to 7 px at this motion's speed, and the images start
+# 60 ms before the IMU, so the first frames are left out of the solve.
+VIEW_IMAGE_LATE_NS = 20_000_000
+VIEW_FRAME_HZ = 20
+
+
+@pytest.fixture(scope='module')
+def late_bag(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return _write_motion_bag(tmp_path_factory.mktemp('view') / 'late', IMU_IN_CAMERA, VIEW_IMAGE_LATE_NS, imu_skip=12,
+                             frame_hz=VIEW_FRAME_HZ, imu_noise=0.1)
+
+
+@pytest.fixture(scope='module')
+def late_bag_corners() -> list[np.ndarray]:
+    """Where the grid corners really are in each frame of late_bag, in pixels."""
+    tex = _board_texture()
+    times = [k / VIEW_FRAME_HZ for k in range(int(12.0 * VIEW_FRAME_HZ))]
+    return [_corner_pixels(*_motion_pose(t))[1] for t in times if _render(tex, *_motion_pose(t)) is not None]
+
+
+def _imu_app(tmp_path: Path, bag_path: Path, offset_ns: int) -> App:
+    """basalt_calibrate_imu as the app, on a camera result that holds offset_ns."""
+    grid, result = _camera_stage(bag_path, tmp_path, offset_ns)
+    log = tmp_path / 'imu_app.log'
+    proc = _start_app(['--dataset-path', str(bag_path), '--dataset-type', 'bag2', '--aprilgrid', str(grid),
+                       '--result-path', str(result), '--gyro-noise-std', '0.0005', '--accel-noise-std', '0.02',
+                       '--opt-cam-time-offset'], log, binary=IMU_BINARY)
+    app = App(proc, *_address(proc, log), log)
+    assert app.request('POST', '/api/config', {'grid_confirmed': True})[1]['ok']
+    return app
+
+
+def _off_a_corner(points: list[list[float]], corners: npt.NDArray[np.float64]) -> float:
+    """Largest distance from a mark to the nearest real grid corner, px."""
+    d = np.linalg.norm(np.asarray(points)[:, None, :] - corners[None, :, :], axis=2)
+    return float(d.min(axis=1).max())
+
+
+def test_imu_image_view_gives_the_marks_of_the_solve(tmp_path: Path, late_bag: Path,
+                                                     late_bag_corners: list[np.ndarray]) -> None:
+    """Checklist 15b: tab 2 shows the solved points at the time the solver read, for the frames it solved."""
+    app = _imu_app(tmp_path, late_bag, -VIEW_IMAGE_LATE_NS)
+    try:
+        assert app.request('GET', '/api/overlay?step=imu&i=0&cam=0')[0] == 404
+        assert app.request('POST', '/api/run', {'step': 'imu'})[0] == 200
+        state = app.wait_idle()
+        assert state['progress']['imu_state'] == 'saved', state['progress']
+        n = len(late_bag_corners)
+        assert state['view']['imu'] == {'frames': n, 'cams': 1, 'solved': True}, state['view']
+        assert state['view']['camera'] is None
+        status = json.loads((Path(state['config']['result_path']) / 'run_status_imu.json').read_text())
+        assert abs(status['cam_time_offset_ns'] + VIEW_IMAGE_LATE_NS) < 1_000_000, status
+
+        marks = [app.request('GET', f'/api/overlay?step=imu&i={i}&cam=0')[1] for i in range(n)]
+        total, corners = 0.0, 0
+        for i, m in enumerate(marks):
+            assert m['ok'] and m['solved'] and not m['held_out'] and not m['dropped'] and not m['rejected'], i
+            assert _off_a_corner(m['corners'], late_bag_corners[i]) < 1.0, i
+            assert bool(m['solved_points']) == m['has_pose'] and (m['mean_px'] is not None) == m['has_pose'], i
+            if m['has_pose']:
+                # Without the time offset the points sit up to 7 px from the corners.
+                assert _off_a_corner(m['solved_points'], late_bag_corners[i]) < 1.0, i
+                total += m['mean_px'] * len(m['corners'])
+                corners += len(m['corners'])
+        # The frames with solved points are the frames the status file counts.
+        assert corners == status['corners'], (corners, status)
+        assert total / corners == pytest.approx(status['mean_px'], abs=1e-3)
+        # The images start before the IMU: those frames were not solved, and say so.
+        assert not marks[0]['has_pose'] and not marks[1]['has_pose'] and marks[n // 2]['has_pose']
+        assert 0 < sum(not m['has_pose'] for m in marks) < 12
+        assert app.raw('/api/frame?i=0&cam=0')[0] == 200
+
+        # A second run drops the first run's marks: the view changes three times (dropped, corners ready,
+        # solved), not twice. That the drop comes before the load is not tested.
+        view_id = state['view']['id']
+        assert app.request('POST', '/api/run', {'step': 'imu'})[0] == 200
+        state = app.wait_idle()
+        assert state['view']['id'] == view_id + 3, state['view']
+        assert state['view']['imu'] == {'frames': n, 'cams': 1, 'solved': True}, state['progress']
+    finally:
+        _stop(app)
+
+
+def test_imu_image_view_of_a_cancelled_solve_has_no_solved_points(tmp_path: Path, late_bag: Path) -> None:
+    """A step cancelled while it solves shows its corners and nothing of the solve that stopped part way."""
+    # From an offset of 0 the solve needs many steps, so it cannot end before the cancel arrives.
+    app = _imu_app(tmp_path, late_bag, 0)
+    try:
+        assert app.request('POST', '/api/run', {'step': 'imu'})[0] == 200
+        deadline = time.monotonic() + RUN_WAIT_S
+        while True:
+            state = app.request('GET', '/api/state')[1]
+            if state['progress']['step'] == 'imu' and len(state['progress']['history']) >= 2:
+                break
+            assert state['running'], f'the step ended before it could be cancelled: {state["progress"]}'
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        app.request('POST', '/api/cancel', {})
+        state = app.wait_idle()
+        assert state['progress']['imu_state'] == 'cancelled', state['progress']
+        assert state['view']['imu'] is not None and not state['view']['imu']['solved'], state['view']
+        frame = state['view']['imu']['frames'] // 2
+        marks = app.request('GET', f'/api/overlay?step=imu&i={frame}&cam=0')[1]
+        assert len(marks['corners']) > 0 and not marks['solved_points'] and not marks['has_pose']
+    finally:
+        _stop(app)
+
+
+def test_imu_image_view_shows_a_solve_that_did_not_converge(tmp_path: Path, app_frames) -> None:
+    """Exit 2 keeps its result for SAVE, so the view shows where that solve puts the grid."""
+    # The bag's IMU says the camera stands still while the poses move; with tiny noise values the solve cannot
+    # settle, as in test_imu_stage_unconverged_optimize_stops_the_presses.
+    bag_path = _write_bag(tmp_path / 'two_cams', app_frames)
+    grid, result = _aprilgrid(tmp_path), tmp_path / 'result'
+    assert _run_bag(bag_path, result, grid, ['pinhole'], BAG_TOPICS[:1]).returncode == 0
+    log = tmp_path / 'imu_app.log'
+    proc = _start_app(['--dataset-path', str(bag_path), '--dataset-type', 'bag2', '--aprilgrid', str(grid),
+                       '--result-path', str(result), '--cam-topics', BAG_TOPICS[0], '--gyro-noise-std', '1e-6',
+                       '--accel-noise-std', '1e-6'], log, binary=IMU_BINARY)
+    app = App(proc, *_address(proc, log), log)
+    try:
+        assert app.request('POST', '/api/config', {'grid_confirmed': True})[1]['ok']
+        assert app.request('POST', '/api/run', {'step': 'imu'})[0] == 200
+        state = app.wait_idle()
+        assert state['progress']['imu_state'] == 'finished_not_saved', state['progress']
+        assert state['view']['imu'] is not None and state['view']['imu']['solved'], state['view']
+        marks = [app.request('GET', f'/api/overlay?step=imu&i={i}&cam=0')[1] for i in range(len(app_frames))]
+        assert any(m['has_pose'] for m in marks)
+        assert all(bool(m['solved_points']) == m['has_pose'] for m in marks)
+    finally:
+        _stop(app)
+
+
+def test_run_all_shows_both_steps_on_one_recording(tmp_path: Path, late_bag: Path) -> None:
+    """RUN ALL through both steps: each tab has its marks, and the camera step's stay when the IMU step starts."""
+    log = tmp_path / 'app.log'
+    proc = _start_app(['--dataset-path', str(late_bag), '--dataset-type', 'bag2', '--aprilgrid',
+                       str(_aprilgrid(tmp_path)), '--result-path', str(tmp_path / 'result'), '--cam-types', 'pinhole',
+                       '--gyro-noise-std', '0.0005', '--accel-noise-std', '0.02'], log)
+    app = App(proc, *_address(proc, log), log)
+    try:
+        assert app.request('POST', '/api/config', {'grid_confirmed': True})[1]['ok']
+        assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+        state = app.wait_idle()
+        assert state['progress']['camera_state'] == 'saved', state['progress']
+        assert state['progress']['imu_state'] in ('saved', 'finished_not_saved'), state['progress']
+        assert state['view']['camera'] == state['view']['imu'], state['view']
+        assert state['view']['imu']['solved'] and state['view']['imu']['frames'] > 100
+        frame = state['view']['imu']['frames'] // 2
+        camera = app.request('GET', f'/api/overlay?step=camera&i={frame}&cam=0')[1]
+        imu = app.request('GET', f'/api/overlay?step=imu&i={frame}&cam=0')[1]
+        assert camera['corners'] == imu['corners'] and camera['has_pose'] and imu['has_pose']
+        assert camera['solved_points'] != imu['solved_points']
+
+        # The IMU step again, on the recording the camera step holds: its own old marks are dropped (three
+        # changes: dropped, corners ready, solved) and the camera step's stay.
+        view_id = state['view']['id']
+        assert app.request('POST', '/api/run', {'step': 'imu'})[0] == 200
+        state = app.wait_idle()
+        assert state['view']['id'] == view_id + 3, state['view']
+        assert state['view']['camera'] == state['view']['imu'] and state['view']['imu']['solved'], state['view']
+        assert app.request('GET', f'/api/overlay?step=camera&i={frame}&cam=0')[1] == camera
     finally:
         _stop(app)
 

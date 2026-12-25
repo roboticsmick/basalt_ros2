@@ -227,6 +227,9 @@ int CamImuCalib::runAll() {
   } else if (code == 0) {
     code = pressStep("detect_corners");
   }
+  // WHY: the observer reads the corner maps, which the detection thread
+  // fills. It runs here, after pressStep has waited for that thread.
+  if (code == 0 && corners_ready_observer_) corners_ready_observer_();
   for (const char *step : {"init_cam_poses", "init_cam_imu", "init_opt"}) {
     if (code != 0) break;
     if (cancelRequested()) {
@@ -252,6 +255,58 @@ int CamImuCalib::runAll() {
 }
 
 void CamImuCalib::runAllButton() { action_ok_ = runAll() == 0; }
+
+std::shared_ptr<const CalibOverlay> CamImuCalib::overlay() const {
+  auto out = std::make_shared<CalibOverlay>();
+  if (!vio_dataset) return out;
+  out->timestamps = vio_dataset->get_image_timestamps();
+  out->num_cams = vio_dataset->get_num_cams();
+  // WHY: load_dataset already makes the solver, so its presence says nothing
+  // about a solve; before init_opt and optimize the spline has no motion.
+  out->solved = solved_ && calib_opt != nullptr &&
+                calib_opt->calibInitialized() && calib_opt->initialized();
+  BASALT_ASSERT(!out->solved ||
+                calib_opt->calib->intrinsics.size() == out->num_cams);
+  // This step holds no frame out and rejects no corner.
+  const std::set<int64_t> no_holdout;
+  const CornerRejection no_rejection;
+  for (const int64_t t_ns : out->timestamps) {
+    // WHY: the solver reads the motion at the image time plus the camera time
+    // offset and skips a frame that this moves off the spline. Marks drawn at
+    // the image time itself sat beside the corners by offset times speed.
+    const int64_t corrected_ns =
+        out->solved ? t_ns + calib_opt->getCamTimeOffsetNs() : t_ns;
+    const bool in_solve = out->solved && solve_frames_.count(t_ns) > 0 &&
+                          corrected_ns >= calib_opt->getSplineMinTimeNs() &&
+                          corrected_ns < calib_opt->getSplineMaxTimeNs();
+    for (size_t cam_id = 0; cam_id < out->num_cams; cam_id++) {
+      const TimeCamId tcid(t_ns, cam_id);
+      const auto cc_it = calib_corners.find(tcid);
+      if (cc_it == calib_corners.end()) continue;
+      ProjectedCornerData projected;
+      if (in_solve) {
+        const Eigen::Matrix4d T_c_w = (calib_opt->getT_w_i(corrected_ns) *
+                                       calib_opt->getCamT_i_c(cam_id))
+                                          .inverse()
+                                          .matrix();
+        calib_opt->calib->intrinsics[cam_id].project(
+            april_grid.aprilgrid_corner_pos_3d, T_c_w, projected.corners_proj,
+            projected.corners_proj_success);
+      }
+      const auto init_it = calib_init_poses.find(tcid);
+      out->frames.emplace(
+          tcid,
+          makeFrameOverlay(
+              cc_it->second, cornersOrEmpty(calib_corners_rejected, tcid),
+              init_it == calib_init_poses.end() ? nullptr : &init_it->second,
+              in_solve ? &projected : nullptr,
+              frameOverlayState(tcid, cc_it->second.corner_ids.size(),
+                                MIN_CORNERS, in_solve, no_holdout,
+                                no_rejection)));
+    }
+  }
+  return out;
+}
 
 void CamImuCalib::shareCameraStep(VioDatasetPtr dataset,
                                   const CalibCornerMap &corners,
@@ -653,11 +708,13 @@ void CamImuCalib::initOptimization() {
     calib_opt->addGyroMeasurement(gd.timestamp_ns, gd.data);
   }
 
+  solve_frames_.clear();
   for (const auto &kv : calib_corners) {
-    if (invalid_timestamps.find(kv.first.frame_id) == invalid_timestamps.end())
-      calib_opt->addAprilgridMeasurement(kv.first.frame_id, kv.first.cam_id,
-                                         kv.second.corners,
-                                         kv.second.corner_ids);
+    if (invalid_timestamps.find(kv.first.frame_id) != invalid_timestamps.end())
+      continue;
+    calib_opt->addAprilgridMeasurement(kv.first.frame_id, kv.first.cam_id,
+                                       kv.second.corners, kv.second.corner_ids);
+    solve_frames_.insert(kv.first.frame_id);
   }
 
   for (size_t i = 0; i < vio_dataset->get_gt_timestamps().size(); i++) {
@@ -924,6 +981,7 @@ void CamImuCalib::loadDataset() {
   // Detection reads the dataset and fills the corner maps on its own thread.
   waitForDetection();
   solved_ = false;
+  solve_frames_.clear();
   vio_dataset.reset();
   calib_opt.reset();
   calib_corners.clear();

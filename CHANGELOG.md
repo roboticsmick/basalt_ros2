@@ -12,6 +12,12 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 - `GET /api/frame` (one picture as JPEG, at most 1600 px wide) and `GET /api/overlay` (the marks of one picture as JSON), both behind the token.
 - `frameOverlayState`, `makeFrameOverlay`, `frameOverlayMeanPx` and the plain structs `FrameOverlay` and `CalibOverlay` in `calibration_helper.h`; `CamCalib::overlay()` and `CamCalib::setCornersReadyObserver()`.
 - `scripts/page_check_calib_app.py --image-view`: checks the pictures, marks, frame controls and tick boxes in Chrome, and the time one frame takes.
+- Calibration app, tab 2: the same image view on the camera + IMU step. The solved points are the grid projected with the solved motion at the image time plus the camera time offset, for the frames the solver was given. A frame left out of the solve (under 15 corners in any camera, within 100 ms of the ends of the IMU data, or moved off the spline by the camera time offset) is drawn with the no-pose mark and no solved points. Pictures and corners show once the corners are ready, solved points when the step ends saved or not converged; a failed or cancelled step shows none. The legend on tab 2 leaves out the held-out and rejected marks, which that step never makes.
+- `CamImuCalib::overlay()`, `CamImuCalib::dataset()` and `CamImuCalib::setCornersReadyObserver()`.
+
+### Changed
+
+- `scripts/page_check_calib_app.py --image-view` checks each tab whose step has run, and times frames during the solve of each step.
 
 ### Removed
 

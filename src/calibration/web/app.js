@@ -497,14 +497,24 @@ function drawMark(g, kind, x, y, s) {
   g.stroke();
 }
 
+// Marks the camera + IMU step never makes: it holds no frame out and
+// rejects no corner.
+const CAMERA_ONLY_MARKS = ['held', 'rej'];
+
 function renderLegend() {
-  if ($('legend').children.length) return;
-  for (const [kind, name] of LEGEND) {
-    const c = el('canvas', { width: 24, height: 24 });
-    const g = c.getContext('2d');
-    g.lineWidth = 3;
-    drawMark(g, kind, 12, 12, 8);
-    $('legend').append(el('span', {}, c, name));
+  if (!$('legend').children.length) {
+    for (const [kind, name] of LEGEND) {
+      const c = el('canvas', { width: 24, height: 24 });
+      const g = c.getContext('2d');
+      g.lineWidth = 3;
+      drawMark(g, kind, 12, 12, 8);
+      const entry = el('span', {}, c, name);
+      entry.dataset.kind = kind;
+      $('legend').append(entry);
+    }
+  }
+  for (const entry of $('legend').children) {
+    entry.hidden = viewStep() === 'imu' && CAMERA_ONLY_MARKS.includes(entry.dataset.kind);
   }
 }
 
