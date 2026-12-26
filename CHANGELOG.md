@@ -28,6 +28,7 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Changed
 
+- Calibration app: the two tabs are named "Camera calibration" and "Camera + IMU calibration", without numbers, and each is drawn as an outlined tab with the open one filled. "1 Cameras" and "2 Camera + IMU" read like one camera against two. The page's own texts name the tabs the same way.
 - Calibration app, tab 1 results: the rows "cam N lens" and "Baseline" are gone; the camera table holds both, the baseline as the cam 1 line.
 - Calibration app: "Reset view" sits under the plot tabs, beside the plot's legend, so five plot tabs fit in one row.
 - Calibration app, tab 1 Options: "Drop corners above, px" and "Hold out every Nth frame" each have a tick box. The box turns the option on and off, and the number stays in the field while the box is off, so it does not have to be typed again. Before, an empty field meant off. A box cannot be on without a number: ticked on an empty field, or left ticked when the field is emptied, it unticks itself and says the option needs a number.

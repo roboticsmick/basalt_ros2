@@ -487,8 +487,8 @@ function renderBanner(step) {
     // NOTE: has_imu and imu_step_skipped describe the last camera run, so
     // they count only for the recording chosen now and until tab 2 has run.
     const imuOpen = !imuTabBlock() && p.imu_state === 'not_run';
-    if (imuOpen && p.imu_step_skipped) text += ' RUN ALL stopped before the IMU step; you can still run it on tab 2.';
-    else if (imuOpen && p.has_imu) text += ' You can still run the IMU step on tab 2.';
+    if (imuOpen && p.imu_step_skipped) text += ' RUN ALL stopped before the IMU step; you can still run it on the Camera + IMU calibration tab.';
+    else if (imuOpen && p.has_imu) text += ' You can still run the IMU step on the Camera + IMU calibration tab.';
   }
   else if (step === 'imu' && st === 'finished_not_saved' && p.job === 'failed' && p.what === 'save' && p.last_error) { title = 'SAVE did not save'; text = p.last_error; warn = false; }
   else if (step === 'imu' && st === 'finished_not_saved') {
@@ -502,7 +502,7 @@ function renderBanner(step) {
   else if (st === 'cancelled' && p.step === step) { title = 'Cancelled'; text = 'Nothing was saved by this step.'; }
   else if (step === 'camera' && p.stopped_reason === 'the recording has no IMU data' && !S.running) { title = 'Done: this recording has no IMU data'; text = 'There is no camera + IMU step for it.'; warn = false; info = true; }
   else if (step === 'camera' && p.stopped_reason && !S.running) { title = 'RUN ALL stopped after the cameras'; text = 'Because ' + p.stopped_reason + '.'; }
-  else if (step === 'imu' && imuTabBlock()) { title = imuTabBlock(); text = 'Tab 2 needs a recording with IMU samples.'; }
+  else if (step === 'imu' && imuTabBlock()) { title = imuTabBlock(); text = 'This tab needs a recording with IMU samples.'; }
   $('banner').hidden = !title;
   $('banner').classList.toggle('warn', warn);
   $('banner').classList.toggle('info', info);
@@ -534,7 +534,7 @@ function renderSideTop(step) {
     const lensName = (k) => (k.type !== 'pinhole-radtan8' ? k.type
       : `${k.type}, ${['k3', 'k4', 'k5', 'k6'].every((n) => k.intrinsics[n] === 0) ? 4 : 8} terms`);
     const lenses = cam && cam.calibration ? [...new Set(cam.calibration.cameras.map(lensName))].join('; ') : '';
-    $('side-recinfo').textContent = !cam ? 'Run tab 1 first.' : lenses ? `Lens model ${lenses}` : '';
+    $('side-recinfo').textContent = !cam ? 'Run Camera calibration first.' : lenses ? `Lens model ${lenses}` : '';
   }
 }
 

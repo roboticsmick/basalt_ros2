@@ -38,10 +38,11 @@ label.off{cursor:not-allowed;color:var(--text-3)}
 /* header */
 header{display:flex;align-items:stretch;gap:16px;height:46px;flex:none;padding:0 16px;background:var(--charcoal);border-bottom:1px solid var(--marine-blue)}
 header h1{margin:0;align-self:center;font-size:18px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--marine-blue);white-space:nowrap}
-nav{display:flex}
-nav button{border:0;border-bottom:3px solid transparent;border-radius:0;background:none;padding:3px 14px 0;display:flex;align-items:center;gap:8px;white-space:nowrap}
+/* Two tabs that read as tabs: each has its own outlined box, the open one is filled. */
+nav{display:flex;gap:6px;align-self:flex-end}
+nav button{border:1px solid var(--marine-blue);border-bottom:3px solid transparent;border-radius:6px 6px 0 0;background:none;padding:5px 14px 2px;display:flex;align-items:center;gap:8px;white-space:nowrap}
 nav button:disabled{border-color:transparent}
-nav button.on{border-bottom-color:var(--pink);color:#fff}
+nav button.on{border-bottom-color:var(--pink);color:#fff;background:var(--dark-purple)}
 nav button small{font-size:11px;font-weight:600}
 .status{margin-left:auto;align-self:center;display:flex;gap:8px;align-items:center;min-width:0;font-weight:600}
 .status .path{font-weight:400;color:var(--text-2)}
