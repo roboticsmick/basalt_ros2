@@ -8,6 +8,8 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Added
 
+- Calibration app, tab 1 results: a table with one line for each camera under the graded rows. Each line gives the camera's own mean error and the images it used, its lens (focal lengths, picture size, model) and, from the second camera on, how far it sits from cam 0 with the three parts of that distance and "? MEASURE". It serves one, two and three cameras, so a stereo + RGB result fits without scrolling through a row per value.
+- `per_camera` (frames, corners and mean error of each camera, from `per_image_reprojection.csv`) and `calibration.from_cam0_mm` in `results.camera` of `/api/state`; `summarizeReport` in `calib_browse.h`.
 - Calibration app: a "Single steps" panel in both tabs, closed until opened. Each button runs one button of that tab's calibrator, the same ones `--gui-press` takes: `load_dataset` first, then the others in any order the calibrator accepts. On tab 1 `optimize` is one iteration a press; on tab 2 it runs until it converges. The pictures and plots follow each press, and the panel says what the last press did. A press grades nothing: the step then reads as not run and the results table shows what is saved in the result folder. `save_calib` on tab 1 writes `calibration.json` without a status file, as it does from the command line, so the table is empty after it and RUN IMU STEP still needs a RUN ALL result. `run_all` and the motion capture buttons are not in the panel.
 - `POST /api/run` with `{"step": "press:<camera or imu>:<button>"}`; `single` (the buttons of each tab), `progress.press` (step, button, and state: running, done, failed, not_converged) and `progress.press_error` in `/api/state`.
 - `scripts/page_check_calib_app.py --single`: presses tab 1's buttons in order in Chrome and reads the panel.
@@ -26,6 +28,7 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Changed
 
+- Calibration app, tab 1 results: the rows "cam N lens" and "Baseline" are gone; the camera table holds both, the baseline as the cam 1 line.
 - Calibration app: "Reset view" sits under the plot tabs, beside the plot's legend, so five plot tabs fit in one row.
 - Calibration app, tab 1 Options: "Drop corners above, px" and "Hold out every Nth frame" each have a tick box. The box turns the option on and off, and the number stays in the field while the box is off, so it does not have to be typed again. Before, an empty field meant off. A box cannot be on without a number: ticked on an empty field, or left ticked when the field is emptied, it unticks itself and says the option needs a number.
 - Calibration app, tab 1 Options: a "Lens model" list, the same choice as on Open recording, so the lens model can be changed and the step run again without leaving the tab. It sets one model for every camera of the run; when the cameras have different models, both lists say so in their tooltip.

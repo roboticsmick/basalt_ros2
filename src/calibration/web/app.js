@@ -422,13 +422,7 @@ function resultRows(step) {
   }
   const cal = r.calibration;
   if (cal) {
-    if (step === 'camera') {
-      cal.cameras.forEach((c, i) => {
-        const k = c.intrinsics;
-        rows.push([`cam ${i} lens`, [`fx ${fmt(k.fx, 1)} fy ${fmt(k.fy, 1)}`, c.resolution.join(' x ') + ' px'], c.type, 'info']);
-      });
-      if (cal.baseline_mm !== null) rows.push(['Baseline', fmt(cal.baseline_mm, 2) + ' mm', 'check on the rig', 'measure']);
-    } else {
+    if (step !== 'camera') {
       cal.T_imu_cam_mm.forEach((t, i) => rows.push([`Camera ${i} to IMU`, t.map((v) => v.toFixed(1)).join(' ') + ' mm', 'check on the rig', 'measure']));
       rows.push(['Time offset', fmt(cal.cam_time_offset_ns / 1e6, 3) + ' ms', '', 'info']);
     }
@@ -437,11 +431,35 @@ function resultRows(step) {
   return rows;
 }
 
+/** One line for each camera of the camera result: its error, its lens and where it sits from cam 0. */
+function cameraRows() {
+  const r = S.results.camera;
+  if (!r || !r.calibration) return [];
+  // The topics the result was made from; the page's own list can have changed since.
+  const topics = r.topics || [];
+  const two = (top, under) => [top, el('span', { class: 'why' }, under)];
+  return r.calibration.cameras.map((c, i) => {
+    const per = r.per_camera && r.per_camera[i];
+    const k = c.intrinsics;
+    const at = r.calibration.from_cam0_mm[i];
+    return el('tr', {},
+      el('td', { title: topics[i] || '' }, ...(topics.length === r.calibration.cameras.length ? two(`cam ${i}`, topics[i]) : [`cam ${i}`])),
+      el('td', { class: 'num' }, ...(per && per.mean_px !== null ? two(fmt(per.mean_px, 3) + ' px', `${per.frames} ${S.config.dataset_type === 'euroc' ? 'images' : 'frames'}`) : ['-'])),
+      el('td', { class: 'num' }, ...two(`fx ${fmt(k.fx, 1)} fy ${fmt(k.fy, 1)}`, `${c.resolution.join(' x ')}, ${c.type.replace('pinhole-', '')}`)),
+      // The distance to check on the rig; a wrong grid size shows up here.
+      el('td', { class: i ? 'num' : 'dim' }, ...(i ? two(fmt(Math.hypot(...at), 2) + ' mm', at.map((v) => v.toFixed(1)).join(' ')) : ['-'])),
+      el('td', { class: i ? 's-off verdict' : 'dim verdict' }, i ? VERDICT.measure[0] : ''));
+  });
+}
+
 const VERDICT = { pass: ['\u2713 PASS', 's-ok'], amber: ['! CHECK', 's-warn'], fail: ['\u2715 FAIL', 's-err'], measure: ['? MEASURE', 's-off'], info: ['', 'dim'] };
 
 function renderResults(step) {
   const body = $('results');
   body.replaceChildren();
+  const cams = step === 'camera' ? cameraRows() : [];
+  $('cam-table').hidden = !cams.length;
+  $('cam-rows').replaceChildren(...cams);
   const rows = resultRows(step);
   if (!rows.length) {
     const st = stepState(step);

@@ -59,6 +59,23 @@ nlohmann::json readGridInfo(const std::string &path, std::string &error);
  */
 nlohmann::json summarizeCalibration(const std::string &path);
 
+/// @brief Training error of each camera, from a per-image reprojection
+/// report.
+/// @param path the report file.
+/// @return one entry per camera, by camera number: "frames" (images the
+/// solve used), "corners" (their corners that count, without rejected ones)
+/// and "mean_px" (mean error over those corners, null when there are none).
+/// An empty array for a report without rows. Null when the file is missing,
+/// larger than a report can be, or has not the columns of a report. Rows
+/// that are not a report's are left out.
+nlohmann::json summarizeReport(const std::string &path);
+
+/// @brief The image topics a camera result was made from, one per camera.
+/// @param path the result's topics file.
+/// @return the names in camera order; empty when the file is missing, as
+/// for a result made without a topic list.
+nlohmann::json summarizeTopics(const std::string &path);
+
 /// @brief Check a result folder before a run: it exists or can be made, and
 /// is writable.
 /// @param path the folder.

@@ -215,6 +215,42 @@ def run_from_page(page: Page, step: str, shots: Path | None, problems: list[str]
     return s
 
 
+CAMERA_TABLE_JS = """() => {
+  const box = document.getElementById('results-box'), table = document.getElementById('cam-table');
+  return { hidden: table.hidden, rows: [...document.querySelectorAll('#cam-rows tr')].map((r) => [...r.cells].map((c) => c.innerText)),
+    // How far the widest cell reaches past the box that clips it, px.
+    past: Math.round(Math.max(...[...table.querySelectorAll('th,td')].map((c) => c.getBoundingClientRect().right)) - box.getBoundingClientRect().right
+      + parseFloat(getComputedStyle(box).paddingRight)) };
+}"""
+
+
+def check_camera_table(page: Page, size: str, problems: list[str]) -> None:
+    """Checklist 15h: under the graded rows, tab 1 has one line for each camera
+    of the result: error and frames, lens and picture size, place from cam 0."""
+    result = state(page)['results']['camera']
+    if not result or not result['calibration']:
+        # Called after a run: a result without its calibration summary is a fault, not a reason to skip.
+        problems.append(f'{size} camera table: the camera result or its calibration summary is missing')
+        return
+    go(page, 'cam')
+    table = page.evaluate(CAMERA_TABLE_JS)
+    cams = result['calibration']['cameras']
+    if table['hidden'] or len(table['rows']) != len(cams):
+        problems.append(f'{size} camera table: {len(table["rows"])} lines for {len(cams)} camera(s)')
+        return
+    if table['past'] > 0:
+        problems.append(f'{size} camera table: reaches {table["past"]} px past the results box')
+    for i, (row, cam) in enumerate(zip(table['rows'], cams, strict=True)):
+        size_text = ' x '.join(str(v) for v in cam['resolution'])
+        ok = (row[0].startswith(f'cam {i}') and 'px' in row[1] and ('frames' in row[1] or 'images' in row[1]) and 'fx' in row[2] and size_text in row[2]
+              and (('mm' in row[3] and 'MEASURE' in row[4]) if i else (row[3] == '-' and row[4] == '')))
+        if not ok:
+            problems.append(f'{size} camera table: the line of cam {i} reads {row}')
+    names = [r.inner_text() for r in page.locator('#results tr td:first-child').all()]
+    if 'Baseline' in names or any('lens' in n for n in names):
+        problems.append(f'{size} camera table: the rows above it still hold {names}')
+
+
 def check_banner(page: Page, want: str | None, without: str | None, problems: list[str]) -> None:
     """The Cameras tab banner after a run: it names what happened, and nothing that did not."""
     if want is None and without is None:
@@ -873,6 +909,10 @@ def main() -> int:
                                        args.options)
                 check_layout(page, f'{size} after run', errors, problems)
                 check_banner(page, args.banner, args.banner_without, problems)
+            if args.run:
+                # The result stays for the later sizes, so the table is checked at each.
+                check_camera_table(page, size, problems)
+                shot(page, args.shots, f'{size}_camera_table')
             if args.image_view and size == args.sizes.split(',')[0]:
                 for step in ('camera', 'imu'):
                     checked = check_image_view(page, problems, args.frame_ms, step)

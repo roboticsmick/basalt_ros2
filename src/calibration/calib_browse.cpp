@@ -12,8 +12,15 @@
 #include <rosbag2_storage/storage_options.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <fstream>
+#include <sstream>
+#include <vector>
+
+#include <Eigen/Geometry>
 
 namespace basalt {
 
@@ -265,6 +272,130 @@ nlohmann::json readGridInfo(const std::string &path, std::string &error) {
   }
 }
 
+namespace {
+/// @brief Column of a report header by name.
+/// @return header.size() when it has none.
+size_t reportColumn(const std::vector<std::string> &header, const char *name) {
+  return static_cast<size_t>(std::find(header.begin(), header.end(), name) -
+                             header.begin());
+}
+
+/// @brief Split one line of a report at its commas.
+std::vector<std::string> reportFields(const std::string &line) {
+  constexpr size_t MAX_FIELDS = 16;
+  std::vector<std::string> fields;
+  std::stringstream ss(line);
+  std::string item;
+  while (fields.size() < MAX_FIELDS && std::getline(ss, item, ',')) {
+    fields.push_back(item);
+  }
+  return fields;
+}
+
+/// @brief Read a whole field as a count.
+/// @return false unless the field is digits only and at most max.
+bool reportCount(const std::string &field, unsigned long max,
+                 unsigned long &out) {
+  if (field.empty() || field.size() > 9 ||
+      !std::all_of(field.begin(), field.end(),
+                   [](unsigned char c) { return std::isdigit(c) != 0; })) {
+    return false;
+  }
+  out = std::strtoul(field.c_str(), nullptr, 10);
+  return out <= max;
+}
+
+/// @brief Read a whole field as an error in px.
+/// @return false unless the field is one finite number, at least 0.
+bool reportError(const std::string &field, double &out) {
+  if (field.empty() || std::isspace(static_cast<unsigned char>(field[0]))) {
+    return false;
+  }
+  char *end = nullptr;
+  out = std::strtod(field.c_str(), &end);
+  return end == field.c_str() + field.size() && std::isfinite(out) && out >= 0;
+}
+}  // namespace
+
+nlohmann::json summarizeReport(const std::string &path) {
+  // WHY: the file is whatever lies in the result folder under the report's
+  // name. Every size and number is bounded before it is used, so a damaged
+  // or planted file costs little memory and cannot leave a count's range.
+  constexpr uintmax_t MAX_BYTES = 32u << 20;  // a row is about 70 bytes
+  constexpr size_t MAX_ROWS = 200000;
+  constexpr unsigned long MAX_CAMS = 16;
+  constexpr unsigned long MAX_CORNERS_A_ROW = 100000;
+  constexpr size_t MAX_LINE = 1024;
+  std::error_code ec;
+  if (!isFile(path) || fs::file_size(path, ec) > MAX_BYTES || ec) {
+    return nullptr;
+  }
+  std::ifstream is(path);
+  std::string line;
+  if (!std::getline(is, line) || line.size() > MAX_LINE) return nullptr;
+  const std::vector<std::string> header = reportFields(line);
+  const size_t cam = reportColumn(header, "cam_id");
+  const size_t projected = reportColumn(header, "num_projected");
+  const size_t used = reportColumn(header, "used");
+  const size_t mean = reportColumn(header, "mean_px");
+  const size_t none = header.size();
+  if (cam == none || projected == none || used == none || mean == none) {
+    return nullptr;
+  }
+  std::vector<size_t> frames;
+  std::vector<uint64_t> corners;
+  std::vector<double> sum;
+  for (size_t n = 0; n < MAX_ROWS && std::getline(is, line); ++n) {
+    if (line.size() > MAX_LINE) continue;
+    const std::vector<std::string> f = reportFields(line);
+    unsigned long id = 0;
+    unsigned long count = 0;
+    double mean_px = 0;
+    if (f.size() < header.size() || !reportCount(f[cam], MAX_CAMS - 1, id)) {
+      continue;
+    }
+    if (id >= frames.size()) {
+      frames.resize(id + 1, 0);
+      corners.resize(id + 1, 0);
+      sum.resize(id + 1, 0.0);
+    }
+    // WHY: the same rows as train.mean_px in the status file; "used" is 0
+    // for held-out and dropped frames, and num_projected already leaves out
+    // the corners "Drop corners above" rejected.
+    if (f[used] != "1" ||
+        !reportCount(f[projected], MAX_CORNERS_A_ROW, count) || count == 0 ||
+        !reportError(f[mean], mean_px)) {
+      continue;
+    }
+    frames[id]++;
+    corners[id] += count;
+    sum[id] += mean_px * static_cast<double>(count);
+  }
+  nlohmann::json out = nlohmann::json::array();
+  for (size_t i = 0; i < frames.size(); ++i) {
+    nlohmann::json mean_px = nullptr;
+    if (corners[i] > 0) mean_px = sum[i] / static_cast<double>(corners[i]);
+    out.push_back(
+        {{"frames", frames[i]}, {"corners", corners[i]}, {"mean_px", mean_px}});
+  }
+  return out;
+}
+
+nlohmann::json summarizeTopics(const std::string &path) {
+  constexpr size_t MAX_TOPICS = 16;
+  constexpr size_t MAX_NAME = 256;
+  constexpr uintmax_t MAX_BYTES = 1 << 16;
+  nlohmann::json out = nlohmann::json::array();
+  std::error_code ec;
+  if (!isFile(path) || fs::file_size(path, ec) > MAX_BYTES || ec) return out;
+  std::ifstream is(path);
+  std::string line;
+  while (out.size() < MAX_TOPICS && std::getline(is, line)) {
+    if (!line.empty() && line.size() <= MAX_NAME) out.push_back(line);
+  }
+  return out;
+}
+
 nlohmann::json summarizeCalibration(const std::string &path) {
   constexpr uintmax_t MAX_BYTES = 1 << 20;  // results are a few kB
   std::error_code ec;
@@ -281,9 +412,32 @@ nlohmann::json summarizeCalibration(const std::string &path) {
                       {"intrinsics", intr[i].at("intrinsics")},
                       {"resolution", v.at("resolution").at(i)}});
       const auto &t = v.at("T_imu_cam").at(i);
-      t_mm.push_back({1000.0 * t.at("px").get<double>(),
-                      1000.0 * t.at("py").get<double>(),
-                      1000.0 * t.at("pz").get<double>()});
+      const Eigen::Vector3d p(1000.0 * t.at("px").get<double>(),
+                              1000.0 * t.at("py").get<double>(),
+                              1000.0 * t.at("pz").get<double>());
+      // WHY: a number too large for a double is written to the page as
+      // null, and the page's arithmetic on it emptied the results table.
+      if (!p.allFinite()) return nullptr;
+      t_mm.push_back({p[0], p[1], p[2]});
+    }
+    // Where each camera sits, in the frame of camera 0.
+    nlohmann::json from_cam0 = nlohmann::json::array();
+    if (!t_mm.empty()) {
+      const auto &t0 = v.at("T_imu_cam").at(0);
+      const Eigen::Quaterniond world_to_cam0 =
+          Eigen::Quaterniond(t0.at("qw").get<double>(), t0.at("qx").get<double>(),
+                             t0.at("qy").get<double>(), t0.at("qz").get<double>())
+              .normalized()
+              .conjugate();
+      for (size_t i = 0; i < t_mm.size(); ++i) {
+        Eigen::Vector3d d;
+        for (int k = 0; k < 3; ++k) {
+          d[k] = t_mm[i][k].get<double>() - t_mm[0][k].get<double>();
+        }
+        d = world_to_cam0 * d;
+        if (!d.allFinite()) return nullptr;
+        from_cam0.push_back({d[0], d[1], d[2]});
+      }
     }
     nlohmann::json baseline = nullptr;
     if (t_mm.size() >= 2) {
@@ -296,6 +450,7 @@ nlohmann::json summarizeCalibration(const std::string &path) {
     }
     return {{"cameras", cams},
             {"baseline_mm", baseline},
+            {"from_cam0_mm", from_cam0},
             {"T_imu_cam_mm", t_mm},
             {"cam_time_offset_ns", v.value("cam_time_offset_ns", 0)}};
   } catch (const std::exception &) {

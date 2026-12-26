@@ -109,6 +109,11 @@ th{font-size:11px;font-weight:500;text-align:left;color:var(--text-2);padding:2p
 td{border-top:1px solid var(--line);padding:4px 6px 4px 0;vertical-align:top}
 td:nth-child(2){font-weight:600;white-space:nowrap}
 td:last-child,th:last-child{padding-right:0}
+/* one line for each camera, under the graded rows: columns as wide as their text */
+table.cams{margin-top:10px;table-layout:auto;font-size:12px}
+table.cams th:nth-child(n){width:auto}
+table.cams th,table.cams td{white-space:nowrap;padding-right:8px}
+table.cams td:first-child .why{max-width:96px;overflow:hidden;text-overflow:ellipsis}
 .why{display:block;font-size:12px;font-weight:400;color:var(--text-2)}
 .banner{flex:none;padding:8px 12px;border:1px solid var(--err);background:var(--dark-blue);display:flex;gap:12px;align-items:center}
 .banner.warn{border-color:var(--warn)}

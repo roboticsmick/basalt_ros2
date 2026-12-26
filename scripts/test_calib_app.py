@@ -19,9 +19,9 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 
-from test_mono_euroc_calibrate import (BAG_TOPICS, BINARY, IMU_BINARY, IMU_IN_CAMERA, _aprilgrid, _board_texture, _camera_stage,
+from test_mono_euroc_calibrate import (BAG_TOPICS, BASELINE, BINARY, H, IMU_BINARY, IMU_IN_CAMERA, K_TRUE, W, _aprilgrid, _board_texture, _camera_stage,
                                        _corner_pixels, _imu_in_board, _imu_sample, _mono_dataset, _motion_pose, _outlier_frames,
-                                       _pairs_with_a_wider_held_out_rig, _render, _render_set, _run, _run_bag,
+                                       _pairs_with_a_wider_held_out_rig, _poses, _render, _render_set, _run, _run_bag,
                                        _run_gui, _shuffled_frames, _stereo_dataset, _true_corners, _write_bag,
                                        _write_motion_bag)
 
@@ -355,6 +355,107 @@ def test_plots_of_two_cameras_are_those_of_the_saved_result_after_a_held_out_fit
         _check_angle_plots(app.request('GET', '/api/plots?step=camera')[1], status['train'], cams=2)
     finally:
         _stop(app)
+
+
+# A third camera for the three-camera table: larger pictures, a longer lens, off to the other side and lower.
+THIRD_OFFSET = np.array([0.06, 0.013, 0.002])   # cam2 position in the cam0 frame, m
+THIRD_SIZE = (W * 3 // 2, H * 3 // 2)
+THIRD_K = np.array([[1.8 * K_TRUE[0, 0], 0.0, THIRD_SIZE[0] / 2 - 4.0], [0.0, 1.8 * K_TRUE[1, 1], THIRD_SIZE[1] / 2 + 6.0],
+                    [0.0, 0.0, 1.0]])
+
+
+def _three_camera_dataset(tmp_path: Path, n: int) -> Path:
+    """A EuRoC folder of n frames seen by cam0, cam1 (BASELINE away) and cam2 (THIRD_OFFSET away, other size and lens)."""
+    tex = _board_texture()
+    frames = []
+    for R, t in _poses(8 * n):
+        views = (_render(tex, R, t), _render(tex, R, t - BASELINE), _render(tex, R, t - THIRD_OFFSET, THIRD_K, THIRD_SIZE))
+        if all(v is not None for v in views):
+            frames.append(views)
+        if len(frames) == n:
+            break
+    assert len(frames) == n, f'only {len(frames)} of {n} frames fit in all three cameras'
+    dataset = _stereo_dataset(tmp_path, [(f[0], f[1]) for f in frames])
+    cam0 = dataset / 'mav0' / 'cam0'
+    data = dataset / 'mav0' / 'cam2' / 'data'
+    data.mkdir(parents=True)
+    names = [line.split(',')[1] for line in (cam0 / 'data.csv').read_text().splitlines()[1:]]
+    for name, views in zip(names, frames, strict=True):
+        cv2.imwrite(str(data / name), views[2])
+    (data.parent / 'data.csv').write_text((cam0 / 'data.csv').read_text())
+    return dataset
+
+
+@pytest.mark.parametrize('options', [{}, {'reject_px': 0.3, 'holdout_every': 4}], ids=['plain', 'reject_and_holdout'])
+def test_results_give_each_camera_its_error_lens_and_place(tmp_path: Path, options: dict[str, float]) -> None:
+    """Checklist 15h: the camera result holds one line a camera, and the lines add up to the result's totals."""
+    dataset, grid, log = _three_camera_dataset(tmp_path, 14), _aprilgrid(tmp_path), tmp_path / 'app.log'
+    proc = _start_app(['--dataset-path', str(dataset), '--dataset-type', 'euroc', '--aprilgrid', str(grid),
+                       '--result-path', str(tmp_path / 'result'), '--cam-types', 'pinhole', 'pinhole', 'pinhole'], log)
+    app = App(proc, *_address(proc, log), log)
+    try:
+        assert app.request('POST', '/api/config', {'grid_confirmed': True, **options})[1]['ok']
+        assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+        state = app.wait_idle()
+        assert state['progress']['camera_state'] in ('saved', 'saved_missed_limit'), state['progress']
+        result = state['results']['camera']
+        train, per = result['status']['train'], result['per_camera']
+        assert len(per) == 3 and all(p['frames'] > 0 and p['corners'] > 0 for p in per), per
+        assert sum(p['corners'] for p in per) == train['corners'], (per, train)
+        assert sum(p['mean_px'] * p['corners'] for p in per) / train['corners'] == pytest.approx(train['mean_px'], abs=2e-6)
+        assert [p['frames'] for p in per] == result['status']['frames_used'], (per, result['status'])
+        cal = result['calibration']
+        assert [c['resolution'] for c in cal['cameras']] == [[W, H], [W, H], list(THIRD_SIZE)]
+        assert cal['cameras'][2]['intrinsics']['fx'] == pytest.approx(THIRD_K[0, 0], rel=0.01)
+        place = np.array(cal['from_cam0_mm'])
+        assert place[0] == pytest.approx([0, 0, 0], abs=1e-9)
+        assert place[1] == pytest.approx(1000 * BASELINE, abs=1.5) and place[2] == pytest.approx(1000 * THIRD_OFFSET, abs=1.5), place
+        assert cal['baseline_mm'] == pytest.approx(np.linalg.norm(place[1]), abs=1e-6)
+    finally:
+        _stop(app)
+
+
+def test_results_read_a_damaged_report_and_a_turned_first_camera(tmp_path: Path, app: App) -> None:
+    """Checklist 15h: only rows that are a report's count, and a camera's place is given in the frame of cam 0."""
+    result = tmp_path / 'handmade'
+    result.mkdir()
+    (result / 'run_status.json').write_text(json.dumps(
+        {'exit_code': 0, 'converged': True, 'frames_used': [2, 1],
+         'train': {'corners': 300, 'mean_px': 0.2, 'rms_px': 0.3, 'median_px': 0.2, 'p90_px': 0.4}}))
+    rows = ['timestamp_ns,cam_id,num_corners,num_projected,used,mean_px,max_px,holdout',
+            '1,0,144,100,1,0.100000,0.5,0', '2,0,144,100,1,0.300000,0.5,0', '3,1,144,100,1,0.200000,0.5,0',
+            '4,0,144,100,0,9.000000,9.5,1',          # held out: not used
+            '5,0,144,inf,1,9.000000,9.5,0', '6,0,144,1e300,1,9.0,9.5,0', '7,0,144,-5,1,9.0,9.5,0',
+            '8,0,144,100,1,nan,9.5,0', '9,0,144,100,1,-1.0,9.5,0', '10,0,144,100,1,0.1x,9.5,0',
+            '11,abc,144,100,1,9.0,9.5,0', '12,-1,144,100,1,9.0,9.5,0', '13,99,144,100,1,9.0,9.5,0', '14, 1,144,100,1,9.0,9.5,0',
+            '15,0,144,100,1', '16,0,144,100,1,9.0,9.5,0,' + 'x' * 2000]
+    (result / 'per_image_reprojection.csv').write_text('\n'.join(rows) + '\n')
+    # cam 0 is turned a quarter turn about z in the IMU frame, and cam 1 sits 0.1 m along the IMU's x axis from
+    # it: seen from cam 0 that is along its own -y axis.
+    half = float(np.sqrt(0.5))
+    pose = {'qx': 0.0, 'qy': 0.0, 'qz': half, 'qw': half}
+    lens = {'camera_type': 'pinhole', 'intrinsics': {'fx': 600.0, 'fy': 600.0, 'cx': 400.0, 'cy': 300.0}}
+    (result / 'calibration.json').write_text(json.dumps({'value0': {
+        'T_imu_cam': [{'px': 0.01, 'py': 0.02, 'pz': 0.03, **pose}, {'px': 0.11, 'py': 0.02, 'pz': 0.03, **pose}],
+        'intrinsics': [lens, lens], 'resolution': [[800, 600], [800, 600]]}}))
+    (result / 'calibration_cam_topics.txt').write_text('/left/image_raw\n/right/image_raw\n')
+    assert app.request('POST', '/api/config', {'result_path': str(result)})[1]['ok']
+    camera = app.request('GET', '/api/state')[1]['results']['camera']
+    assert camera['per_camera'] == [{'frames': 2, 'corners': 200, 'mean_px': pytest.approx(0.2)},
+                                    {'frames': 1, 'corners': 100, 'mean_px': pytest.approx(0.2)}], camera['per_camera']
+    assert camera['topics'] == ['/left/image_raw', '/right/image_raw']
+    place = np.array(camera['calibration']['from_cam0_mm'])
+    assert place[0] == pytest.approx([0, 0, 0], abs=1e-9) and place[1] == pytest.approx([0, -100, 0], abs=1e-6), place
+
+    # A report without the columns of one, and a position no number can hold, give no lines instead of wrong ones.
+    (result / 'per_image_reprojection.csv').write_text('a,b,c\n1,2,3\n')
+    calib = json.loads((result / 'calibration.json').read_text())
+    calib['value0']['T_imu_cam'][1]['px'] = 1e306
+    (result / 'calibration.json').write_text(json.dumps(calib))
+    assert app.request('POST', '/api/config', {'result_path': str(tmp_path)})[1]['ok']
+    assert app.request('POST', '/api/config', {'result_path': str(result)})[1]['ok']
+    camera = app.request('GET', '/api/state')[1]['results']['camera']
+    assert camera['per_camera'] is None and camera['calibration'] is None, camera
 
 
 CAMERA_PRESSES = ('load_dataset', 'detect_corners', 'init_cam_intr', 'init_cam_poses', 'init_cam_extr', 'init_opt',

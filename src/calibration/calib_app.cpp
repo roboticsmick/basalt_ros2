@@ -1520,6 +1520,8 @@ void CalibApp::refreshResults(const CalibAppConfig &c) {
       camera = {{"status", cam_status},
                 {"grade", gradeResult(cam_status, false)},
                 {"calibration", summarizeCalibration(folder + "calibration.json")},
+                {"per_camera", summarizeReport(c.result_path + REPORT_FILE)},
+                {"topics", summarizeTopics(folder + CALIB_TOPICS_FILE)},
                 {"time", fileTime(c.result_path + CAMERA_STATUS_FILE)}};
     }
     const nlohmann::json imu_status = readJsonFile(c.result_path + IMU_STATUS_FILE);
