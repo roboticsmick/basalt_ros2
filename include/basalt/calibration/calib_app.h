@@ -25,6 +25,7 @@ class CamCalib;
 class CamImuCalib;
 class VioDataset;
 struct CalibOverlay;
+struct VignettePlot;
 
 /// @brief Smallest reject_px other than 0, for --reject-px and the page.
 ///
@@ -127,10 +128,14 @@ class CalibApp {
   /// continue_to_imu, the recording has IMU data and the camera step passed),
   /// or "save": keep a camera-IMU result that finished without converging.
   /// It is saved marked not converged, so it grades as a missed limit.
+  /// Or "vignette": fit the vignette of every camera on the camera step of
+  /// this session and write its PNG files; no calibration file is written
+  /// and no step state changes.
   /// @param[out] error why it did not start.
   /// @return false when a job runs already or the settings are incomplete,
-  /// or for "save" when the last camera-IMU step did not end
-  /// finished_not_saved.
+  /// for "save" when the last camera-IMU step did not end
+  /// finished_not_saved, or for "vignette" when this session holds no solved
+  /// camera step.
   bool start(const std::string &what, std::string &error);
 
   /// @brief Ask the running job to stop between frames or iterations. It
@@ -152,7 +157,10 @@ class CalibApp {
   /// @param step "camera" or "imu".
   /// @return for "camera", "Error by angle" and "Error by direction": per
   /// camera and plot the bin centres in degrees ("x"), the mean error in px
-  /// of each bin ("mean", null for an empty bin) and its corner count ("n").
+  /// of each bin ("mean", null for an empty bin) and its corner count ("n");
+  /// and after a vignette job "vignette": per camera the brightness against
+  /// the distance from the optical centre in px ("value") and the samples
+  /// fitted at each distance ("n").
   /// For "imu", readings against the fitted motion: under "imu" the times in
   /// seconds ("t") and "accel" and "gyro", each with "raw" and "fit" as x, y
   /// and z; under "pose" the image times ("t"), "measured" and "fit"
@@ -227,7 +235,16 @@ class CalibApp {
   /// @brief Save the camera-IMU result the last step kept but did not save.
   /// @param config settings of the job, for re-reading the result folder.
   /// @return 0 saved, 1 nothing to save or the save failed.
+  /// @brief Whether a "save" or "vignette" job fits what the app holds now;
+  /// true for every other job.
+  /// @param[out] error why not.
+  /// @pre mutex_ is held.
+  bool jobFitsStateLocked(const std::string &what, std::string &error) const;
   int saveKeptImuResult(const CalibAppConfig &config);
+  /// @brief The vignette job: fit the vignette on the camera calibrator of
+  /// this session and keep its curves for the plot.
+  /// @return 0, or 1 after an error message.
+  int runVignette();
 
   /// @brief Re-read the status files of both steps from the result folder.
   void refreshResults(const CalibAppConfig &config);
@@ -274,7 +291,11 @@ class CalibApp {
   std::array<std::shared_ptr<const CalibOverlay>, 2> view_;
   /// The recording the view's pictures come from. Only read after its load.
   std::shared_ptr<VioDataset> view_dataset_;
-  uint64_t view_id_ = 0;  ///< counts publishView and dropViews
+  /// Curves of the last vignette job; null before one, after a failed one
+  /// and after dropViews.
+  std::shared_ptr<const VignettePlot> vignette_;
+  uint64_t vignette_id_ = 0;  ///< counts every change of vignette_
+  uint64_t view_id_ = 0;  ///< counts every change of the views
   uint64_t view_dataset_id_ = 0;  ///< counts changes of view_dataset_
 
   mutable std::mutex frame_mutex_;  ///< guards the two below

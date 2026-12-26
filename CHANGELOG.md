@@ -8,6 +8,9 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Added
 
+- Calibration app, tab 1: the plot "Vignette" with the button "Fit vignette". The button fits how each camera's picture darkens towards its edge, on the camera step run in this session, and writes `vingette_<camera>.png` into the result folder of that camera step, as the `compute_vign` button of the old window did. The plot shows each camera's brightness against the distance from the optical centre, only where the fit had samples. It does not write `calibration.json`; the result table and the step states stay as they were.
+- `POST /api/run` with `{"step": "vignette"}`, refused with 409 until this session holds a solved camera step, and after a change of the result folder. `progress.vignette_state` (none, running, done, failed), `progress.vignette_error`, `progress.what` (the job last started) and `view.vignette_id` in `/api/state`; `vignette` in `GET /api/plots?step=camera` after the job.
+- `VignettePlot` in `calibration_helper.h` and `CamCalib::vignettePlot()`.
 - Calibration app, tab 2: the plots "Accel", "Gyro", "Position" and "Rotation error", beside "Solver error". Accel and Gyro show the IMU readings as dots once the corners of the recording are found, and after a solve the readings the solved motion gives as lines. Position shows the IMU position worked out from the grid in camera 0 as dots and the solved motion as lines. Rotation error is the angle between the two orientations. A time without a value is a gap; the old Pangolin window drew 0 there. A recording longer than 4000 readings shows every Nth one, readings and solved values at the same times.
 - `GET /api/plots?step=imu`: times, readings and solved values of those plots as JSON, behind the token. It answers 404 before the IMU step has read a recording, and for one without IMU readings.
 - `MotionPlots` in `calibration_helper.h` and `CalibOverlay::motion`; `CalibApp::plots()`, which replaces `anglePlots()` and serves both steps.
@@ -20,6 +23,7 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Changed
 
+- Calibration app: "Reset view" sits under the plot tabs, beside the plot's legend, so five plot tabs fit in one row.
 - Calibration app, tab 1 Options: "Drop corners above, px" and "Hold out every Nth frame" each have a tick box. The box turns the option on and off, and the number stays in the field while the box is off, so it does not have to be typed again. Before, an empty field meant off. A box cannot be on without a number: ticked on an empty field, or left ticked when the field is emptied, it unticks itself and says the option needs a number.
 - Calibration app, tab 1 Options: a "Lens model" list, the same choice as on Open recording, so the lens model can be changed and the step run again without leaving the tab. It sets one model for every camera of the run; when the cameras have different models, both lists say so in their tooltip.
 - Calibration app: RUN ALL is refused with "Lens terms 4 needs the pinhole-radtan8 lens model" when 4 terms are chosen with another model, and the page says so beside the button. Before, the camera step loaded the recording and then failed.

@@ -90,11 +90,13 @@ input.unused{color:var(--text-2)}
 /* plots and results */
 .lower{flex:none;height:min(38%,380px);min-height:212px;display:flex;gap:12px}
 .plotbox{flex:1 1 0;display:flex;flex-direction:column}
-.plottabs{display:flex;align-items:center;flex:none;border-bottom:1px solid var(--line);padding:0 8px 0 0}
+.plottabs{display:flex;flex-wrap:wrap;align-items:center;flex:none;border-bottom:1px solid var(--line);padding:0 8px 0 0}
 .plottabs button{border:0;border-bottom:3px solid transparent;border-radius:0;background:none;padding:6px 10px 4px;font-size:12px;white-space:nowrap}
 .plottabs button.on{border-bottom-color:var(--pink);color:#fff}
-.plottabs .reset{margin-left:auto;border:1px solid var(--marine-blue);padding:2px 8px}
-.plotbox .legend{padding:6px 12px 0;flex:none}
+.plotbar{display:flex;align-items:center;flex:none;gap:12px;padding:0 12px}
+.plotbar>*{margin-top:6px}
+.plotbar .grow{flex:1}
+.plotbar button{border:1px solid var(--marine-blue);padding:2px 8px;font-size:12px;white-space:nowrap}
 .plot{flex:1;min-height:0;position:relative}
 .plot canvas{position:absolute;inset:0;width:100%;height:100%}
 .tip{position:absolute;pointer-events:none;background:var(--charcoal);border:1px solid var(--marine-blue);padding:4px 8px;font-size:12px;white-space:nowrap;display:none}

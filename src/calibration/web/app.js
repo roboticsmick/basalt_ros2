@@ -21,7 +21,7 @@ let report = null;     // per-image errors of the camera step
 let reportTime = null;
 // Plots the app works out for a step: error by angle and by direction for
 // the camera step, readings against the fitted motion for the IMU step.
-// id is the S.view.id data was fetched for, wait the request under way.
+// id is the plotsId() data was fetched for, wait the request under way.
 const stepPlots = { camera: { data: null, id: -1, wait: null }, imu: { data: null, id: -1, wait: null } };
 // Tab 2's motion plots: name and unit.
 const MOTION_PLOTS = { accel: ['Accel', 'm/s²'], gyro: ['Gyro', 'rad/s'], pos: ['Position', 'm'], rot: ['Rotation error', 'degrees'] };
@@ -389,7 +389,7 @@ function stepNote(key, step) {
 function renderSteps(step) {
   const p = S.progress;
   const list = step === 'camera' ? CAM_STEPS : IMU_STEPS;
-  const live = p.step === step && S.running;
+  const live = p.step === step && S.running && p.what !== 'vignette';
   const st = stepState(step);
   const at = list.findIndex(([k]) => k === p.stage);
   const ul = $('steps');
@@ -472,7 +472,7 @@ function renderBanner(step) {
     if (imuOpen && p.imu_step_skipped) text += ' RUN ALL stopped before the IMU step; you can still run it on tab 2.';
     else if (imuOpen && p.has_imu) text += ' You can still run the IMU step on tab 2.';
   }
-  else if (step === 'imu' && st === 'finished_not_saved' && p.job === 'failed' && p.last_error) { title = 'SAVE did not save'; text = p.last_error; warn = false; }
+  else if (step === 'imu' && st === 'finished_not_saved' && p.job === 'failed' && p.what === 'save' && p.last_error) { title = 'SAVE did not save'; text = p.last_error; warn = false; }
   else if (step === 'imu' && st === 'finished_not_saved') {
     title = 'The IMU step did not converge; nothing was saved';
     text = 'The camera result is unchanged. SAVE keeps this result, marked not converged; ' + (p.pass === 2
@@ -519,10 +519,11 @@ function renderSide(step) {
   const run = $('b-run');
   run.textContent = step === 'camera' ? 'RUN ALL' : 'RUN IMU STEP';
   run.disabled = S.running || !!why || (step === 'imu' && (!!imuTabBlock() || !S.results.camera));
-  $('b-cancel').disabled = !S.running;
+  // The vignette fit has no place to stop at.
+  $('b-cancel').disabled = !S.running || S.progress.what === 'vignette';
   $('b-save').hidden = step !== 'imu' || S.running || stepState('imu') !== 'finished_not_saved';
   const p = S.progress;
-  $('side-note').textContent = S.running && p.step === step && p.mean_px !== null ? `Mean reprojection ${fmt(p.mean_px, 4)} px` : why;
+  $('side-note').textContent = S.running && p.what !== 'vignette' && p.step === step && p.mean_px !== null ? `Mean reprojection ${fmt(p.mean_px, 4)} px` : why;
   $('side-note').classList.toggle('warn', !S.running && !!why);
   $('opt-cam').hidden = step !== 'camera';
   $('opt-imu').hidden = step !== 'imu';
@@ -793,13 +794,40 @@ function render() {
 
 function renderPlotTabs(step) {
   const tabs = $('plottabs');
-  const kinds = step === 'camera' ? [['solver', 'Solver error'], ['image', 'Error per image'], ['angle', 'Error by angle'], ['dir', 'Error by direction']] : [['solver', 'Solver error'], ...Object.entries(MOTION_PLOTS).map(([k, v]) => [k, v[0]])];
+  const kinds = step === 'camera' ? [['solver', 'Solver error'], ['image', 'Error per image'], ['angle', 'Error by angle'], ['dir', 'Error by direction'], ['vign', 'Vignette']] : [['solver', 'Solver error'], ...Object.entries(MOTION_PLOTS).map(([k, v]) => [k, v[0]])];
+  updateVignetteButton(step);
   if (tabs.dataset.step === step) return;
   tabs.dataset.step = step;
   tabs.replaceChildren(...kinds.map(([k, name]) => el('button', { 'data-kind': k, class: plotKind[tab] === k ? 'on' : '',
-    onclick: () => { plotKind[tab] = k; tabs.dataset.step = ''; render(); drawPlot(); } }, name)),
-  el('button', { class: 'reset', onclick: drawPlot }, 'Reset view'));
+    onclick: () => { plotKind[tab] = k; tabs.dataset.step = ''; render(); drawPlot(); } }, name)));
 }
+
+/** State of the views a step's plots are made from: tab 1's also change with the vignette. */
+function plotsId(step) {
+  if (!S.view) return '';
+  return step === 'camera' ? `${S.view.id}:${S.view.vignette_id}` : `${S.view.id}`;
+}
+
+/** "Fit vignette" belongs to the Vignette plot of tab 1 and needs the camera step of this session. */
+function updateVignetteButton(step) {
+  const fit = $('b-vignette');
+  const solved = !!(S.view && S.view.camera && S.view.camera.solved);
+  fit.hidden = !(step === 'camera' && plotKind[tab] === 'vign');
+  fit.disabled = S.running || !solved;
+  const vs = S.progress.vignette_state;
+  // Set at every piece of news: the job changes this text without changing the plot's data.
+  $('plot-empty').textContent = !(step === 'camera' && plotKind[tab] === 'vign') ? 'No data yet'
+    : vs === 'running' ? 'Fitting the vignette'
+      : vs === 'failed' ? `The vignette could not be fitted. ${S.progress.vignette_error || 'See the log.'}`
+        : 'Press Fit vignette after the camera step has run in this session';
+  fit.title = solved ? 'Fit how each picture darkens towards its edge, and write it as PNG files in the result folder of that camera step' : 'Needs a camera step run in this session';
+}
+
+$('b-reset').addEventListener('click', () => drawPlot());
+$('b-vignette').addEventListener('click', async () => {
+  const r = await api('/api/run', { step: 'vignette' });
+  if (!r.ok) toast(r.error || 'The vignette could not be fitted');
+});
 
 async function loadReport() {
   const r = S.results.camera;
@@ -813,7 +841,7 @@ async function loadReport() {
 /** Fetch a step's plots once for each state of the view. */
 async function loadStepPlots(step) {
   const sp = stepPlots[step];
-  const id = S.view ? S.view.id : -1;
+  const id = plotsId(step);
   if (id === sp.id) return;
   // One request for each state of the view, however many draws wait for it.
   if (!sp.wait || sp.wait.id !== id) {
@@ -836,7 +864,22 @@ async function loadStepPlots(step) {
 
 /** True for a plot made from a step's plots and not from the solver's history or the report. */
 function isStepPlot(step, kind) {
-  return step === 'camera' ? kind === 'angle' || kind === 'dir' : kind in MOTION_PLOTS;
+  return step === 'camera' ? kind === 'angle' || kind === 'dir' || kind === 'vign' : kind in MOTION_PLOTS;
+}
+
+/** Data and series of the plot "Vignette", or null when no camera has a sample. */
+function vignettePlotData(cams, colours) {
+  // A distance without a sample is the curve carried on past the data, and is not drawn.
+  const ys = cams.map((c) => c.value.map((v, j) => (c.n[j] > 0 ? v : null)));
+  const n = Math.max(...ys.map((y) => y.length));
+  const drawn = Array.from({ length: n }, (_, j) => ys.some((y) => y[j] !== null && y[j] !== undefined));
+  const first = drawn.indexOf(true);
+  if (first < 0) return null;
+  const end = drawn.lastIndexOf(true) + 1;
+  const x = Array.from({ length: end - first }, (_, j) => first + j);
+  return { data: [x, ...ys.map((y) => x.map((j) => (j < y.length ? y[j] : null)))],
+    series: [{}, ...cams.map((_, i) => ({ label: 'cam ' + i, stroke: colours[i % 4], width: 2, spanGaps: false }))],
+    legend: cams.map((_, i) => [colours[i % 4], 'cam ' + i]), xLabel: 'distance from the optical centre, px', yLabel: 'brightness' };
 }
 
 /** Data and series of one of tab 2's motion plots, or null when there is none. */
@@ -880,6 +923,7 @@ async function plotData(step) {
   if (step === 'camera' && isStepPlot(step, plotKind[tab])) {
     await loadStepPlots('camera');
     const anglePlots = stepPlots.camera.data;
+    if (plotKind[tab] === 'vign') return anglePlots && anglePlots.vignette ? vignettePlotData(anglePlots.vignette, colours) : null;
     if (!anglePlots || !anglePlots.cams.length) return null;
     const key = plotKind[tab] === 'angle' ? 'angle' : 'direction';
     const x = anglePlots.cams[0][key].x;
@@ -927,6 +971,7 @@ async function drawPlot() {
   if (seq !== drawSeq) return;
   if (isStepPlot(step, kind)) plotDrawn = { step, kind, id: stepPlots[step].id };
   $('plot-empty').hidden = !!d;
+  updateVignetteButton(step);
   // WHY: uPlot's own legend takes a line for each series and does not fit
   // the box with six of them; these plots name their colours in one line.
   const legend = $('plot-legend');
@@ -955,7 +1000,7 @@ function refreshPlot() {
   // times a second while it solves; building a plot of thousands of points
   // each time would stall the page.
   const d = plotDrawn;
-  if (d && d.step === step && d.kind === plotKind[tab] && S.view && d.id === S.view.id) return;
+  if (d && d.step === step && d.kind === plotKind[tab] && S.view && d.id === plotsId(step)) return;
   drawPlot();
 }
 
@@ -1078,6 +1123,7 @@ function addLog(lines) {
 
 function onState(s) {
   const prevRunning = S && S.running;
+  const prevPlotsId = S ? plotsId('camera') : '';
   S = s;
   lastEvent = Date.now();
   $('lost').hidden = true;
@@ -1086,9 +1132,13 @@ function onState(s) {
   if (p.step && p.history) histories[p.step] = p.history;
   if (!formLoaded) { formLoaded = true; fillForm(); }
   render();
-  if (tab !== 'open' && (S.running || prevRunning)) refreshPlot();
+  // WHY: a job can start and end between two pieces of news (the vignette of
+  // a small recording does); the page then never saw it running, and the
+  // plot kept showing the view from before.
+  const viewChanged = plotsId('camera') !== prevPlotsId;
+  if (tab !== 'open' && (S.running || prevRunning || viewChanged)) refreshPlot();
   if (prevRunning && !S.running) loadRecent();
-  if (prevRunning && !S.running && p.job === 'done' && p.step === 'imu') setTab('imu');
+  if (prevRunning && !S.running && p.job === 'done' && p.step === 'imu' && p.what !== 'vignette') setTab('imu');
 }
 
 function connect() {

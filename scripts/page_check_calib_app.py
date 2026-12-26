@@ -539,6 +539,52 @@ def check_motion_plots(page: Page, problems: list[str], shots: Path | None, size
     return seen
 
 
+def check_vignette_plot(page: Page, problems: list[str], shots: Path | None, size: str) -> dict:
+    """Checklist 15e: on tab 1's "Vignette" plot the button "Fit vignette" fits
+    the vignette and the plot then shows one curve for each camera."""
+    view = state(page)['view']['camera']
+    if not view or not view['solved']:
+        return {}
+    go(page, 'cam')
+    tab_button = page.locator('#plottabs button[data-kind="vign"]')
+    if tab_button.count() != 1 or tab_button.inner_text() != 'Vignette':
+        problems.append('plots: no plot tab named "Vignette"')
+        return {}
+    tab_button.click()
+    fit = page.locator('#b-vignette')
+    if not fit.is_visible() or fit.is_disabled():
+        problems.append('plots: "Fit vignette" is not shown or cannot be pressed after a camera step')
+        return {}
+    if 'Press Fit vignette' not in page.locator('#plot-empty').inner_text():
+        problems.append(f'plots: the empty Vignette plot reads "{page.locator("#plot-empty").inner_text()}"')
+    camera_state = state(page)['progress']['camera_state']
+    fit.click()
+    deadline = time.monotonic() + 120
+    # NOTE: not page.wait_for_function, which the page's script rules refuse.
+    while time.monotonic() < deadline and state(page)['progress']['vignette_state'] not in ('done', 'failed'):
+        page.wait_for_timeout(50)
+    if state(page)['progress']['vignette_state'] != 'done':
+        problems.append(f'plots: the vignette job ended as "{state(page)["progress"]["vignette_state"]}"')
+        return {}
+    drawn = _draw_plot(page, 'vign', 'Vignette', problems)
+    if not drawn:
+        return {}
+    shot(page, shots, f'{size}_plot_vign')
+    if drawn['series'] != view['cams'] or min(drawn['points']) < 10:
+        problems.append(f'plots: "Vignette" has {drawn["points"]} points for {view["cams"]} camera(s)')
+    if drawn['label'] != 'distance from the optical centre, px' or drawn['y_label'] != 'brightness':
+        problems.append(f'plots: "Vignette" has the axis texts "{drawn["label"]}" and "{drawn["y_label"]}"')
+    if drawn['overflow'] > 1 or 'cam 0' not in (drawn['legend'] or ''):
+        problems.append(f'plots: "Vignette" runs {drawn["overflow"]} px out of its box, or its legend reads "{drawn["legend"]}"')
+    if not (drawn['x'][0] <= drawn['first'] < drawn['last'] <= drawn['x'][1] and drawn['ends_drawn']):
+        problems.append(f'plots: "Vignette" has points from {drawn["first"]} to {drawn["last"]} px on the x axis {drawn["x"]}')
+    if not (drawn['y'][0] <= drawn['lowest'] and drawn['highest'] <= drawn['y'][1]):
+        problems.append(f'plots: "Vignette" has points from {drawn["lowest"]} to {drawn["highest"]} on the y axis {drawn["y"]}')
+    if state(page)['progress']['camera_state'] != camera_state or not page.locator('#tab-cam.on').count():
+        problems.append('plots: the vignette job changed the camera step state or left tab 1')
+    return {'vign': drawn}
+
+
 def check_image_view(page: Page, problems: list[str], limit_ms: float, step: str) -> dict:
     """Checklist 15a and 15b: pictures with the server's marks on them, the
     frame controls, the View tick boxes, the legend, and the time one frame
@@ -714,7 +760,7 @@ def main() -> int:
                     help='check the pictures and marks of each tab whose step has run in this app')
     ap.add_argument('--plots', action='store_true',
                     help='check the plots "Error by angle" and "Error by direction" of a camera step run in this app, '
-                         'and the four motion plots of tab 2 when it also holds a solved IMU step')
+                         'with "Fit vignette" and its plot (which writes vingette_<n>.png into the result folder), and the four motion plots of tab 2 when it also holds a solved IMU step')
     ap.add_argument('--options', action='store_true',
                     help='check the tick boxes of "Drop corners above" and "Hold out every Nth frame", and "Lens model"')
     ap.add_argument('--frame-ms', type=float, default=100.0, help='longest time one frame may take, ms')
@@ -778,6 +824,10 @@ def main() -> int:
             if args.plots and size == args.sizes.split(',')[0]:
                 plots = check_angle_plots(page, problems, args.shots, size)
                 check_layout(page, f'{size} plots', errors, problems)
+                vignette = check_vignette_plot(page, problems, args.shots, size)
+                if vignette:
+                    plots.update(vignette)
+                    check_layout(page, f'{size} vignette plot', errors, problems)
                 motion = check_motion_plots(page, problems, args.shots, size)
                 if motion:
                     plots.update(motion)

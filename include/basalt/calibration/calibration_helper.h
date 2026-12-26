@@ -790,6 +790,18 @@ struct MotionPlots {
   }
 };
 
+/// @brief The fitted vignette of every camera, for the plot "Vignette". Built
+/// once by the thread that owns the calibrator and never changed afterwards.
+struct VignettePlot {
+  /// Per camera, brightness against the distance from the optical centre:
+  /// index = distance in px, value relative to the largest spline knot of
+  /// all cameras.
+  std::vector<std::vector<double>> value;
+  /// Per camera and distance, the image samples the fit used there. A
+  /// distance with 0 samples is the curve carried on, not a measurement.
+  std::vector<std::vector<uint32_t>> samples;
+};
+
 /// @brief Everything an image view draws for one calibration step. Built by
 /// the thread that owns the calibrator and never changed afterwards, so any
 /// thread may read it.

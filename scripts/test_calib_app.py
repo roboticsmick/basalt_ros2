@@ -357,6 +357,66 @@ def test_plots_of_two_cameras_are_those_of_the_saved_result_after_a_held_out_fit
         _stop(app)
 
 
+def test_vignette_job_fits_the_camera_step_of_this_session(app: App) -> None:
+    """Checklist 15e: "Fit vignette" gives each camera's curve and its PNG file, and changes no result or state."""
+    assert app.request('POST', '/api/config', {'grid_confirmed': True})[1]['ok']
+    status, reply = app.request('POST', '/api/run', {'step': 'vignette'})
+    assert status == 409 and 'run the camera step in this session first' in reply['error'], reply
+    assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+    state = app.wait_idle()
+    assert state['progress']['camera_state'] == 'saved' and state['progress']['vignette_state'] == 'none'
+    assert 'vignette' not in app.request('GET', '/api/plots?step=camera')[1]
+    result = Path(state['config']['result_path'])
+    kept = {name: (result / name).read_bytes() for name in ('calibration.json', 'run_status.json')}
+    before = {k: state['progress'][k] for k in ('camera_state', 'imu_state', 'stopped_reason', 'history', 'last_error')}
+    view = state['view']
+
+    assert app.request('POST', '/api/run', {'step': 'vignette'})[0] == 200
+    state = app.wait_idle()
+    progress = state['progress']
+    assert progress['job'] == 'done' and progress['what'] == 'vignette' and progress['vignette_state'] == 'done', progress
+    assert {k: progress[k] for k in before} == before
+    # The pictures and marks are the same view; only the vignette changed.
+    assert state['view'] == {**view, 'vignette_id': view['vignette_id'] + 1}, state['view']
+    assert {name: (result / name).read_bytes() for name in kept} == kept
+    assert (result / 'vingette_0.png').stat().st_size > 0
+    plots = app.request('GET', '/api/plots?step=camera')[1]
+    assert plots['ok'] and len(plots['cams']) == 1 and len(plots['vignette']) == 1, plots.keys()
+    curve = plots['vignette'][0]
+    sampled = [v for v, n in zip(curve['value'], curve['n'], strict=True) if n > 0]
+    # The board's white squares are equally bright everywhere in the rendered frames: a flat curve near 1.
+    assert len(curve['value']) > 100 and len(sampled) > 50 and sum(curve['n']) > 500, (len(sampled), sum(curve['n']))
+    assert all(v is not None and 0.5 < v < 1.5 for v in sampled), (min(sampled), max(sampled))
+
+    # A fit that cannot write its PNG files fails, shows no curves and leaves the steps as they were.
+    png = result / 'vingette_0.png'
+    png.unlink()
+    png.mkdir()   # a folder of that name: the picture cannot be written
+    assert app.request('POST', '/api/run', {'step': 'vignette'})[0] == 200
+    state = app.wait_idle()
+    png.rmdir()
+    progress = state['progress']
+    assert progress['job'] == 'failed' and progress['vignette_state'] == 'failed', progress
+    assert progress['vignette_error'].startswith('ERROR') and {k: progress[k] for k in before} == before, progress
+    assert 'vignette' not in app.request('GET', '/api/plots?step=camera')[1]
+    assert app.request('POST', '/api/run', {'step': 'vignette'})[0] == 200
+    assert app.wait_idle()['progress']['vignette_state'] == 'done'
+    assert len(app.request('GET', '/api/plots?step=camera')[1]['vignette']) == 1
+
+    # A change of the result folder leaves the camera step of the folder before: no fit into that folder.
+    other = result.parent / 'other_result'
+    other.mkdir()
+    assert app.request('POST', '/api/config', {'result_path': str(other)})[1]['ok']
+    assert app.request('POST', '/api/run', {'step': 'vignette'})[0] == 409
+    assert app.request('POST', '/api/config', {'result_path': str(result)})[1]['ok']
+
+    # The next camera step drops the curves with the views.
+    assert app.request('POST', '/api/run', {'step': 'camera'})[0] == 200
+    state = app.wait_idle()
+    assert state['progress']['vignette_state'] == 'none'
+    assert 'vignette' not in app.request('GET', '/api/plots?step=camera')[1]
+
+
 def test_error_by_angle_plots_leave_out_what_the_solve_left_out(tmp_path: Path, app_frames) -> None:
     """Checklist 15c: held-out frames, rejected corners and a dropped frame are not counted."""
     few, many = _outlier_frames()

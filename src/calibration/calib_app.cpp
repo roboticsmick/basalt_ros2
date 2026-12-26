@@ -486,6 +486,8 @@ CalibApp::CalibApp(CalibAppConfig config) : config_(std::move(config)) {
                {"mean_px", nullptr},      {"last_error", ""},
                {"stopped_reason", ""},    {"started_at", 0},
                {"has_imu", nullptr},      {"imu_step_skipped", false},
+               {"what", ""},              {"vignette_state", "none"},
+               {"vignette_error", ""},
                {"history", nlohmann::json::array()}};
   results_ = {{"camera", nullptr}, {"imu", nullptr}};
   ram_ = {{"known", false}, {"needed", 0}, {"available", 0}};
@@ -625,6 +627,17 @@ nlohmann::json motionJson(const MotionPlots &m) {
             {"rotation_error_deg", seriesJson(m.rotation_error_deg)}}}};
 }
 
+/// @brief The vignette curves, see CalibApp::plots.
+nlohmann::json vignetteJson(const VignettePlot &v) {
+  BASALT_ASSERT(v.value.size() == v.samples.size());
+  nlohmann::json cams = nlohmann::json::array();
+  for (size_t cam = 0; cam < v.value.size(); cam++) {
+    BASALT_ASSERT(v.value[cam].size() == v.samples[cam].size());
+    cams.push_back({{"value", seriesJson(v.value[cam])}, {"n", v.samples[cam]}});
+  }
+  return cams;
+}
+
 /// @brief One plot's bins as bin centres, means and counts.
 /// @param first_deg lower edge of bin 0, degrees.
 template <size_t N>
@@ -703,9 +716,13 @@ void CalibApp::publishView(bool imu, std::shared_ptr<const CalibOverlay> overlay
 void CalibApp::dropViews() {
   std::array<std::shared_ptr<const CalibOverlay>, 2> old_views;
   std::shared_ptr<VioDataset> old_dataset;
+  std::shared_ptr<const VignettePlot> old_vignette;
   {
     const std::lock_guard<std::mutex> lock(mutex_);
     old_views.swap(view_);
+    old_vignette.swap(vignette_);
+    progress_["vignette_state"] = "none";
+    ++vignette_id_;
     old_dataset.swap(view_dataset_);
     ++view_dataset_id_;
     ++view_id_;
@@ -734,9 +751,11 @@ void CalibApp::dropImuView() {
 
 nlohmann::json CalibApp::plots(const std::string &step) const {
   std::shared_ptr<const CalibOverlay> view;
+  std::shared_ptr<const VignettePlot> vignette;
   {
     const std::lock_guard<std::mutex> lock(mutex_);
     view = view_[step == "imu" ? 1 : 0];
+    vignette = vignette_;
   }
   if (!view) return nullptr;
   if (step == "imu") return motionJson(view->motion);
@@ -750,9 +769,11 @@ nlohmann::json CalibApp::plots(const std::string &step) const {
          {"direction", binsJson(b.direction_sum, b.direction_num,
                                 AngleErrorBins::DIRECTION_FIRST_DEG)}});
   }
-  return {{"ok", true},
-          {"bin_deg", AngleErrorBins::BIN_DEG},
-          {"cams", std::move(cams)}};
+  nlohmann::json out = {{"ok", true},
+                        {"bin_deg", AngleErrorBins::BIN_DEG},
+                        {"cams", std::move(cams)}};
+  if (vignette) out["vignette"] = vignetteJson(*vignette);
+  return out;
 }
 
 nlohmann::json CalibApp::frameMarks(const std::string &step, size_t frame,
@@ -845,6 +866,7 @@ nlohmann::json CalibApp::state() const {
   return {{"progress", progress_},
           {"results", results_},
           {"view", {{"id", view_id_},
+                    {"vignette_id", vignette_id_},
                     {"camera", viewSummary(view_[0])},
                     {"imu", viewSummary(view_[1])}}},
           {"config", configToJson(config_)},
@@ -921,7 +943,9 @@ void CalibApp::classifyLine(const std::string &line) {
     p["pass"] = 2;
     p["iteration"] = 0;
   } else if (line.rfind("ERROR", 0) == 0) {
-    p["last_error"] = line;
+    // WHY: last_error is what a step's banner shows; a failed vignette fit
+    // would read there as the cause of a step that failed before it.
+    p[p["what"] == "vignette" ? "vignette_error" : "last_error"] = line;
   }
 }
 
@@ -940,8 +964,27 @@ void CalibApp::setStage(const std::string &step, const std::string &stage) {
   ++version_;
 }
 
+bool CalibApp::jobFitsStateLocked(const std::string &what,
+                                  std::string &error) const {
+  if (what == "save" && progress_["imu_state"] != "finished_not_saved") {
+    error = "there is no unsaved camera + IMU result to save";
+    return false;
+  }
+  // WHY: the vignette is fitted on the camera calibrator of this session,
+  // and its solved view exists exactly while that calibrator holds a solve.
+  // After a change of the result folder the step reads not_run, and the PNG
+  // files would go to the folder of the run before.
+  if (what == "vignette" && (!(view_[0] && view_[0]->solved) ||
+                             progress_["camera_state"] == "not_run")) {
+    error = "run the camera step in this session first";
+    return false;
+  }
+  return true;
+}
+
 bool CalibApp::start(const std::string &what, std::string &error) {
-  if (what != "camera" && what != "imu" && what != "all" && what != "save") {
+  if (what != "camera" && what != "imu" && what != "all" && what != "save" &&
+      what != "vignette") {
     error = "unknown step '" + what + "'";
     return false;
   }
@@ -971,10 +1014,7 @@ bool CalibApp::start(const std::string &what, std::string &error) {
     // WHY: cleared on the worker thread, a Cancel pressed right after the
     // start could come first and be lost. cancel() takes the same mutex.
     const std::lock_guard<std::mutex> lock(mutex_);
-    if (what == "save" && progress_["imu_state"] != "finished_not_saved") {
-      error = "there is no unsaved camera + IMU result to save";
-      return false;
-    }
+    if (!jobFitsStateLocked(what, error)) return false;
     bool expected = false;
     if (!running_.compare_exchange_strong(expected, true)) {
       error = "a run is in progress";
@@ -986,10 +1026,17 @@ bool CalibApp::start(const std::string &what, std::string &error) {
   {
     const std::lock_guard<std::mutex> lock(mutex_);
     progress_["job"] = "running";
+    progress_["what"] = what;
     progress_["exit_code"] = nullptr;
-    progress_["last_error"] = "";
-    progress_["stopped_reason"] = "";
-    progress_["imu_step_skipped"] = false;
+    // The vignette job leaves what the page says about the steps as it is.
+    if (what == "vignette") {
+      progress_["vignette_state"] = "running";
+      progress_["vignette_error"] = "";
+    } else {
+      progress_["last_error"] = "";
+      progress_["stopped_reason"] = "";
+      progress_["imu_step_skipped"] = false;
+    }
     progress_["started_at"] = static_cast<int64_t>(std::time(nullptr));
     ++version_;
   }
@@ -1080,6 +1127,8 @@ void CalibApp::runJob(const std::string &what, CalibAppConfig c) {
   try {
     if (what == "save") {
       code = saveKeptImuResult(c);
+    } else if (what == "vignette") {
+      code = runVignette();
     } else if (what != "imu") {
       code = runCameraStep(c);
       refreshResults(c);
@@ -1110,11 +1159,35 @@ void CalibApp::runJob(const std::string &what, CalibAppConfig c) {
                                                         : "failed";
   progress_["exit_code"] = code;
   progress_["stage"] = "";
+  // An exception left the vignette job before it set its own state.
+  if (progress_["vignette_state"] == "running") {
+    progress_["vignette_state"] = "failed";
+  }
   for (const char *key : {"camera_state", "imu_state"}) {
     if (progress_[key] == "running") progress_[key] = cancelRequested() ? "cancelled" : "failed";
   }
   running_ = false;
   ++version_;
+}
+
+int CalibApp::runVignette() {
+  // NOTE: start() lets this job through only while the camera view is
+  // solved, and only the worker drops that view or the calibrator.
+  if (!cam_) {
+    std::cerr << "ERROR: no camera step is kept; run it again" << std::endl;
+    return 1;
+  }
+  const int code = cam_->pressButton("compute_vign");
+  std::shared_ptr<const VignettePlot> plot = cam_->vignettePlot();
+  if (code != 0) plot.reset();
+  const std::lock_guard<std::mutex> lock(mutex_);
+  vignette_.swap(plot);
+  // WHY: set with the curves. Set later, the page could draw the new state
+  // of the plot while it still read "running".
+  progress_["vignette_state"] = code == 0 ? "done" : "failed";
+  ++vignette_id_;
+  ++version_;
+  return code;
 }
 
 int CalibApp::runCameraStep(const CalibAppConfig &c) {

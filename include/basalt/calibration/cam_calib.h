@@ -127,6 +127,13 @@ class CamCalib {
   /// outside its image or a file could not be written.
   bool computeVign();
 
+  /// @brief The vignette curves of the last computeVign, for a plot.
+  /// @return null before a computeVign that succeeded, and after any step
+  /// that projects the grid again.
+  std::shared_ptr<const VignettePlot> vignettePlot() const {
+    return vignette_plot_;
+  }
+
   void computeProjections();
 
   void detectCorners();
@@ -491,6 +498,7 @@ class CamCalib {
   std::map<TimeCamId, ProjectedCornerData> reprojected_corners;
   std::map<TimeCamId, ProjectedCornerData> reprojected_vignette;
   std::map<TimeCamId, std::vector<double>> reprojected_vignette_error;
+  std::shared_ptr<const VignettePlot> vignette_plot_;  //!< see vignettePlot()
 
   std::string dataset_path;
   std::string dataset_type;

@@ -441,7 +441,33 @@ int CamCalib::guiComputeVign() {
   return computeVign() ? 0 : 1;
 }
 
+namespace {
+/// @brief The estimator's curves as plain data.
+/// @param num_cams cameras of the recording.
+std::shared_ptr<const VignettePlot> vignettePlotOf(VignetteEstimator &ve,
+                                                   size_t num_cams) {
+  std::vector<std::vector<float>> log;  // per px: value, samples per camera
+  ve.compute_data_log(log);
+  auto plot = std::make_shared<VignettePlot>();
+  plot->value.assign(num_cams, std::vector<double>());
+  plot->samples.assign(num_cams, std::vector<uint32_t>());
+  for (size_t cam = 0; cam < num_cams; cam++) {
+    plot->value[cam].reserve(log.size());
+    plot->samples[cam].reserve(log.size());
+  }
+  for (const std::vector<float> &row : log) {
+    BASALT_ASSERT(row.size() == 2 * num_cams);
+    for (size_t cam = 0; cam < num_cams; cam++) {
+      plot->value[cam].push_back(static_cast<double>(row[2 * cam]));
+      plot->samples[cam].push_back(static_cast<uint32_t>(row[2 * cam + 1]));
+    }
+  }
+  return plot;
+}
+}  // namespace
+
 bool CamCalib::computeVign() {
+  vignette_plot_.reset();
   Eigen::aligned_vector<Eigen::Vector2d> optical_centers;
   for (size_t i = 0; i < calib_opt->calib->intrinsics.size(); i++) {
     optical_centers.emplace_back(
@@ -516,6 +542,7 @@ bool CamCalib::computeVign() {
   calib_opt->setVignette(ve.get_vign_param());
 
   if (!ve.save_vign_png(cache_path)) return false;
+  vignette_plot_ = vignettePlotOf(ve, vio_dataset->get_num_cams());
   std::cout << "Saved vignette png files to " << cache_path << std::endl;
   return true;
 }
@@ -523,6 +550,8 @@ bool CamCalib::computeVign() {
 void CamCalib::computeProjections() {
   reprojected_corners.clear();
   reprojected_vignette.clear();
+  // The curves were fitted on the projections just dropped.
+  vignette_plot_.reset();
 
   if (!calib_opt.get() || !vio_dataset.get()) return;
 
