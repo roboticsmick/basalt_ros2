@@ -20,8 +20,9 @@ import numpy.typing as npt
 import pytest
 
 from test_mono_euroc_calibrate import (BAG_TOPICS, BINARY, IMU_BINARY, IMU_IN_CAMERA, _aprilgrid, _board_texture, _camera_stage,
-                                       _corner_pixels, _mono_dataset, _motion_pose, _outlier_frames, _render,
-                                       _render_set, _run, _run_bag, _shuffled_frames, _stereo_dataset, _true_corners, _write_bag,
+                                       _corner_pixels, _mono_dataset, _motion_pose, _outlier_frames,
+                                       _pairs_with_a_wider_held_out_rig, _render, _render_set, _run, _run_bag,
+                                       _shuffled_frames, _stereo_dataset, _true_corners, _write_bag,
                                        _write_motion_bag)
 
 START_WAIT_S = 30.0
@@ -330,6 +331,28 @@ def test_error_by_angle_plots_of_two_cameras_use_each_camera_s_own_pose(tmp_path
                 assert moved <= 0.02 * sum(again[key]), (cam, key, moved)
         # The cameras sit apart, so they do not see the grid at the same angles.
         assert plots['cams'][0]['angle']['n'] != plots['cams'][1]['angle']['n']
+    finally:
+        _stop(app)
+
+
+def test_plots_of_two_cameras_are_those_of_the_saved_result_after_a_held_out_fit(tmp_path: Path) -> None:
+    """Regression: the held-out fit moved the training poses of a two-camera run, and the app went on to draw them."""
+    pairs = _pairs_with_a_wider_held_out_rig(12, 4)
+    args = ['--dataset-path', str(_stereo_dataset(tmp_path, pairs)), '--dataset-type', 'euroc',
+            '--aprilgrid', str(_aprilgrid(tmp_path)), '--result-path', str(tmp_path / 'result'),
+            '--cam-types', 'pinhole', 'pinhole']
+    log = tmp_path / 'app.log'
+    proc = _start_app(args, log)
+    app = App(proc, *_address(proc, log), log)
+    try:
+        assert app.request('POST', '/api/config', {'grid_confirmed': True, 'holdout_every': 4})[1]['ok']
+        assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+        state = app.wait_idle()
+        assert state['view']['camera']['solved'], state['progress']
+        status = json.loads((Path(state['config']['result_path']) / 'run_status.json').read_text())
+        # Guard: the held-out pairs do not fit the saved rig, so the fit did move it.
+        assert status['holdout']['mean_px'] > 2.0
+        _check_angle_plots(app.request('GET', '/api/plots?step=camera')[1], status['train'], cams=2)
     finally:
         _stop(app)
 

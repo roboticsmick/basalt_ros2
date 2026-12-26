@@ -645,6 +645,49 @@ def test_holdout_and_cache_reuse_repeat_byte_identical(tmp_path: Path, many_fram
     assert status['holdout']['corners'] > 0
 
 
+def _pairs_with_a_wider_held_out_rig(n: int, every: int) -> list[tuple[np.ndarray, np.ndarray]]:
+    """_render_set(n), but in every held-out pair cam1 sits 15 % further out, so the held-out fit has to move the rig."""
+    tex = _board_texture()
+    pairs = []
+    for i, (img0, img1, R, t) in enumerate(_render_set_with_poses(n)):
+        if i % every == every - 1:
+            img1 = _render(tex, R, t - 1.15 * BASELINE)
+            assert img1 is not None
+        pairs.append((img0, img1))
+    return pairs
+
+
+def test_holdout_fit_does_not_change_the_training_errors_of_two_cameras(tmp_path: Path) -> None:
+    """Regression: with two cameras the held-out fit moved the transform between them and the training poses,
+    and the report gave the training frames the error of that refitted model (1.0 px for a 0.11 px result)."""
+    pairs = _pairs_with_a_wider_held_out_rig(12, 4)
+    kept = [pair for i, pair in enumerate(pairs) if i % 4 != 3]
+    grid = _aprilgrid(tmp_path)
+    (tmp_path / 'a').mkdir()
+    (tmp_path / 'b').mkdir()
+    runs = {}
+    for name, used, extra in (('a', pairs, ('--holdout-every', '4')), ('b', kept, ())):
+        proc = _run(_stereo_dataset(tmp_path / name, used), tmp_path / name / 'result', grid, ['pinhole', 'pinhole'], extra)
+        assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+        with open(tmp_path / name / 'result' / 'per_image_reprojection.csv') as f:
+            rows = [r for r in csv.DictReader(f) if r['holdout'] == '0']
+        status = json.loads((tmp_path / name / 'result' / 'run_status.json').read_text())
+        runs[name] = (status, rows)
+    (with_fit, rows_a), (without, rows_b) = runs['a'], runs['b']
+    # Guard: the held-out pairs must not fit the saved rig, or this test proves nothing.
+    assert with_fit['holdout']['mean_px'] > 2.0
+    # The same training frames solved without any held-out fit give the same errors, frame by frame.
+    # The two solves visit their frames in another order, so the last printed digit may differ.
+    assert with_fit['train']['corners'] == without['train']['corners']
+    for key in ('mean_px', 'rms_px', 'median_px', 'p90_px'):
+        assert with_fit['train'][key] == pytest.approx(without['train'][key], abs=2e-6), key
+    assert len(rows_a) == len(rows_b) == 2 * len(kept)
+    for a, b in zip(rows_a, rows_b, strict=True):
+        assert [a[k] for k in ('cam_id', 'num_projected', 'used')] == [b[k] for k in ('cam_id', 'num_projected', 'used')]
+        for key in ('mean_px', 'max_px'):
+            assert float(a[key]) == pytest.approx(float(b[key]), abs=2e-6), (a, b)
+
+
 def test_radtan8_terms_presets(tmp_path: Path, frames) -> None:
     """H-G2: --radtan8-terms 8 gives the same bytes as no option, and 4 holds
     k3 to k6 at exactly zero while k1, k2, p1, p2 are still estimated.

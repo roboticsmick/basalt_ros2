@@ -8,13 +8,14 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Added
 
-- Calibration app, tab 1: the plots "Error by angle" and "Error by direction". They show each camera's mean reprojection error against the angle between a corner and the optical axis, and against the direction around the axis (0 degrees is down in the picture, 90 degrees is right), in 2 degree bins. They count the corners of `mean_px` in `run_status.json`: frames without a pose, held-out frames and corners left out by `--reject-px` are not counted. The errors are those of the saved calibration, so with more than one camera and "Hold out every Nth frame" on, their mean can differ a little from `mean_px`, which is worked out after the held-out fit has moved the camera-to-camera transform. A bin with fewer than 4 corners is not drawn, and the x axis shows only the part that has points. The plots are made from a step run in this app, so a result from an earlier session shows "No data yet" until the camera step is run again.
+- Calibration app, tab 1: the plots "Error by angle" and "Error by direction". They show each camera's mean reprojection error against the angle between a corner and the optical axis, and against the direction around the axis (0 degrees is down in the picture, 90 degrees is right), in 2 degree bins. They count the corners of `mean_px` in `run_status.json`: frames without a pose, held-out frames and corners left out by `--reject-px` are not counted. A bin with fewer than 4 corners is not drawn, and the x axis shows only the part that has points. The plots are made from a step run in this app, so a result from an earlier session shows "No data yet" until the camera step is run again.
 - `GET /api/plots?step=camera`: bin centres, mean error and corner count of both plots as JSON, behind the token.
 - `AngleErrorBins` and `addAngleErrors` in `calibration_helper.h` and `CalibOverlay::angle_errors`; `CalibApp::anglePlots()`.
 - `scripts/page_check_calib_app.py --plots`: checks in Chrome that both plots are drawn for each camera with every point inside the axes.
 
 ### Fixed
 
+- Camera calibration with `--holdout-every` and more than one camera: `train` in `run_status.json`, the training rows of `per_image_reprojection.csv` and the printed per-camera totals gave the error of a model the held-out fit had refitted, not of the calibration that was saved. The fit is one joint solve with fixed intrinsics, so it moved the camera-to-camera transform and every training pose (1.0 px reported for a 0.11 px result on a test set whose held-out pairs do not fit the rig). The training numbers now come from the saved result, and the app's image view and plots get the saved training poses back after the fit. `calibration.json` was never affected and runs without `--holdout-every` are unchanged. One-camera runs with `--holdout-every` that converge give the same files; one that does not converge (exit 2) can differ in the last printed digit of a training row. The `holdout` numbers are worked out as before.
 - `scripts/page_check_calib_app.py --image-view` no longer times out on a recording without IMU data.
 
 ## 2026-12-25

@@ -334,6 +334,8 @@ int CamCalib::runAll() {
 
 int CamCalib::finishRunAll(int exit_code) {
   if (exit_code == 1) {
+    saved_calib_.reset();
+    saved_poses_.clear();
     // WHY: the half-built model of a failed run stayed in the solver, where
     // save_calib wrote it out and init_opt, with no calibration object yet,
     // crashed. Leave nothing to save or draw.
@@ -348,6 +350,12 @@ int CamCalib::finishRunAll(int exit_code) {
   if (holdout_every_ > 0) {
     BASALT_ASSERT(calib_opt && saved_calib_);
     calib_opt->calib = saved_calib_;
+    // WHY: the fit is one joint solve, so it also moved the training poses.
+    // Left as they were, the image view and the plots showed the saved
+    // calibration with poses that had been fitted to another one.
+    for (const auto &kv : saved_poses_) {
+      calib_opt->addPoseMeasurement(kv.first, kv.second);
+    }
     for (size_t i = 0; i < saved_calib_->intrinsics.size(); i++) {
       // Cannot fail: i is a camera and the list is empty.
       (void)calib_opt->setFixedIntrinsics(i, {});
@@ -356,6 +364,7 @@ int CamCalib::finishRunAll(int exit_code) {
     computeProjections();
   }
   saved_calib_.reset();
+  saved_poses_.clear();
   BASALT_ASSERT(hasCalib());
   return exit_code;
 }
@@ -1586,6 +1595,17 @@ std::string errorStatsJson(std::vector<double> errors) {
 
 }  // namespace
 
+void CamCalib::keepTrainPoses() {
+  BASALT_ASSERT(calib_opt && vio_dataset);
+  saved_poses_.clear();
+  for (const int64_t t_ns : vio_dataset->get_image_timestamps()) {
+    if (calib_opt->hasPose(t_ns)) {
+      BASALT_ASSERT(holdout_frames_.count(t_ns) == 0);
+      saved_poses_[t_ns] = calib_opt->getT_w_i(t_ns);
+    }
+  }
+}
+
 bool CamCalib::fitHoldoutPoses(int max_iterations) {
   BASALT_ASSERT(max_iterations > 0);
   BASALT_ASSERT(calib_opt && vio_dataset);
@@ -1627,8 +1647,10 @@ bool CamCalib::fitHoldoutPoses(int max_iterations) {
 
   calib_opt->init();
 
-  // Intrinsics stay fixed, so each held-out pose is fitted on its own and
-  // the error it reports was not available to the intrinsics solve.
+  // Intrinsics stay fixed, so the error a held-out frame reports was not
+  // available to the intrinsics solve. NOTE: it is still one joint solve;
+  // with more than one camera it moves the transform between the cameras
+  // and the training poses, which saveRun and finishRunAll undo.
   const bool opt_intr_before = solver_opts_.opt_intr;
   solver_opts_.opt_intr = false;
   bool converged = false;
@@ -2031,8 +2053,20 @@ int CamCalib::saveRun(int max_iterations, bool converged,
   bool holdout_converged = true;
   if (holdout_every_ > 0) {
     saved_calib_.reset(new Calibration<double>(*calib_opt->calib));
+    const std::map<TimeCamId, ProjectedCornerData> train_projections =
+        reprojected_corners;
+    keepTrainPoses();
     holdout_converged = fitHoldoutPoses(max_iterations);
     computeProjections();
+    // WHY: with more than one camera the held-out fit moves the transform
+    // between the cameras and, with it, every training pose. The report then
+    // gave the training frames the error of that refitted model, not of the
+    // calibration that was saved.
+    for (const auto &kv : train_projections) {
+      if (holdout_frames_.count(kv.first.frame_id) == 0) {
+        reprojected_corners[kv.first] = kv.second;
+      }
+    }
   }
   if (!writeReprojectionReport(run.path() + REPORT_FILE)) return 1;
 

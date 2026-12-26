@@ -418,10 +418,15 @@ class CamCalib {
 
   /// @brief Leave the solver consistent with the files after runHeadless.
   /// After exit code 1 the solver and the projections are dropped. After a
-  /// held-out fit the solver gets the saved calibration back.
+  /// held-out fit the solver gets the saved calibration and training poses
+  /// back.
   /// @param exit_code what runHeadless returned.
   /// @return exit_code.
   int finishRunAll(int exit_code);
+
+  /// @brief Copy the solver's poses into saved_poses_ before the held-out
+  /// fit adds its frames; finishRunAll puts them back.
+  void keepTrainPoses();
 
   /// @brief Body of the detection thread: detect, write the corner cache
   /// and the dataset stamp. Sets detect_failed_ instead of throwing; when
@@ -480,6 +485,8 @@ class CamCalib {
   std::shared_ptr<PosesOptimization> calib_opt;
   /// What saveRun saved, kept while the held-out fit changes the solver's own.
   std::shared_ptr<Calibration<double>> saved_calib_;
+  /// Training poses of the saved result, kept and dropped with saved_calib_.
+  Eigen::aligned_map<int64_t, Sophus::SE3d> saved_poses_;
 
   std::map<TimeCamId, ProjectedCornerData> reprojected_corners;
   std::map<TimeCamId, ProjectedCornerData> reprojected_vignette;
