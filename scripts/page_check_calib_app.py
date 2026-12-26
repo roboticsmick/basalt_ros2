@@ -585,6 +585,65 @@ def check_vignette_plot(page: Page, problems: list[str], shots: Path | None, siz
     return {'vign': drawn}
 
 
+SINGLE_PRESSES = ('load_dataset', 'detect_corners', 'init_cam_intr', 'init_cam_poses', 'init_cam_extr', 'init_opt',
+                  'optimize', 'optimize')
+
+
+def check_single_steps(page: Page, problems: list[str]) -> None:
+    """Checklist 15f: "Single steps" is closed until opened, has the buttons the
+    app offers, and each press of tab 1's buttons says what it did.
+    NOTE: the presses load the recording again, so the step reads not run after this check."""
+    before = state(page)
+    # Tab 2 cannot be opened for a recording without IMU data.
+    imu_tab = page.locator('#tab-imu').is_enabled()
+    if before['results']['camera'] and imu_tab:
+        # Tab 2 names the lens model of the camera result it starts from, not the page's lens terms.
+        go(page, 'imu')
+        lens = page.inner_text('#side-recinfo')
+        types = {c['type'] for c in before['results']['camera']['calibration']['cameras']}
+        if not lens.startswith('Lens model ') or not all(t in lens for t in types) or ('pinhole-radtan8' not in types and 'term' in lens):
+            problems.append(f'single steps: tab 2 starts from "{lens}" for the lens models {sorted(types)}')
+    go(page, 'cam')
+    if page.evaluate("document.getElementById('d-single').open"):
+        problems.append('single steps: the panel is open before anyone opened it')
+    page.evaluate("document.getElementById('d-single').open = true")
+    names = page.locator('#single-btns button').all_inner_texts()
+    if names != state(page)['single']['camera']:
+        problems.append(f'single steps: tab 1 has the buttons {names}')
+    for button in SINGLE_PRESSES:
+        page.click(f'#single-btns button[data-single="{button}"]')
+        deadline = time.monotonic() + 120
+        press = None
+        # NOTE: not page.wait_for_function, which the page's script rules refuse.
+        while time.monotonic() < deadline:
+            s = state(page)
+            press = s['progress']['press']
+            if not s['running'] and press and press['button'] == button and press['state'] != 'running':
+                break
+            page.wait_for_timeout(50)
+        # The page draws the press a moment after the app reports it.
+        note = ''
+        while time.monotonic() < deadline:
+            note = page.inner_text('#single-note')
+            if note == f'{button}: done' or 'failed' in note:
+                break
+            page.wait_for_timeout(50)
+        if not press or press['state'] != 'done' or note != f'{button}: done':
+            problems.append(f'single steps: after {button} the press is {press} and the panel reads "{note}"')
+            return
+    s = state(page)
+    if not s['view']['camera'] or not s['view']['camera']['solved']:
+        problems.append(f'single steps: after optimize the view is {s["view"]["camera"]}')
+    if s['progress']['camera_state'] != 'not_run' or not page.locator('#tab-cam.on').count():
+        problems.append(f'single steps: the step reads {s["progress"]["camera_state"]} after presses, or the page left tab 1')
+    if imu_tab:
+        go(page, 'imu')
+        names = page.locator('#single-btns button').all_inner_texts()
+        if names != s['single']['imu']:
+            problems.append(f'single steps: tab 2 has the buttons {names}')
+        go(page, 'cam')
+
+
 def check_image_view(page: Page, problems: list[str], limit_ms: float, step: str) -> dict:
     """Checklist 15a and 15b: pictures with the server's marks on them, the
     frame controls, the View tick boxes, the legend, and the time one frame
@@ -761,6 +820,9 @@ def main() -> int:
     ap.add_argument('--plots', action='store_true',
                     help='check the plots "Error by angle" and "Error by direction" of a camera step run in this app, '
                          'with "Fit vignette" and its plot (which writes vingette_<n>.png into the result folder), and the four motion plots of tab 2 when it also holds a solved IMU step')
+    ap.add_argument('--single', action='store_true',
+                    help='press the "Single steps" buttons of tab 1 in order, after every other check: the recording '
+                         'is loaded again and the camera step then reads not run')
     ap.add_argument('--options', action='store_true',
                     help='check the tick boxes of "Drop corners above" and "Hold out every Nth frame", and "Lens model"')
     ap.add_argument('--frame-ms', type=float, default=100.0, help='longest time one frame may take, ms')
@@ -832,6 +894,10 @@ def main() -> int:
                 if motion:
                     plots.update(motion)
                     check_layout(page, f'{size} motion plots', errors, problems)
+            if args.single and size == args.sizes.split(',')[0]:
+                check_single_steps(page, problems)
+                check_layout(page, f'{size} single steps', errors, problems)
+                shot(page, args.shots, f'{size}_single_steps')
             page.close()
         if args.mockup:
             compare_with_mockup(browser, args.url, args.mockup, args.compare, args.setup, problems)

@@ -89,16 +89,19 @@ class CamImuCalib {
   /// Frames closer than this to the first or last IMU sample are not solved.
   static constexpr int64_t IMU_COVER_MARGIN_NS = 100000000;
 
-  /// @brief Names of the panel buttons, in display order, without "ui.".
+  /// @brief Names of the buttons, in display order: what --gui-press takes
+  /// and, without run_all and the motion capture ones, what "Single steps"
+  /// in the app offers.
   static const std::vector<std::string> &buttonNames();
 
   /**
-   * @brief Run the action of a panel button and wait for it to finish.
+   * @brief Run the action of a button and wait for it to finish.
    *
-   * Used by --gui-press. Every button except load_dataset is refused until
-   * a dataset is loaded. optimize is repeated until the solver reports
-   * convergence, at most MAX_OPT_ITERATIONS times, with the panel's
-   * default options. After setOptCamTimeOffset(true) it is then repeated in
+   * Used by --gui-press and by "Single steps" in the app. Every button
+   * except load_dataset is refused until a dataset is loaded. optimize is
+   * repeated until the solver reports
+   * convergence, at most MAX_OPT_ITERATIONS times, with the default
+   * options. After setOptCamTimeOffset(true) it is then repeated in
    * the same way with the camera time offset free.
    *
    * @param name one of buttonNames().
@@ -295,11 +298,11 @@ class CamImuCalib {
                     Eigen::aligned_vector<PoseData> &poses,
                     Eigen::Vector3d &g_a_init) const;
 
-  /// Action of a panel button. pressButton runs optimizeToConvergence for
+  /// Action of a button. pressButton runs optimizeToConvergence for
   /// "optimize".
   using ButtonAction = void (CamImuCalib::*)();
 
-  /// @brief Every panel button with its action, in display order. The one
+  /// @brief Every button with its action, in display order. The one
   /// list behind buttonNames() and pressButton().
   static const std::vector<std::pair<std::string, ButtonAction>> &buttons();
 
@@ -310,7 +313,7 @@ class CamImuCalib {
   /// be written, 2 not converged.
   int optimizeToConvergence();
 
-  /// @brief Iterate with the options as ticked, at most MAX_OPT_ITERATIONS
+  /// @brief Iterate with the options as set, at most MAX_OPT_ITERATIONS
   /// times.
   /// @param stop_when_settled also end, as converged, by SettledAnswer.
   /// @return 0 converged, 1 cost not finite, 2 not converged.

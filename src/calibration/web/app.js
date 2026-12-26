@@ -389,7 +389,7 @@ function stepNote(key, step) {
 function renderSteps(step) {
   const p = S.progress;
   const list = step === 'camera' ? CAM_STEPS : IMU_STEPS;
-  const live = p.step === step && S.running && p.what !== 'vignette';
+  const live = p.step === step && S.running && isStepJob(p);
   const st = stepState(step);
   const at = list.findIndex(([k]) => k === p.stage);
   const ul = $('steps');
@@ -509,7 +509,14 @@ function renderSideTop(step) {
     $('side-title').textContent = 'Starts from';
     $('side-rec').textContent = cam ? 'Camera run ' + new Date(cam.time * 1000).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : 'No camera result yet';
     $('side-rec').title = c.result_path;
-    $('side-recinfo').textContent = cam ? `${c.radtan8_terms}-term lens` : 'Run tab 1 first.';
+    // WHY: the lens model is that of the camera result this step starts
+    // from. The settings of the page can differ from it, and their lens
+    // terms said "8-term lens" of a pinhole result.
+    // A radtan8 lens fitted with 4 terms has k3 to k6 at exactly 0.
+    const lensName = (k) => (k.type !== 'pinhole-radtan8' ? k.type
+      : `${k.type}, ${['k3', 'k4', 'k5', 'k6'].every((n) => k.intrinsics[n] === 0) ? 4 : 8} terms`);
+    const lenses = cam && cam.calibration ? [...new Set(cam.calibration.cameras.map(lensName))].join('; ') : '';
+    $('side-recinfo').textContent = !cam ? 'Run tab 1 first.' : lenses ? `Lens model ${lenses}` : '';
   }
 }
 
@@ -520,10 +527,10 @@ function renderSide(step) {
   run.textContent = step === 'camera' ? 'RUN ALL' : 'RUN IMU STEP';
   run.disabled = S.running || !!why || (step === 'imu' && (!!imuTabBlock() || !S.results.camera));
   // The vignette fit has no place to stop at.
-  $('b-cancel').disabled = !S.running || S.progress.what === 'vignette';
+  $('b-cancel').disabled = !S.running || ['vignette', 'press:camera:compute_vign'].includes(S.progress.what);
   $('b-save').hidden = step !== 'imu' || S.running || stepState('imu') !== 'finished_not_saved';
   const p = S.progress;
-  $('side-note').textContent = S.running && p.what !== 'vignette' && p.step === step && p.mean_px !== null ? `Mean reprojection ${fmt(p.mean_px, 4)} px` : why;
+  $('side-note').textContent = S.running && isStepJob(p) && p.step === step && p.mean_px !== null ? `Mean reprojection ${fmt(p.mean_px, 4)} px` : why;
   $('side-note').classList.toggle('warn', !S.running && !!why);
   $('opt-cam').hidden = step !== 'camera';
   $('opt-imu').hidden = step !== 'imu';
@@ -531,6 +538,36 @@ function renderSide(step) {
   for (const id of ['o-reject', 'o-reject-on', 'o-holdout', 'o-holdout-on', 'o-terms', 's0', 's1', 's2', 's3']) $(id).disabled = S.running;
   // Without a camera list there is nothing to give the lens model to.
   $('o-lens').disabled = S.running || !S.config.cam_types.length;
+  renderSingle(step);
+}
+
+/** True while or after a job that runs a step: RUN ALL, a step, or SAVE. A vignette fit and a single press are not. */
+function isStepJob(p) {
+  return ['camera', 'imu', 'all', 'save'].includes(p.what);
+}
+
+const SINGLE_STATE = { running: 'running', done: 'done', failed: 'failed', not_converged: 'did not converge', cancelled: 'cancelled' };
+
+/** The "Single steps" panel: each button presses one button of the step's calibrator. */
+function renderSingle(step) {
+  const box = $('single-btns');
+  if (box.dataset.step !== step) {
+    box.dataset.step = step;
+    box.replaceChildren(...S.single[step].map((name) => el('button', { 'data-single': name, onclick: async () => {
+      const r = await api('/api/run', { step: `press:${step}:${name}` });
+      if (!r.ok) toast(r.error || 'The step could not be started');
+    } }, name)));
+  }
+  // Blocked by what blocks RUN: no recording or unconfirmed grid on tab 1, no IMU data on tab 2.
+  const blocked = step === 'camera' ? goBlock() : imuTabBlock();
+  for (const b of box.children) { b.disabled = S.running || !!blocked; b.title = blocked || ''; }
+  const p = S.progress;
+  const last = p.press && p.press.step === step ? p.press : null;
+  $('single-note').textContent = !last ? ''
+    : `${last.button}: ${SINGLE_STATE[last.state] || last.state}` + (last.state === 'failed' && p.press_error ? `. ${p.press_error}` : '');
+  $('single-note').classList.toggle('warn', !!last && (last.state === 'failed' || last.state === 'not_converged'));
+  $('single-help').textContent = (step === 'camera' ? 'One iteration for each press of optimize. ' : 'optimize runs until it converges. ')
+    + 'A press grades nothing and the table shows only what is saved; RUN ALL gives a graded result.';
 }
 
 // ---------- image view ----------
@@ -1138,7 +1175,7 @@ function onState(s) {
   const viewChanged = plotsId('camera') !== prevPlotsId;
   if (tab !== 'open' && (S.running || prevRunning || viewChanged)) refreshPlot();
   if (prevRunning && !S.running) loadRecent();
-  if (prevRunning && !S.running && p.job === 'done' && p.step === 'imu' && p.what !== 'vignette') setTab('imu');
+  if (prevRunning && !S.running && p.job === 'done' && p.step === 'imu' && isStepJob(p)) setTab('imu');
 }
 
 function connect() {

@@ -128,6 +128,8 @@ class CalibApp {
   /// continue_to_imu, the recording has IMU data and the camera step passed),
   /// or "save": keep a camera-IMU result that finished without converging.
   /// It is saved marked not converged, so it grades as a missed limit.
+  /// Or "press:<step>:<button>": one button of "Single steps", with step
+  /// "camera" or "imu" and a button from "single" in state().
   /// Or "vignette": fit the vignette of every camera on the camera step of
   /// this session and write its PNG files; no calibration file is written
   /// and no step state changes.
@@ -235,16 +237,46 @@ class CalibApp {
   /// @brief Save the camera-IMU result the last step kept but did not save.
   /// @param config settings of the job, for re-reading the result folder.
   /// @return 0 saved, 1 nothing to save or the save failed.
-  /// @brief Whether a "save" or "vignette" job fits what the app holds now;
-  /// true for every other job.
+  /// @brief Whether a "save" or "vignette" job, or a press, fits what the
+  /// app holds now; true for every other job.
+  /// @param press the press what stands for, null when it is none.
   /// @param[out] error why not.
   /// @pre mutex_ is held.
-  bool jobFitsStateLocked(const std::string &what, std::string &error) const;
+  bool jobFitsStateLocked(const std::string &what, const nlohmann::json &press,
+                          std::string &error) const;
+  /// @brief Set progress for a job that starts now.
+  /// @param press the press what stands for, null when it is none.
+  /// @pre mutex_ is held.
+  void markJobStartedLocked(const std::string &what,
+                            const nlohmann::json &press);
+  /// @brief Name the step the solver's lines belong to and clear its
+  /// counters and plot history.
+  /// @pre mutex_ is held.
+  void resetStepProgressLocked(const std::string &step,
+                               const std::string &stage);
   int saveKeptImuResult(const CalibAppConfig &config);
   /// @brief The vignette job: fit the vignette on the camera calibrator of
   /// this session and keep its curves for the plot.
   /// @return 0, or 1 after an error message.
   int runVignette();
+  /// @brief A "Single steps" press: one button of the step's calibrator.
+  /// load_dataset makes the calibrator first; any other button needs it.
+  /// The step then reads not_run and the results are read from the files
+  /// again; progress "press" holds what the press did.
+  /// @param press "step" and "button", from the job name.
+  /// @param config the settings the job started with.
+  /// @return the button's exit code: 0, 1 after an error message, or 2 when
+  /// the camera-IMU optimize did not converge.
+  int runPress(const nlohmann::json &press, const CalibAppConfig &config);
+  /// @brief Drop both calibrators and the views, then make the camera
+  /// calibrator with the settings of the page. Nothing is loaded yet.
+  /// @param config the settings the job started with.
+  void makeCameraCalibrator(const CalibAppConfig &config);
+  /// @brief Make the camera-IMU calibrator with the settings of the page; it
+  /// shares the camera step's recording and corners when they are those of
+  /// this recording. Nothing is loaded yet.
+  /// @param config the settings the job started with.
+  void makeImuCalibrator(const CalibAppConfig &config);
 
   /// @brief Re-read the status files of both steps from the result folder.
   void refreshResults(const CalibAppConfig &config);
@@ -320,6 +352,12 @@ class CalibApp {
   std::unique_ptr<CamCalib> cam_;
   std::unique_ptr<CamImuCalib> imu_;
   std::string cam_session_key_;  ///< settings the camera recording came from
+  /// Result folder the camera calibrator was made with; guarded by mutex_.
+  std::string cam_result_path_;
+  /// Settings each calibrator was made with, empty when there is none or it
+  /// was made before the other was replaced; guarded by mutex_.
+  std::string cam_made_key_;
+  std::string imu_made_key_;
 
   /// Copies std::cout and std::cerr into addLogLine.
   class Tee;

@@ -122,7 +122,7 @@ static void addScriptOptions(CLI::App &app,
                "offset fixed until converged, then again with it free. The "
                "app always does both.");
   app.add_flag("--opt-intr", opt_intr,
-               "Start with opt_intr ticked, so optimize also changes the "
+               "Start with opt_intr on, so optimize also changes the "
                "camera intrinsics. Not advised. Switched off again, with a "
                "warning, when the camera result has four distortion terms.");
 }

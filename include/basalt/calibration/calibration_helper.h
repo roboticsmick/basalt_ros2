@@ -836,11 +836,11 @@ struct CamSolverOptions {
 
   double huber_thresh = DEFAULT_HUBER_THRESH;  //!< Huber threshold, px, > 0
   bool opt_intr = true;  //!< solve the intrinsics, not only the poses
-  bool opt_until_convg = false;  //!< window: step on each frame until done
+  bool opt_until_convg = false;  //!< unused; nothing reads it
   double stop_thresh = DEFAULT_STOP_THRESH;  //!< see DEFAULT_STOP_THRESH
 
   /// @brief Set the options run_all must use back to their defaults, and
-  /// stop the window's stepping.
+  /// clear opt_until_convg.
   /// @return true when huber_thresh, stop_thresh or opt_intr was changed.
   // WHY: run_all is the --no-gui run started from the app, and its files are
   // compared with headless ones. An option left at another value would change
@@ -902,7 +902,7 @@ struct CamImuSolverOptions {
   bool opt_imu_scale = false;  //!< solve the IMU scale and misalignment
   bool opt_mocap = false;  //!< add the motion capture poses as measurements
   double huber_thresh = 4.0;  //!< Huber threshold, px, > 0
-  bool opt_until_convg = false;  //!< window: step on each frame until done
+  bool opt_until_convg = false;  //!< unused; nothing reads it
   double stop_thresh = 1e-8;  //!< converged below this undamped increment
 
   /// @brief Apply the opt_intr rule before a solve.
@@ -910,7 +910,7 @@ struct CamImuSolverOptions {
   /// hasFourTermIntrinsics.
   /// @return what was decided, for the message.
   // WHY: the camera-IMU solve ignores the four-term lock of the camera step
-  // (linearize.h fixed_intrinsics), so a ticked opt_intr freed k3 to k6 and
+  // (linearize.h fixed_intrinsics), so opt_intr switched on freed k3 to k6 and
   // turned a four-term result into an eight-term one fitted to IMU motion.
   IntrinsicsRule applyIntrinsicsRule(bool four_term) {
     if (!opt_intr) return IntrinsicsRule::OFF;

@@ -276,6 +276,57 @@ std::string stallKey(const CalibAppConfig &c) {
   return key;
 }
 
+/// @brief Everything the camera calibrator is made from: a press on one made
+/// with other settings would work on, and write into, what the page no
+/// longer shows.
+std::string cameraKey(const CalibAppConfig &c) {
+  std::string key = sessionKey(c) + '\n' + c.result_path + '\n' +
+                    (c.save_yaml ? "yaml" : "json") + '\n' +
+                    std::to_string(c.radtan8_terms) + '\n' +
+                    std::to_string(c.reject_on ? c.reject_px : 0.0) + '\n' +
+                    std::to_string(c.holdout_on ? c.holdout_every : 0);
+  for (const std::string &type : c.cam_types) key += '\n' + type;
+  return key;
+}
+
+/// @brief Whether the settings are complete enough to start a job.
+/// @param press pressOf(what).
+/// @param[out] error why not.
+bool jobIsComplete(const std::string &what, const nlohmann::json &press,
+                   const CalibAppConfig &c, std::string &error) {
+  if (what != "camera" && what != "imu" && what != "all" && what != "save" &&
+      what != "vignette" && press.is_null()) {
+    error = "unknown step '" + what + "'";
+    return false;
+  }
+  const bool loads_cameras =
+      what == "camera" || what == "all" ||
+      (!press.is_null() && press["step"] == "camera" &&
+       press["button"] == "load_dataset");
+  if (c.dataset_path.empty() || c.dataset_type.empty() ||
+      c.aprilgrid_path.empty() || c.result_path.empty()) {
+    error = "choose a recording, a grid and a result folder first";
+    return false;
+  }
+  if (loads_cameras && c.cam_types.empty()) {
+    error = "choose at least one camera";
+    return false;
+  }
+  // WHY: the camera step fails on this pair only after it has loaded the
+  // recording, with an error that names a command line flag.
+  if (loads_cameras && c.radtan8_terms == 4 &&
+      std::any_of(c.cam_types.begin(), c.cam_types.end(),
+                  [](const std::string &t) { return t != "pinhole-radtan8"; })) {
+    error = "Lens terms 4 needs the pinhole-radtan8 lens model for every camera";
+    return false;
+  }
+  if (!c.grid_confirmed) {
+    error = "confirm that the grid matches the board you filmed";
+    return false;
+  }
+  return true;
+}
+
 /// @brief Reads the tick box of an option that also has a number.
 /// @param j the request.
 /// @param on_key name of the tick box.
@@ -488,6 +539,7 @@ CalibApp::CalibApp(CalibAppConfig config) : config_(std::move(config)) {
                {"has_imu", nullptr},      {"imu_step_skipped", false},
                {"what", ""},              {"vignette_state", "none"},
                {"vignette_error", ""},
+               {"press", nullptr},        {"press_error", ""},
                {"history", nlohmann::json::array()}};
   results_ = {{"camera", nullptr}, {"imu", nullptr}};
   ram_ = {{"known", false}, {"needed", 0}, {"available", 0}};
@@ -570,6 +622,44 @@ nlohmann::json pointsJson(const std::vector<OverlayPoint> &points) {
                    std::round(static_cast<double>(p[1]) * 100.0) / 100.0});
   }
   return out;
+}
+
+/// @brief The buttons "Single steps" offers for a step, in display order.
+// NOTE: run_all has its own button on the page; the motion capture buttons
+// are not offered.
+const std::vector<std::string> &singleButtons(bool imu) {
+  static const auto pick = [](const std::vector<std::string> &all) {
+    std::vector<std::string> out;
+    for (const std::string &name : all) {
+      if (name != "run_all" && name != "init_mocap" &&
+          name != "save_mocap_calib") {
+        out.push_back(name);
+      }
+    }
+    return out;
+  };
+  static const std::vector<std::string> camera = pick(CamCalib::buttonNames());
+  static const std::vector<std::string> both = pick(CamImuCalib::buttonNames());
+  return imu ? both : camera;
+}
+
+/// @brief The press a job name stands for.
+/// @param what "press:<step>:<button>", step "camera" or "imu".
+/// @return "step" and "button", or null when what is no press or names a
+/// button that "Single steps" does not offer.
+nlohmann::json pressOf(const std::string &what) {
+  static const std::string prefix = "press:";
+  if (what.rfind(prefix, 0) != 0) return nullptr;
+  const size_t colon = what.find(':', prefix.size());
+  if (colon == std::string::npos) return nullptr;
+  const std::string step = what.substr(prefix.size(), colon - prefix.size());
+  const std::string button = what.substr(colon + 1);
+  if (step != "camera" && step != "imu") return nullptr;
+  const std::vector<std::string> &names = singleButtons(step == "imu");
+  if (std::find(names.begin(), names.end(), button) == names.end()) {
+    return nullptr;
+  }
+  return {{"step", step}, {"button", button}};
 }
 
 /// @brief What the page needs to know about a step's marks.
@@ -865,6 +955,8 @@ nlohmann::json CalibApp::state() const {
   const std::lock_guard<std::mutex> lock(mutex_);
   return {{"progress", progress_},
           {"results", results_},
+          {"single", {{"camera", singleButtons(false)},
+                      {"imu", singleButtons(true)}}},
           {"view", {{"id", view_id_},
                     {"vignette_id", vignette_id_},
                     {"camera", viewSummary(view_[0])},
@@ -945,12 +1037,25 @@ void CalibApp::classifyLine(const std::string &line) {
   } else if (line.rfind("ERROR", 0) == 0) {
     // WHY: last_error is what a step's banner shows; a failed vignette fit
     // would read there as the cause of a step that failed before it.
-    p[p["what"] == "vignette" ? "vignette_error" : "last_error"] = line;
+    const std::string what = p["what"];
+    const bool press = what.rfind("press:", 0) == 0;
+    p[what == "vignette" ? "vignette_error"
+      : press            ? "press_error"
+                         : "last_error"] = line;
+    // The vignette plot names the cause of a fit started from the panel too.
+    if (what == "press:camera:compute_vign") p["vignette_error"] = line;
   }
 }
 
 void CalibApp::setStage(const std::string &step, const std::string &stage) {
   const std::lock_guard<std::mutex> lock(mutex_);
+  resetStepProgressLocked(step, stage);
+  progress_[step + "_state"] = "running";
+  ++version_;
+}
+
+void CalibApp::resetStepProgressLocked(const std::string &step,
+                                       const std::string &stage) {
   progress_["step"] = step;
   progress_["stage"] = stage;
   progress_["iteration"] = 0;
@@ -960,22 +1065,64 @@ void CalibApp::setStage(const std::string &step, const std::string &stage) {
   progress_["detect_total"] = 0;
   progress_["corners_reused"] = false;
   progress_["history"] = nlohmann::json::array();
-  progress_[step + "_state"] = "running";
+}
+
+void CalibApp::markJobStartedLocked(const std::string &what,
+                                    const nlohmann::json &press) {
+  progress_["job"] = "running";
+  progress_["what"] = what;
+  progress_["exit_code"] = nullptr;
+  progress_["started_at"] = static_cast<int64_t>(std::time(nullptr));
+  if (what == "vignette" || what == "press:camera:compute_vign") {
+    progress_["vignette_state"] = "running";
+    progress_["vignette_error"] = "";
+  }
+  if (!press.is_null()) {
+    // WHY: the solver lines of a press are filed under progress "step". Left
+    // at the step that ran last, camera presses drew on tab 2's solver plot.
+    const std::string step = press["step"];
+    if (progress_["step"] != step || press["button"] == "load_dataset") {
+      resetStepProgressLocked(step, "");
+    }
+    progress_["press"] = press;
+    progress_["press"]["state"] = "running";
+    progress_["press_error"] = "";
+  } else if (what != "vignette") {
+    // A step job. The vignette job and a press leave what the page says
+    // about the steps as it is.
+    progress_["last_error"] = "";
+    progress_["stopped_reason"] = "";
+    progress_["imu_step_skipped"] = false;
+    progress_["press"] = nullptr;
+  }
   ++version_;
 }
 
 bool CalibApp::jobFitsStateLocked(const std::string &what,
+                                  const nlohmann::json &press,
                                   std::string &error) const {
+  // WHY: a calibrator keeps the recording, the options and the result folder
+  // it was made with. A press after the page's settings changed would solve,
+  // or save into, what the page no longer shows.
+  if (!press.is_null() && press["button"] != "load_dataset") {
+    const bool imu = press["step"] == "imu";
+    const std::string &made = imu ? imu_made_key_ : cam_made_key_;
+    if (!made.empty() &&
+        made != (imu ? stallKey(config_) : cameraKey(config_))) {
+      error = "the settings changed; press load_dataset again";
+      return false;
+    }
+  }
   if (what == "save" && progress_["imu_state"] != "finished_not_saved") {
     error = "there is no unsaved camera + IMU result to save";
     return false;
   }
   // WHY: the vignette is fitted on the camera calibrator of this session,
   // and its solved view exists exactly while that calibrator holds a solve.
-  // After a change of the result folder the step reads not_run, and the PNG
-  // files would go to the folder of the run before.
+  // That calibrator writes into the result folder it was made with, so
+  // after a change of the folder the PNG files would go to the one before.
   if (what == "vignette" && (!(view_[0] && view_[0]->solved) ||
-                             progress_["camera_state"] == "not_run")) {
+                             cam_result_path_ != config_.result_path)) {
     error = "run the camera step in this session first";
     return false;
   }
@@ -983,38 +1130,14 @@ bool CalibApp::jobFitsStateLocked(const std::string &what,
 }
 
 bool CalibApp::start(const std::string &what, std::string &error) {
-  if (what != "camera" && what != "imu" && what != "all" && what != "save" &&
-      what != "vignette") {
-    error = "unknown step '" + what + "'";
-    return false;
-  }
+  const nlohmann::json press = pressOf(what);
   const CalibAppConfig c = config();
-  if (c.dataset_path.empty() || c.dataset_type.empty() ||
-      c.aprilgrid_path.empty() || c.result_path.empty()) {
-    error = "choose a recording, a grid and a result folder first";
-    return false;
-  }
-  if ((what == "camera" || what == "all") && c.cam_types.empty()) {
-    error = "choose at least one camera";
-    return false;
-  }
-  // WHY: the camera step fails on this pair only after it has loaded the
-  // recording, with an error that names a command line flag.
-  if ((what == "camera" || what == "all") && c.radtan8_terms == 4 &&
-      std::any_of(c.cam_types.begin(), c.cam_types.end(),
-                  [](const std::string &t) { return t != "pinhole-radtan8"; })) {
-    error = "Lens terms 4 needs the pinhole-radtan8 lens model for every camera";
-    return false;
-  }
-  if (!c.grid_confirmed) {
-    error = "confirm that the grid matches the board you filmed";
-    return false;
-  }
+  if (!jobIsComplete(what, press, c, error)) return false;
   {
     // WHY: cleared on the worker thread, a Cancel pressed right after the
     // start could come first and be lost. cancel() takes the same mutex.
     const std::lock_guard<std::mutex> lock(mutex_);
-    if (!jobFitsStateLocked(what, error)) return false;
+    if (!jobFitsStateLocked(what, press, error)) return false;
     bool expected = false;
     if (!running_.compare_exchange_strong(expected, true)) {
       error = "a run is in progress";
@@ -1025,20 +1148,7 @@ bool CalibApp::start(const std::string &what, std::string &error) {
   join();  // the last job's thread has ended; reap it
   {
     const std::lock_guard<std::mutex> lock(mutex_);
-    progress_["job"] = "running";
-    progress_["what"] = what;
-    progress_["exit_code"] = nullptr;
-    // The vignette job leaves what the page says about the steps as it is.
-    if (what == "vignette") {
-      progress_["vignette_state"] = "running";
-      progress_["vignette_error"] = "";
-    } else {
-      progress_["last_error"] = "";
-      progress_["stopped_reason"] = "";
-      progress_["imu_step_skipped"] = false;
-    }
-    progress_["started_at"] = static_cast<int64_t>(std::time(nullptr));
-    ++version_;
+    markJobStartedLocked(what, press);
   }
   {
     // WHY: a job that failed at once could clear running_ before this
@@ -1120,6 +1230,7 @@ bool CalibApp::recordCameraStep(const std::string &what,
 }
 
 void CalibApp::runJob(const std::string &what, CalibAppConfig c) {
+  const nlohmann::json press = pressOf(what);
   int code = 0;
   bool do_imu = (what == "imu");
   // WHY: an exception that leaves a thread ends the program, and the page
@@ -1129,6 +1240,8 @@ void CalibApp::runJob(const std::string &what, CalibAppConfig c) {
       code = saveKeptImuResult(c);
     } else if (what == "vignette") {
       code = runVignette();
+    } else if (!press.is_null()) {
+      code = runPress(press, c);
     } else if (what != "imu") {
       code = runCameraStep(c);
       refreshResults(c);
@@ -1159,9 +1272,12 @@ void CalibApp::runJob(const std::string &what, CalibAppConfig c) {
                                                         : "failed";
   progress_["exit_code"] = code;
   progress_["stage"] = "";
-  // An exception left the vignette job before it set its own state.
+  // An exception left the vignette job or a press before it set its state.
   if (progress_["vignette_state"] == "running") {
     progress_["vignette_state"] = "failed";
+  }
+  if (progress_["press"].is_object() && progress_["press"]["state"] == "running") {
+    progress_["press"]["state"] = "failed";
   }
   for (const char *key : {"camera_state", "imu_state"}) {
     if (progress_[key] == "running") progress_[key] = cancelRequested() ? "cancelled" : "failed";
@@ -1190,12 +1306,14 @@ int CalibApp::runVignette() {
   return code;
 }
 
-int CalibApp::runCameraStep(const CalibAppConfig &c) {
-  setStage("camera", "load");
+void CalibApp::makeCameraCalibrator(const CalibAppConfig &c) {
   {
     // A new camera result removes the copy of the IMU step's status file.
     const std::lock_guard<std::mutex> lock(mutex_);
     progress_["imu_state"] = "not_run";
+    cam_result_path_ = c.result_path;
+    cam_made_key_ = cameraKey(c);
+    imu_made_key_.clear();
   }
   // The recording of an earlier step is released before this one loads.
   dropViews();
@@ -1214,6 +1332,59 @@ int CalibApp::runCameraStep(const CalibAppConfig &c) {
   cam_->setRefuseLowRam(true);
   cam_->setCornersReadyObserver(
       [this]() { publishView(false, cam_->overlay(), cam_->dataset()); });
+}
+
+int CalibApp::runPress(const nlohmann::json &press, const CalibAppConfig &c) {
+  BASALT_ASSERT(press.is_object());
+  BASALT_ASSERT(press["step"] == "camera" || press["step"] == "imu");
+  const bool imu = press["step"] == "imu";
+  const std::string button = press["button"];
+  {
+    // WHY: a press grades nothing, and what the calibrator holds from here
+    // on is no longer the result a step reported. not_run makes the page
+    // show what is on disk and withdraws the SAVE offer of an earlier
+    // camera-IMU step. Set first, so a press that throws leaves it so.
+    const std::lock_guard<std::mutex> lock(mutex_);
+    progress_[imu ? "imu_state" : "camera_state"] = "not_run";
+    if (!imu && button == "save_calib") progress_["imu_state"] = "not_run";
+    ++version_;
+  }
+  if (button == "load_dataset") {
+    if (imu) {
+      makeImuCalibrator(c);
+    } else {
+      makeCameraCalibrator(c);
+    }
+  }
+  int code = 1;
+  if (imu ? !imu_ : !cam_) {
+    std::cerr << "ERROR: press load_dataset first" << std::endl;
+  } else if (!imu && button == "compute_vign") {
+    code = runVignette();
+  } else {
+    code = imu ? imu_->pressButton(button) : cam_->pressButton(button);
+  }
+  // As after a step: a press that failed publishes nothing more.
+  if (code != 1 && imu && imu_ && imu_->dataset()) {
+    publishView(true, imu_->overlay(), imu_->dataset());
+  } else if (code != 1 && !imu && cam_ && cam_->dataset()) {
+    publishView(false, cam_->overlay(), cam_->dataset());
+  }
+  // save_calib changes the files the results are read from.
+  refreshResults(c);
+  const bool cancelled = cancelRequested() && code == 1;
+  const std::lock_guard<std::mutex> lock(mutex_);
+  progress_["press"]["state"] = code == 0   ? "done"
+                                : code == 2 ? "not_converged"
+                                : cancelled ? "cancelled"
+                                            : "failed";
+  ++version_;
+  return code;
+}
+
+int CalibApp::runCameraStep(const CalibAppConfig &c) {
+  setStage("camera", "load");
+  makeCameraCalibrator(c);
   const int code = cam_->pressButton("run_all");
   // WHY: a failed step can leave corners of another recording (a refused
   // cache) or points of a solve that stopped part way, and the view drew
@@ -1226,8 +1397,11 @@ int CalibApp::runCameraStep(const CalibAppConfig &c) {
   return code;
 }
 
-int CalibApp::runImuStep(const CalibAppConfig &c) {
-  setStage("imu", "load");
+void CalibApp::makeImuCalibrator(const CalibAppConfig &c) {
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    imu_made_key_ = stallKey(c);
+  }
   const bool share = cam_ && cam_->dataset() && c.skip_images == 1 &&
                      cam_session_key_ == sessionKey(c);
   // WHY: the view holds the recording. Dropped after imu_.reset() or not at
@@ -1260,6 +1434,11 @@ int CalibApp::runImuStep(const CalibAppConfig &c) {
   }
   imu_->setCornersReadyObserver(
       [this]() { publishView(true, imu_->overlay(), imu_->dataset()); });
+}
+
+int CalibApp::runImuStep(const CalibAppConfig &c) {
+  setStage("imu", "load");
+  makeImuCalibrator(c);
   const int code = imu_->runAll();
   // WHY: as in runCameraStep, a failed or cancelled step can leave a solve
   // that stopped part way. Exit 2 is published: it is the result SAVE keeps.

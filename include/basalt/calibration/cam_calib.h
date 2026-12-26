@@ -118,7 +118,8 @@ class CamCalib {
    */
   int pressButton(const std::string &name);
 
-  /// @brief Names of the panel buttons, in display order, without "ui.".
+  /// @brief Names of the buttons, in display order: what --gui-press takes
+  /// and, without run_all, what "Single steps" in the app offers.
   static const std::vector<std::string> &buttonNames();
 
   /// @brief Fit the vignette of every camera, keep it in the calibration and
@@ -390,10 +391,10 @@ class CamCalib {
   /// @brief The "reject" member of run_status.json, with its leading comma.
   std::string rejectStatusJson() const;
 
-  /// Action of a panel button: 0, or 1 when it could not do its work.
+  /// Action of a button: 0, or 1 when it could not do its work.
   using ButtonAction = std::function<int(CamCalib &)>;
 
-  /// @brief Every panel button with its action, in display order. The one
+  /// @brief Every button with its action, in display order. The one
   /// list behind buttonNames() and pressButton().
   static const std::vector<std::pair<std::string, ButtonAction>> &buttons();
 

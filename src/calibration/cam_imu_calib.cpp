@@ -214,7 +214,7 @@ bool CamImuCalib::datasetReady() const {
 int CamImuCalib::runAll() {
   // Checked before the load, so a run that cannot be saved reads nothing.
   if (!resultFolderIsWritable(cache_path)) return 1;
-  // WHY: a ticked opt_intr turned a four-term camera result into an
+  // WHY: opt_intr switched on turned a four-term camera result into an
   // eight-term one fitted to IMU motion; run_all never frees it.
   if (solver_opts_.opt_intr) {
     std::cerr << "WARNING: run_all switches opt_intr off" << std::endl;

@@ -22,7 +22,7 @@ import pytest
 from test_mono_euroc_calibrate import (BAG_TOPICS, BINARY, IMU_BINARY, IMU_IN_CAMERA, _aprilgrid, _board_texture, _camera_stage,
                                        _corner_pixels, _imu_in_board, _imu_sample, _mono_dataset, _motion_pose, _outlier_frames,
                                        _pairs_with_a_wider_held_out_rig, _render, _render_set, _run, _run_bag,
-                                       _shuffled_frames, _stereo_dataset, _true_corners, _write_bag,
+                                       _run_gui, _shuffled_frames, _stereo_dataset, _true_corners, _write_bag,
                                        _write_motion_bag)
 
 START_WAIT_S = 30.0
@@ -357,6 +357,117 @@ def test_plots_of_two_cameras_are_those_of_the_saved_result_after_a_held_out_fit
         _stop(app)
 
 
+CAMERA_PRESSES = ('load_dataset', 'detect_corners', 'init_cam_intr', 'init_cam_poses', 'init_cam_extr', 'init_opt',
+                  *['optimize'] * 30, 'save_calib')
+
+
+def _press(app: App, step: str, button: str) -> dict[str, Any]:
+    """One "Single steps" press, waited for; the state after it."""
+    status, reply = app.request('POST', '/api/run', {'step': f'press:{step}:{button}'})
+    assert status == 200, (button, reply)
+    state = app.wait_idle()
+    assert state['progress']['what'] == f'press:{step}:{button}', state['progress']
+    return state
+
+
+def test_single_steps_of_the_camera_tab_are_the_buttons_of_the_calibrator(tmp_path: Path, app: App) -> None:
+    """Checklist 15f: each press from the page is one --gui-press button; the chain saves the same calibration."""
+    state = app.request('GET', '/api/state')[1]
+    assert state['single']['camera'] == ['load_dataset', 'detect_corners', 'init_cam_intr', 'init_cam_poses',
+                                         'init_cam_extr', 'init_opt', 'optimize', 'save_calib', 'compute_vign']
+    assert state['single']['imu'] == ['load_dataset', 'detect_corners', 'init_cam_poses', 'init_cam_imu', 'init_opt',
+                                      'optimize', 'save_calib']
+    assert app.request('POST', '/api/config', {'grid_confirmed': True})[1]['ok']
+    for name in ('press:camera:run_all', 'press:camera:nothing', 'press:imu:init_mocap', 'press:other:optimize',
+                 'press:camera', 'press::optimize'):
+        status, reply = app.request('POST', '/api/run', {'step': name})
+        assert status == 409 and 'unknown step' in reply['error'], (name, reply)
+
+    # Before load_dataset there is no calibrator to press a button of.
+    state = _press(app, 'camera', 'optimize')
+    progress = state['progress']
+    assert progress['job'] == 'failed' and progress['press'] == {'step': 'camera', 'button': 'optimize', 'state': 'failed'}
+    assert 'press load_dataset first' in progress['press_error'] and progress['last_error'] == '', progress
+    assert progress['camera_state'] == 'not_run' and state['view']['camera'] is None
+
+    for button in CAMERA_PRESSES:
+        state = _press(app, 'camera', button)
+        progress = state['progress']
+        assert progress['job'] == 'done' and progress['press'] == {'step': 'camera', 'button': button, 'state': 'done'}, progress
+        # A press grades nothing: the step is never running, saved or failed because of it.
+        assert progress['camera_state'] == 'not_run' and progress['imu_state'] == 'not_run', progress
+    assert state['view']['camera'] == {'frames': 12, 'cams': 1, 'solved': True}, state['view']
+    # save_calib writes no status file, so the page has no result to show.
+    assert state['results'] == {'camera': None, 'imu': None}, state['results']
+    result = Path(state['config']['result_path'])
+    assert not (result / 'run_status.json').exists()
+
+    dataset, grid = Path(state['config']['dataset_path']), Path(state['config']['aprilgrid_path'])
+    gui = _run_gui(dataset, tmp_path / 'pressed', grid, ['pinhole'], CAMERA_PRESSES)
+    assert gui.returncode == 0, gui.stdout[-2000:] + gui.stderr[-2000:]
+    assert (result / 'calibration.json').read_bytes() == (tmp_path / 'pressed' / 'calibration.json').read_bytes()
+
+    # The calibrator the presses solved is this session's camera step for "Fit vignette" too.
+    assert app.request('POST', '/api/run', {'step': 'vignette'})[0] == 200
+    assert app.wait_idle()['progress']['vignette_state'] == 'done'
+    # compute_vign from the panel is the vignette job: its curves reach the plot.
+    state = _press(app, 'camera', 'compute_vign')
+    assert state['progress']['press']['state'] == 'done' and state['progress']['vignette_state'] == 'done'
+    assert len(app.request('GET', '/api/plots?step=camera')[1]['vignette']) == 1
+
+    # A press on a calibrator made with other settings is refused: it would save into the folder before.
+    other = result.parent / 'other_result'
+    other.mkdir()
+    assert app.request('POST', '/api/config', {'result_path': str(other)})[1]['ok']
+    status, reply = app.request('POST', '/api/run', {'step': 'press:camera:save_calib'})
+    assert status == 409 and 'the settings changed; press load_dataset again' in reply['error'], reply
+    assert not (other / 'calibration.json').exists()
+    assert app.request('POST', '/api/config', {'result_path': str(result)})[1]['ok']
+    # load_dataset is refused as RUN ALL is when the lens terms and the lens model do not go together.
+    assert app.request('POST', '/api/config', {'radtan8_terms': 4})[1]['ok']
+    status, reply = app.request('POST', '/api/run', {'step': 'press:camera:load_dataset'})
+    assert status == 409 and 'Lens terms 4' in reply['error'], reply
+    assert app.request('POST', '/api/config', {'radtan8_terms': 8})[1]['ok']
+
+    # RUN ALL after presses starts again and grades as always, and the panel forgets the last press.
+    assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+    state = app.wait_idle()
+    assert state['progress']['camera_state'] == 'saved' and state['results']['camera']['grade']['pass'], state['progress']
+    assert state['progress']['press'] is None
+    history = len(state['progress']['history'])
+    assert history > 0
+
+    # A press after a graded step: the step reads not run, its saved result stays, its plot gains the press.
+    assert _press(app, 'camera', 'init_opt')['progress']['press']['state'] == 'done'
+    state = _press(app, 'camera', 'optimize')
+    progress = state['progress']
+    assert progress['press']['state'] == 'done' and progress['camera_state'] == 'not_run', progress
+    assert progress['step'] == 'camera' and len(progress['history']) == history + 1, progress['history']
+    assert state['results']['camera']['grade']['pass']
+
+
+def test_single_steps_of_the_imu_tab_save_a_result_the_page_shows(tmp_path: Path, late_bag: Path) -> None:
+    """Checklist 15f: tab 2's buttons one at a time give a saved camera + IMU result, shown as one on disk."""
+    app = _imu_app(tmp_path, late_bag, -VIEW_IMAGE_LATE_NS)
+    try:
+        state = _press(app, 'imu', 'detect_corners')
+        assert state['progress']['press']['state'] == 'failed' and 'press load_dataset first' in state['progress']['press_error']
+        for button in ('load_dataset', 'detect_corners', 'init_cam_poses', 'init_cam_imu', 'init_opt', 'optimize'):
+            state = _press(app, 'imu', button)
+            assert state['progress']['press'] == {'step': 'imu', 'button': button, 'state': 'done'}, state['progress']
+            assert state['progress']['imu_state'] == 'not_run' and state['results']['imu'] is None, state['progress']
+        assert state['view']['imu']['solved'] and state['view']['camera'] is None, state['view']
+        plots = app.request('GET', '/api/plots?step=imu')[1]
+        assert any(v is not None for v in plots['imu']['accel']['fit'][0])
+        state = _press(app, 'imu', 'save_calib')
+        assert state['progress']['press']['state'] == 'done' and state['progress']['imu_state'] == 'not_run'
+        # The saved result is read from its files, as one made before this session.
+        assert state['results']['imu']['status']['converged'] is True, state['results']['imu']
+        assert abs(state['results']['imu']['status']['cam_time_offset_ns'] + VIEW_IMAGE_LATE_NS) < 1_000_000
+    finally:
+        _stop(app)
+
+
 def test_vignette_job_fits_the_camera_step_of_this_session(app: App) -> None:
     """Checklist 15e: "Fit vignette" gives each camera's curve and its PNG file, and changes no result or state."""
     assert app.request('POST', '/api/config', {'grid_confirmed': True})[1]['ok']
@@ -661,6 +772,11 @@ def test_imu_image_view_shows_a_solve_that_did_not_converge(tmp_path: Path, app_
         marks = [app.request('GET', f'/api/overlay?step=imu&i={i}&cam=0')[1] for i in range(len(app_frames))]
         assert any(m['has_pose'] for m in marks)
         assert all(bool(m['solved_points']) == m['has_pose'] for m in marks)
+        # 15f: a press replaces what SAVE would keep, so the offer is withdrawn with the step's state.
+        state = _press(app, 'imu', 'load_dataset')
+        assert state['progress']['press']['state'] == 'done' and state['progress']['imu_state'] == 'not_run'
+        status, reply = app.request('POST', '/api/run', {'step': 'save'})
+        assert status == 409 and 'no unsaved camera + IMU result' in reply['error'], reply
     finally:
         _stop(app)
 
