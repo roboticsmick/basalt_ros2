@@ -19,6 +19,9 @@ let plotKind = { cam: 'solver', imu: 'solver' };
 let plot = null;
 let report = null;     // per-image errors of the camera step
 let reportTime = null;
+let anglePlots = null; // error by angle and by direction of the camera step
+let anglePlotsId = -1;  // S.view.id anglePlots was fetched for
+let anglePlotsWait = null;  // the request under way: { id, reply }
 const histories = { camera: [], imu: [] };
 const logLines = [];
 let lastEvent = Date.now();
@@ -739,7 +742,7 @@ function render() {
 
 function renderPlotTabs(step) {
   const tabs = $('plottabs');
-  const kinds = step === 'camera' ? [['solver', 'Solver error'], ['image', 'Error per image']] : [['solver', 'Solver error']];
+  const kinds = step === 'camera' ? [['solver', 'Solver error'], ['image', 'Error per image'], ['angle', 'Error by angle'], ['dir', 'Error by direction']] : [['solver', 'Solver error']];
   if (tabs.dataset.step === step) return;
   tabs.dataset.step = step;
   tabs.replaceChildren(...kinds.map(([k, name]) => el('button', { 'data-kind': k, class: plotKind[tab] === k ? 'on' : '',
@@ -756,9 +759,49 @@ async function loadReport() {
   reportTime = r.time;
 }
 
+/** Fetch the error by angle and by direction once for each state of the view. */
+async function loadAnglePlots() {
+  const id = S.view ? S.view.id : -1;
+  if (id === anglePlotsId) return;
+  // One request for each state of the view, however many draws wait for it.
+  if (!anglePlotsWait || anglePlotsWait.id !== id) {
+    const v = S.view ? S.view.camera : null;
+    // Asked only when the step has a solve.
+    anglePlotsWait = { id, reply: v && v.solved ? api('/api/plots?step=camera') : Promise.resolve(null) };
+  }
+  const wait = anglePlotsWait;
+  const p = await wait.reply;
+  if (anglePlotsWait !== wait) return;  // a newer state of the view owns the plots
+  anglePlotsWait = null;
+  anglePlots = p && p.ok ? p : null;
+  // A refusal is tried again at the next draw.
+  if (!p || p.ok) anglePlotsId = id;
+}
+
+// A bin with fewer corners than this is not drawn: its mean is noise.
+const MIN_BIN_CORNERS = 4;
+
 /** Data and series for the chosen plot, or null when there is none. */
 async function plotData(step) {
   const colours = ['#3399f3', '#ff0083', '#0CFFE1', '#ffd93d'];
+  if ((plotKind[tab] === 'angle' || plotKind[tab] === 'dir') && step === 'camera') {
+    await loadAnglePlots();
+    if (!anglePlots || !anglePlots.cams.length) return null;
+    const key = plotKind[tab] === 'angle' ? 'angle' : 'direction';
+    const x = anglePlots.cams[0][key].x;
+    const series = [{}];
+    const ys = anglePlots.cams.map((c, i) => {
+      series.push({ label: 'cam ' + i, stroke: colours[i % 4], width: 2, spanGaps: false, points: { show: true, size: 4, fill: colours[i % 4] } });
+      return c[key].mean.map((m, j) => (c[key].n[j] >= MIN_BIN_CORNERS ? m : null));
+    });
+    // Only the part of the axis that has a point is shown, so a narrow lens fills the plot.
+    const drawn = x.map((_, j) => ys.some((y) => y[j] !== null));
+    const first = drawn.indexOf(true);
+    if (first < 0) return null;
+    const end = drawn.lastIndexOf(true) + 1;
+    return { data: [x, ...ys].map((a) => a.slice(first, end)), series,
+      xLabel: key === 'angle' ? 'angle from the centre, degrees' : 'direction around the centre, degrees (0 = down, 90 = right)' };
+  }
   if (plotKind[tab] === 'image' && step === 'camera') {
     await loadReport();
     const cams = report && report.cams ? Object.keys(report.cams).sort() : [];

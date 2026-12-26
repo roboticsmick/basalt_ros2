@@ -542,6 +542,27 @@ nlohmann::json viewSummary(const std::shared_ptr<const CalibOverlay> &view) {
           {"solved", view->solved}};
 }
 
+/// @brief One plot's bins as bin centres, means and counts.
+/// @param first_deg lower edge of bin 0, degrees.
+template <size_t N>
+nlohmann::json binsJson(const std::array<double, N> &sum,
+                        const std::array<uint32_t, N> &num, double first_deg) {
+  BASALT_ASSERT(N <= AngleErrorBins::DIRECTION_BINS);
+  nlohmann::json x = nlohmann::json::array();
+  nlohmann::json mean = nlohmann::json::array();
+  nlohmann::json n = nlohmann::json::array();
+  for (size_t i = 0; i < N; i++) {
+    x.push_back(AngleErrorBins::centreDeg(i, first_deg));
+    n.push_back(num[i]);
+    if (num[i] > 0) {
+      mean.push_back(sum[i] / static_cast<double>(num[i]));
+    } else {
+      mean.push_back(nullptr);
+    }
+  }
+  return {{"x", std::move(x)}, {"mean", std::move(mean)}, {"n", std::move(n)}};
+}
+
 /// @brief One camera's picture as 8-bit grey JPEG, scaled to max_width.
 /// @return false when the picture is empty or cannot be encoded.
 bool encodeJpeg(const ManagedImage<uint16_t> &img, int max_width,
@@ -626,6 +647,27 @@ void CalibApp::dropImuView() {
   // Marks are only ever published with their recording. Outside mutex_, as
   // in publishView.
   BASALT_ASSERT(has_recording);
+}
+
+nlohmann::json CalibApp::anglePlots(const std::string &step) const {
+  std::shared_ptr<const CalibOverlay> view;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    view = view_[step == "imu" ? 1 : 0];
+  }
+  if (!view || view->angle_errors.empty()) return nullptr;
+  BASALT_ASSERT(view->angle_errors.size() == view->num_cams);
+  nlohmann::json cams = nlohmann::json::array();
+  for (const AngleErrorBins &b : view->angle_errors) {
+    cams.push_back(
+        {{"angle",
+          binsJson(b.angle_sum, b.angle_num, AngleErrorBins::ANGLE_FIRST_DEG)},
+         {"direction", binsJson(b.direction_sum, b.direction_num,
+                                AngleErrorBins::DIRECTION_FIRST_DEG)}});
+  }
+  return {{"ok", true},
+          {"bin_deg", AngleErrorBins::BIN_DEG},
+          {"cams", std::move(cams)}};
 }
 
 nlohmann::json CalibApp::frameMarks(const std::string &step, size_t frame,

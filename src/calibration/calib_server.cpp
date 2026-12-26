@@ -295,7 +295,8 @@ bool queryIndex(const httplib::Request &req, const char *name, size_t limit,
   return value < limit;
 }
 
-/// @brief Pictures and marks for the image view.
+/// @brief Pictures and marks for the image view, and the plots made from
+/// the marks.
 void addViewRoutes(httplib::Server &svr, CalibApp &app) {
   constexpr size_t MAX_FRAMES = 10000000;
   constexpr size_t MAX_CAMS = 16;
@@ -333,6 +334,18 @@ void addViewRoutes(httplib::Server &svr, CalibApp &app) {
       return sendError(res, "there are no marks to show", 404);
     }
     sendJson(res, marks);
+  });
+  svr.Get("/api/plots", [&app](const httplib::Request &req,
+                               httplib::Response &res) {
+    const std::string step = req.get_param_value("step");
+    if (step != "camera" && step != "imu") {
+      return sendError(res, "say which step");
+    }
+    const nlohmann::json plots = app.anglePlots(step);
+    if (plots.is_null()) {
+      return sendError(res, "there are no plots to show", 404);
+    }
+    sendJson(res, plots);
   });
 }
 

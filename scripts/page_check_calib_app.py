@@ -5,7 +5,7 @@ against an app that is already running:
 
     BASALT_CALIB_URL=URL dev/scratch/playwright_venv/bin/python scripts/page_check_calib_app.py \
         [--shots DIR] [--run all|camera|imu] [--sizes 1280x720,640x480] \
-        [--image-view [--frame-ms 100]] \
+        [--image-view [--frame-ms 100]] [--plots] \
         [--mockup MOCKUP.html --compare DIR]
 
 It fails, with exit 1, on a page error, a control outside its panel or the
@@ -18,6 +18,10 @@ per camera with the marks the server holds for the frame, drawn on their
 corners; the frame slider, its buttons and the View tick boxes must work; the
 legend must name only the marks the step can make; and no frame may take
 longer than --frame-ms, during the solve of each step as well.
+
+With --plots, tab 1 must draw "Error by angle" and "Error by direction" for
+each camera of a camera step run in this app, with every point inside the
+axes and the x axis inside 0 to 180 and -180 to 180 degrees.
 
 With --mockup, each view is also shown at 1280x720 beside the same view of the
 approved mockup, saved as one picture per view in --compare, and the order of
@@ -266,15 +270,73 @@ def show_frame(page: Page, frame: int) -> float:
     return float(page.evaluate('() => window.calibMarks()[0].ms'))
 
 
+# What a plot of tab 1 shows: its tab's name, the text under the x axis, and the axis ends it must stay inside.
+ANGLE_PLOTS = {'angle': ('Error by angle', 'angle from the centre, degrees', 0.0, 180.0),
+               'dir': ('Error by direction', 'direction around the centre, degrees (0 = down, 90 = right)', -180.0, 180.0)}
+# The drawn plot: series, points and the range of each axis. `plot` and `plotKind` are the page's own variables.
+PLOT_JS = """() => (!plot || !document.getElementById('plot-empty').hidden ? null : {
+  kind: plotKind.cam, series: plot.series.length - 1,
+  points: plot.data.slice(1).map((y) => y.filter((v) => v !== null).length),
+  lowest: Math.min(...plot.data.slice(1).flat().filter((v) => v !== null)),
+  highest: Math.max(...plot.data.slice(1).flat().filter((v) => v !== null)),
+  x: [plot.scales.x.min, plot.scales.x.max], y: [plot.scales.y.min, plot.scales.y.max],
+  first: plot.data[0][0], last: plot.data[0][plot.data[0].length - 1],
+  ends_drawn: [0, plot.data[0].length - 1].every((j) => plot.data.slice(1).some((y) => y[j] !== null)),
+  label: plot.axes[0].label })"""
+
+
+def check_angle_plots(page: Page, problems: list[str], shots: Path | None, size: str) -> dict:
+    """Checklist 15c: tab 1 draws "Error by angle" and "Error by direction" for
+    each camera, with every point inside the axes and no empty end on the x axis."""
+    view = state(page)['view']['camera']
+    if not view or not view['solved']:
+        problems.append('plots: the app holds no solved camera step; run one first (--run)')
+        return {}
+    go(page, 'cam')
+    cams = view['cams']
+    seen: dict = {}
+    for kind, (name, label, low, high) in ANGLE_PLOTS.items():
+        button = page.locator(f'#plottabs button[data-kind="{kind}"]')
+        if button.count() != 1 or button.inner_text() != name:
+            problems.append(f'plots: no plot tab named "{name}"')
+            continue
+        button.click()
+        drawn = None
+        deadline = time.monotonic() + 20
+        # NOTE: not page.wait_for_function, which the page's script rules refuse.
+        while time.monotonic() < deadline:
+            drawn = page.evaluate(PLOT_JS)
+            if drawn and drawn['kind'] == kind:
+                break
+            page.wait_for_timeout(20)
+        if not drawn or drawn['kind'] != kind:
+            problems.append(f'plots: "{name}" was not drawn')
+            continue
+        seen[kind] = drawn
+        if drawn['series'] != cams or min(drawn['points']) == 0:
+            problems.append(f'plots: "{name}" has {drawn["points"]} points for {cams} camera(s)')
+        if drawn['label'] != label:
+            problems.append(f'plots: "{name}" has the x axis text "{drawn["label"]}"')
+        shot(page, shots, f'{size}_plot_{kind}')
+        if not (low <= drawn['x'][0] <= drawn['first'] < drawn['last'] <= drawn['x'][1] <= high):
+            problems.append(f'plots: "{name}" has points from {drawn["first"]} to {drawn["last"]} on the x axis {drawn["x"]}')
+        if not drawn['ends_drawn']:
+            problems.append(f'plots: "{name}" has an end of its x axis with no point')
+        if not (drawn['y'][0] <= drawn['lowest'] and drawn['highest'] <= drawn['y'][1]) or drawn['lowest'] < 0:
+            problems.append(f'plots: "{name}" has points from {drawn["lowest"]} to {drawn["highest"]} px on the y axis {drawn["y"]}')
+    return seen
+
+
 def check_image_view(page: Page, problems: list[str], limit_ms: float, step: str) -> dict:
     """Checklist 15a and 15b: pictures with the server's marks on them, the
     frame controls, the View tick boxes, the legend, and the time one frame
     takes, on the tab of step ('camera' or 'imu')."""
     all_problems, problems = problems, []
-    go(page, 'imu' if step == 'imu' else 'cam')
+    # Asked before the tab is opened: a recording without IMU data has tab 2 switched off.
     view = state(page)['view'][step]
     if not view or not view['frames']:
         return {}
+    go(page, 'imu' if step == 'imu' else 'cam')
     last = view['frames'] - 1
     times = []
     for frame in sorted({0, last // 2, last}):
@@ -438,6 +500,8 @@ def main() -> int:
     ap.add_argument('--sizes', default='1280x720,640x480,1600x1000,4920x1920')
     ap.add_argument('--image-view', action='store_true',
                     help='check the pictures and marks of each tab whose step has run in this app')
+    ap.add_argument('--plots', action='store_true',
+                    help='check the plots "Error by angle" and "Error by direction" of a camera step run in this app')
     ap.add_argument('--frame-ms', type=float, default=100.0, help='longest time one frame may take, ms')
     ap.add_argument('--banner', help='text the Cameras tab banner must hold after --run')
     ap.add_argument('--banner-without', help='text the Cameras tab banner must not hold after --run')
@@ -457,6 +521,7 @@ def main() -> int:
     problems: list[str] = []
     result = None
     image_view: dict = {}
+    plots: dict = {}
     during_run: dict = {}
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel='chrome', headless=True)
@@ -488,6 +553,9 @@ def main() -> int:
                     shot(page, args.shots, f'{size}_image_view_{step}')
                 if not image_view:
                     problems.append('image view: the app holds no pictures; run a step first (--run)')
+            if args.plots and size == args.sizes.split(',')[0]:
+                plots = check_angle_plots(page, problems, args.shots, size)
+                check_layout(page, f'{size} plots', errors, problems)
             page.close()
         if args.mockup:
             compare_with_mockup(browser, args.url, args.mockup, args.compare, args.setup, problems)
@@ -495,6 +563,8 @@ def main() -> int:
     report: dict = {'problems': problems}
     if image_view:
         report['image_view'] = image_view
+    if plots:
+        report['plots'] = plots
     if during_run:
         report['image_view_during_solve'] = during_run
         for step, timed in during_run.items():

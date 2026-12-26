@@ -553,6 +553,7 @@ std::shared_ptr<const CalibOverlay> CamCalib::overlay() const {
   BASALT_ASSERT(calib_opt == nullptr || !calib_opt->calibInitialized() ||
                 calib_opt->calib->intrinsics.size() == out->num_cams);
   out->solved = calib_opt != nullptr && !reprojected_corners.empty();
+  if (out->solved) out->angle_errors.resize(out->num_cams);
   for (const int64_t t_ns : out->timestamps) {
     for (size_t cam_id = 0; cam_id < out->num_cams; cam_id++) {
       const TimeCamId tcid(t_ns, cam_id);
@@ -564,6 +565,16 @@ std::shared_ptr<const CalibOverlay> CamCalib::overlay() const {
           tcid, cc_it->second.corner_ids.size(), MIN_CORNERS,
           out->solved && calib_opt->hasPose(t_ns), holdout_frames_,
           rejection_);
+      if (state.has_pose && !state.held_out &&
+          proj_it != reprojected_corners.end()) {
+        const Eigen::Matrix4d T_c_w =
+            (calib_opt->getT_w_i(t_ns) * calib_opt->calib->T_i_c[cam_id])
+                .inverse()
+                .matrix();
+        addAngleErrors(cc_it->second, proj_it->second, state, T_c_w,
+                       april_grid.aprilgrid_corner_pos_3d,
+                       out->angle_errors[cam_id]);
+      }
       out->frames.emplace(
           tcid,
           makeFrameOverlay(

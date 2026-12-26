@@ -4,6 +4,19 @@ All notable changes to `basalt_ros2`. Format follows Added / Changed / Fixed, ne
 
 This file tracks shipped changes. Planning and review detail lives in `dev/notes/`.
 
+## 2026-12-26
+
+### Added
+
+- Calibration app, tab 1: the plots "Error by angle" and "Error by direction". They show each camera's mean reprojection error against the angle between a corner and the optical axis, and against the direction around the axis (0 degrees is down in the picture, 90 degrees is right), in 2 degree bins. They count the corners of `mean_px` in `run_status.json`: frames without a pose, held-out frames and corners left out by `--reject-px` are not counted. The errors are those of the saved calibration, so with more than one camera and "Hold out every Nth frame" on, their mean can differ a little from `mean_px`, which is worked out after the held-out fit has moved the camera-to-camera transform. A bin with fewer than 4 corners is not drawn, and the x axis shows only the part that has points. The plots are made from a step run in this app, so a result from an earlier session shows "No data yet" until the camera step is run again.
+- `GET /api/plots?step=camera`: bin centres, mean error and corner count of both plots as JSON, behind the token.
+- `AngleErrorBins` and `addAngleErrors` in `calibration_helper.h` and `CalibOverlay::angle_errors`; `CalibApp::anglePlots()`.
+- `scripts/page_check_calib_app.py --plots`: checks in Chrome that both plots are drawn for each camera with every point inside the axes.
+
+### Fixed
+
+- `scripts/page_check_calib_app.py --image-view` no longer times out on a recording without IMU data.
+
 ## 2026-12-25
 
 ### Added

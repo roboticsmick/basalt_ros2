@@ -135,6 +135,13 @@ class CalibApp {
   /// the run needs, when known) and available (MemAvailable now).
   nlohmann::json state() const;
 
+  /// @brief Data of the plots "Error by angle" and "Error by direction".
+  /// @param step "camera" or "imu".
+  /// @return per camera and plot the bin centres in degrees ("x"), the mean
+  /// error in px of each bin ("mean", null for an empty bin) and its corner
+  /// count ("n"); null when the step has no such plots or no solve.
+  nlohmann::json anglePlots(const std::string &step) const;
+
   /// @brief Marks of one picture of the image view.
   /// @param step "camera" or "imu".
   /// @param frame frame number, from 0.

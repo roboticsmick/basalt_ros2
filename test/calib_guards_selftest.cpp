@@ -329,6 +329,123 @@ bool frameOverlayMarks() {
   return check(ok, "frame_overlay_marks");
 }
 
+/// 15c: every corner lands in one bin of each plot, the bin centres stay
+/// inside the axes, and the two angles at the very end of an axis do not
+/// fall off it.
+bool angleErrorBins() {
+  using Bins = basalt::AngleErrorBins;
+  bool ok = Bins::ANGLE_BINS == 90 && Bins::DIRECTION_BINS == 180;
+  ok = ok && Bins::centreDeg(0, Bins::ANGLE_FIRST_DEG) == 1.0 &&
+       Bins::centreDeg(89, Bins::ANGLE_FIRST_DEG) == 179.0;
+  ok = ok && Bins::centreDeg(0, Bins::DIRECTION_FIRST_DEG) == -179.0 &&
+       Bins::centreDeg(90, Bins::DIRECTION_FIRST_DEG) == 1.0 &&
+       Bins::centreDeg(179, Bins::DIRECTION_FIRST_DEG) == 179.0;
+  ok = ok && Bins::binOf(0.0, 0.0, 90) == 0 && Bins::binOf(1.99, 0.0, 90) == 0 &&
+       Bins::binOf(2.0, 0.0, 90) == 1 && Bins::binOf(180.0, 0.0, 90) == 89 &&
+       Bins::binOf(-180.0, -180.0, 180) == 0 &&
+       Bins::binOf(180.0, -180.0, 180) == 179;
+
+  Bins b;
+  // On the axis: angle 0. Direction atan2(0, 0) is 0, the first bin above 0.
+  b.add(Eigen::Vector3d(0.0, 0.0, 1.0), 1.0);
+  // 45 degrees off the axis towards +x: direction 90.
+  b.add(Eigen::Vector3d(1.0, 0.0, 1.0), 3.0);
+  b.add(Eigen::Vector3d(2.0, 0.0, 2.0), 5.0);
+  // 45 degrees off the axis towards +y: direction 0.
+  b.add(Eigen::Vector3d(0.0, 1.0, 1.0), 7.0);
+  // Straight behind the camera, angle exactly 180; and towards -y, direction
+  // exactly 180. Both are the last bin, not one past it.
+  b.add(Eigen::Vector3d(0.0, 0.0, -1.0), 11.0);
+  b.add(Eigen::Vector3d(0.0, -1.0, 1.0), 13.0);
+  // Just on the -x side of -y: direction just above -180, the first bin.
+  b.add(Eigen::Vector3d(-1e-9, -1.0, 1.0), 17.0);
+  // Exactly -180, the lower end of the axis: x is minus zero.
+  b.add(Eigen::Vector3d(-0.0, -1.0, 1.0), 19.0);
+
+  uint32_t angle_total = 0;
+  uint32_t direction_total = 0;
+  for (const uint32_t n : b.angle_num) angle_total += n;
+  for (const uint32_t n : b.direction_num) direction_total += n;
+  ok = ok && angle_total == 8 && direction_total == 8;
+  ok = ok && b.angle_num[0] == 1 && b.angle_sum[0] == 1.0;
+  ok = ok && b.angle_num[22] == 6 &&
+       b.angle_sum[22] == 3.0 + 5.0 + 7.0 + 13.0 + 17.0 + 19.0;
+  ok = ok && b.angle_num[89] == 1 && b.angle_sum[89] == 11.0;
+  ok = ok && b.direction_num[135] == 2 && b.direction_sum[135] == 8.0;
+  ok = ok && b.direction_num[90] == 3 && b.direction_sum[90] == 1.0 + 7.0 + 11.0;
+  ok = ok && b.direction_num[179] == 1 && b.direction_sum[179] == 13.0;
+  ok = ok && b.direction_num[0] == 2 && b.direction_sum[0] == 17.0 + 19.0;
+  return check(ok, "angle_error_bins");
+}
+
+/// 15c, H-G7i5: only corners the solve used are counted: not a frame without
+/// a pose, not a held-out frame, not a rejected or unprojected corner.
+bool angleErrorsOfAFrame() {
+  basalt::CalibCornerData detected;
+  detected.corner_ids = {0, 1, 2, 3};
+  basalt::ProjectedCornerData projected;
+  Eigen::aligned_vector<Eigen::Vector4d> grid;
+  for (int i = 0; i < 4; i++) {
+    detected.corners.emplace_back(100.0 + i, 50.0);
+    // Errors of 1, 2, 4 and 8 px, so every sum names its corners.
+    projected.corners_proj.emplace_back(100.0 + i, 50.0 + (1 << i));
+    projected.corners_proj_success.push_back(i != 3);
+    grid.emplace_back(0.0, 0.0, 0.0, 1.0);
+  }
+  // The pose puts the grid 1 m in front of the camera, on its axis.
+  Eigen::Matrix4d T_c_w = Eigen::Matrix4d::Identity();
+  T_c_w(2, 3) = 1.0;
+  const auto total = [&](const basalt::FrameOverlayState& state, double& sum) {
+    basalt::AngleErrorBins bins;
+    basalt::addAngleErrors(detected, projected, state, T_c_w, grid, bins);
+    uint32_t n = 0;
+    sum = 0;
+    for (size_t i = 0; i < bins.angle_num.size(); i++) {
+      n += bins.angle_num[i];
+      sum += bins.angle_sum[i];
+    }
+    // On the axis, so everything is in the first angle bin.
+    return n == bins.angle_num[0] ? n : 999u;
+  };
+  double sum = 0;
+  basalt::FrameOverlayState state;
+  bool ok = total(state, sum) == 0;  // no pose
+  state.has_pose = true;
+  ok = ok && total(state, sum) == 3 && sum == 7.0;  // corner 3 did not project
+  state.rejected = {1};
+  ok = ok && total(state, sum) == 2 && sum == 5.0;
+  state.held_out = true;
+  ok = ok && total(state, sum) == 0;
+  state.held_out = false;
+  state.rejected.clear();
+  detected.corner_ids[0] = 9;  // a corner number the grid does not have
+  ok = ok && total(state, sum) == 2 && sum == 6.0;
+  // A solved position that is not a number is left out, not counted.
+  projected.corners_proj[1][0] = std::nan("");
+  ok = ok && total(state, sum) == 1 && sum == 4.0;
+
+  // The pose is applied as world to camera: a quarter turn about the axis
+  // takes a corner 1 m along world x to camera y, 45 degrees off the axis
+  // at direction 0. Applied the other way round it lands at direction 180.
+  Eigen::Matrix4d turn = Eigen::Matrix4d::Identity();
+  turn.block<3, 3>(0, 0) =
+      Eigen::AngleAxisd(M_PI / 2, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  turn(2, 3) = 1.0;
+  basalt::CalibCornerData one;
+  one.corner_ids = {0};
+  one.corners.emplace_back(10.0, 10.0);
+  basalt::ProjectedCornerData one_proj;
+  one_proj.corners_proj.emplace_back(13.0, 14.0);  // 5 px off
+  one_proj.corners_proj_success.push_back(true);
+  Eigen::aligned_vector<Eigen::Vector4d> one_grid;
+  one_grid.emplace_back(1.0, 0.0, 0.0, 1.0);
+  basalt::AngleErrorBins turned;
+  basalt::addAngleErrors(one, one_proj, state, turn, one_grid, turned);
+  ok = ok && turned.angle_num[22] == 1 && turned.angle_sum[22] == 5.0 &&
+       turned.direction_num[90] == 1;
+  return check(ok, "angle_errors_of_a_frame");
+}
+
 /// H-G1: the relative cost test fires only on a small, non-negative drop.
 bool costDropDecision() {
   using PO = basalt::PosesOptimization;
@@ -2112,6 +2229,8 @@ int main() {
   if (!rejectedCornerLookupIsChecked()) return 1;
   if (!frameOverlayStateCase()) return 1;
   if (!frameOverlayMarks()) return 1;
+  if (!angleErrorBins()) return 1;
+  if (!angleErrorsOfAFrame()) return 1;
   if (!costDropDecision()) return 1;
   if (!fixedIntrinsicsStayFixed()) return 1;
   if (!fourTermSolveFindsFourTerms()) return 1;

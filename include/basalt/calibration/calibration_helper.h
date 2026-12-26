@@ -45,6 +45,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <ctime>
 #include <deque>
@@ -614,6 +615,109 @@ inline double frameOverlayMeanPx(const FrameOverlay& frame) {
   return n > 0 ? sum / static_cast<double>(n) : -1.0;
 }
 
+/// @brief Reprojection error of one camera gathered by where each corner
+/// lies off the optical axis, for the plots "Error by angle" and "Error by
+/// direction". Bins are BIN_DEG wide and hold the sum and count of errors.
+struct AngleErrorBins {
+  static constexpr int BIN_DEG = 2;  //!< bin width, degrees
+  static constexpr size_t ANGLE_BINS = 180 / BIN_DEG;  //!< 0 to 180 degrees
+  /// Bins of the direction axis, -180 to 180 degrees.
+  static constexpr size_t DIRECTION_BINS = 360 / BIN_DEG;
+  static constexpr double ANGLE_FIRST_DEG = 0.0;  //!< lower edge of bin 0
+  static constexpr double DIRECTION_FIRST_DEG = -180.0;  //!< lower edge of bin 0
+
+  std::array<double, ANGLE_BINS> angle_sum{};         //!< px
+  std::array<uint32_t, ANGLE_BINS> angle_num{};       //!< corners
+  std::array<double, DIRECTION_BINS> direction_sum{};    //!< px
+  std::array<uint32_t, DIRECTION_BINS> direction_num{};  //!< corners
+
+  /// @brief Bin of a value on an axis that starts at first_deg.
+  /// @param deg the value, degrees, from first_deg up to and including the
+  /// end of the last bin.
+  /// @param first_deg lower edge of bin 0, degrees.
+  /// @param num_bins bins on the axis.
+  /// @return the bin, from 0 to num_bins - 1.
+  // WHY: atan2 returns exactly pi for a point straight behind the camera or
+  // on the negative y axis, which is one past the last bin.
+  static size_t binOf(double deg, double first_deg, size_t num_bins) {
+    BASALT_ASSERT(num_bins > 0);
+    BASALT_ASSERT(std::isfinite(deg) && deg >= first_deg);
+    const size_t bin = static_cast<size_t>((deg - first_deg) / BIN_DEG);
+    return std::min(bin, num_bins - 1);
+  }
+
+  /// @brief Count one corner.
+  /// @param p_cam the grid corner in the camera frame, z along the optical
+  /// axis.
+  /// @param error_px distance between the detected and the solved corner,
+  /// at least 0.
+  void add(const Eigen::Vector3d& p_cam, double error_px) {
+    BASALT_ASSERT(p_cam.allFinite());
+    BASALT_ASSERT(std::isfinite(error_px) && error_px >= 0);
+    constexpr double RAD_TO_DEG = 180.0 / M_PI;
+    // Angle between the corner and the optical axis, 0 to 180.
+    const double angle_deg =
+        std::atan2(std::hypot(p_cam[0], p_cam[1]), p_cam[2]) * RAD_TO_DEG;
+    // Direction around the axis, -180 to 180. 0 is along the camera's y
+    // axis (down in the picture) and 90 along its x axis (right), as the
+    // camera models' own angle output gives it.
+    const double direction_deg = std::atan2(p_cam[0], p_cam[1]) * RAD_TO_DEG;
+    const size_t a = binOf(angle_deg, ANGLE_FIRST_DEG, ANGLE_BINS);
+    const size_t d = binOf(direction_deg, DIRECTION_FIRST_DEG, DIRECTION_BINS);
+    angle_sum[a] += error_px;
+    angle_num[a]++;
+    direction_sum[d] += error_px;
+    direction_num[d]++;
+  }
+
+  /// @brief Middle of a bin.
+  /// @param bin the bin, from 0 to DIRECTION_BINS - 1.
+  /// @param first_deg lower edge of bin 0: ANGLE_FIRST_DEG or
+  /// DIRECTION_FIRST_DEG.
+  /// @return degrees, inside the axis that starts at first_deg.
+  static double centreDeg(size_t bin, double first_deg) {
+    BASALT_ASSERT(bin < DIRECTION_BINS);
+    return first_deg + BIN_DEG * (static_cast<double>(bin) + 0.5);
+  }
+};
+
+/// @brief Add one frame's corners to a camera's error by angle and direction.
+/// @param cc detected corners of the frame.
+/// @param rc the grid corners at the solved pose, by corner id.
+/// @param state how the frame took part in the solve.
+/// @param T_c_w solved pose of the frame, world to camera; not read for a
+/// frame without a pose.
+/// @param grid_points grid corners in the world frame, by corner id.
+/// @param[in,out] bins the camera's bins.
+// WHY: the corners counted are those of the status file's mean error: the
+// frame has a pose (without one the solver answers with an identity pose and
+// the error means nothing), is not held out, and the corner was not left out
+// by --reject-px. A corner whose solved position is not a number is left
+// out too: it comes from the solve, so it must not stop the program.
+inline void addAngleErrors(
+    const CalibCornerData& cc, const ProjectedCornerData& rc,
+    const FrameOverlayState& state, const Eigen::Matrix4d& T_c_w,
+    const Eigen::aligned_vector<Eigen::Vector4d>& grid_points,
+    AngleErrorBins& bins) {
+  BASALT_ASSERT(cc.corners.size() == cc.corner_ids.size());
+  BASALT_ASSERT(rc.corners_proj.size() == rc.corners_proj_success.size());
+  if (!state.has_pose || state.held_out) return;
+  for (size_t k = 0; k < cc.corner_ids.size(); k++) {
+    const size_t id = static_cast<size_t>(cc.corner_ids[k]);
+    if (id >= rc.corners_proj.size() || id >= grid_points.size() ||
+        !rc.corners_proj_success[id]) {
+      continue;
+    }
+    if (std::binary_search(state.rejected.begin(), state.rejected.end(), k)) {
+      continue;
+    }
+    const Eigen::Vector4d p_cam = T_c_w * grid_points[id];
+    const double error_px = (cc.corners[k] - rc.corners_proj[id]).norm();
+    if (!p_cam.allFinite() || !std::isfinite(error_px)) continue;
+    bins.add(p_cam.head<3>(), error_px);
+  }
+}
+
 /// @brief Everything an image view draws for one calibration step. Built by
 /// the thread that owns the calibrator and never changed afterwards, so any
 /// thread may read it.
@@ -622,6 +726,9 @@ struct CalibOverlay {
   size_t num_cams = 0;
   bool solved = false;  //!< a calibration exists, so frames may have solved marks
   std::unordered_map<TimeCamId, FrameOverlay> frames;
+  /// Error by angle and by direction, one entry per camera, over the corners
+  /// the solve used. Empty when the step has no solve or no such plots.
+  std::vector<AngleErrorBins> angle_errors;
 
   /// @brief Marks of one frame and camera.
   /// @return an empty set when the frame has none.

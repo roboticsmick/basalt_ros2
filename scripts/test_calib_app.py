@@ -21,7 +21,7 @@ import pytest
 
 from test_mono_euroc_calibrate import (BAG_TOPICS, BINARY, IMU_BINARY, IMU_IN_CAMERA, _aprilgrid, _board_texture, _camera_stage,
                                        _corner_pixels, _mono_dataset, _motion_pose, _outlier_frames, _render,
-                                       _render_set, _run, _run_bag, _shuffled_frames, _true_corners, _write_bag,
+                                       _render_set, _run, _run_bag, _shuffled_frames, _stereo_dataset, _true_corners, _write_bag,
                                        _write_motion_bag)
 
 START_WAIT_S = 30.0
@@ -245,6 +245,116 @@ def test_image_view_marks_held_out_and_rejected_corners(tmp_path: Path, app_fram
         assert [i for i, m in enumerate(marks) if m['held_out']] == [3, 7, 11]
         assert len(marks[12]['rejected']) > 0 and not marks[12]['dropped']
         assert marks[13]['dropped']
+    finally:
+        _stop(app)
+
+
+def _check_angle_plots(plots: dict, train: dict, cams: int = 1) -> None:
+    """Both plots hold exactly the corners of the result's mean, summed over the cameras, inside their axes."""
+    assert plots['ok'] and plots['bin_deg'] == 2 and len(plots['cams']) == cams, plots
+    for key, low, high in (('angle', 0.0, 180.0), ('direction', -180.0, 180.0)):
+        corners, total = 0, 0.0
+        for cam in plots['cams']:
+            bins = cam[key]
+            assert len(bins['x']) == len(bins['mean']) == len(bins['n']) == round((high - low) / 2)
+            assert bins['x'][0] == low + 1 and bins['x'][-1] == high - 1 and bins['x'] == sorted(bins['x'])
+            assert all((m is None) == (n == 0) for m, n in zip(bins['mean'], bins['n'], strict=True))
+            assert all(m is None or m >= 0 for m in bins['mean'])
+            assert sum(bins['n']) > 0, key
+            corners += sum(bins['n'])
+            total += sum(m * n for m, n in zip(bins['mean'], bins['n'], strict=True) if n)
+        assert corners == train['corners'], key
+        assert total / corners == pytest.approx(train['mean_px'], abs=1e-5), key
+
+
+def _bins_of_the_marks(app: App, frames: int, calibration: Path, cam: int = 0) -> dict[str, list[int]]:
+    """Corner counts of a camera's plots, worked out again from its solved marks and its saved pinhole lens."""
+    fx, fy, cx, cy = (json.loads(calibration.read_text())['value0']['intrinsics'][cam]['intrinsics'][k]
+                      for k in ('fx', 'fy', 'cx', 'cy'))
+    counts = {'angle': [0] * 90, 'direction': [0] * 180}
+    for i in range(frames):
+        marks = app.request('GET', f'/api/overlay?step=camera&i={i}&cam={cam}')[1]
+        solved = dict(zip(marks['solved_ids'], marks['solved_points'], strict=True))
+        for corner_id in marks['ids']:
+            if corner_id not in solved:
+                continue
+            x, y = (solved[corner_id][0] - cx) / fx, (solved[corner_id][1] - cy) / fy
+            counts['angle'][min(89, int(np.degrees(np.arctan2(np.hypot(x, y), 1.0)) / 2))] += 1
+            counts['direction'][min(179, int((np.degrees(np.arctan2(x, y)) + 180) / 2))] += 1
+    return counts
+
+
+def test_error_by_angle_and_direction_plots_hold_the_corners_of_the_result(app: App) -> None:
+    """Checklist 15c: no plots before a run; after it they are the status file's corners by angle."""
+    assert app.request('GET', '/api/plots?step=camera')[0] == 404
+    assert app.request('GET', '/api/plots?step=camera', token=False)[0] == 403
+    for path in ('/api/plots', '/api/plots?step=other'):
+        assert app.request('GET', path)[0] == 400, path
+    assert app.request('POST', '/api/config', {'grid_confirmed': True})[1]['ok']
+    assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+    state = app.wait_idle()
+    assert state['progress']['camera_state'] == 'saved', state['progress']
+    status, plots = app.request('GET', '/api/plots?step=camera')
+    assert status == 200, plots
+    train = json.loads((Path(state['config']['result_path']) / 'run_status.json').read_text())['train']
+    _check_angle_plots(plots, train)
+    assert app.request('GET', '/api/plots?step=imu')[0] == 404
+    # Each corner is in the bin of where the solve puts it in the picture. The marks are rounded to 0.01 px, so
+    # a corner on a bin edge may fall either side; a wrong pose or camera moves nearly all of them.
+    again = _bins_of_the_marks(app, state['view']['camera']['frames'], Path(state['config']['result_path']) / 'calibration.json')
+    for key in ('angle', 'direction'):
+        moved = sum(abs(a - b) for a, b in zip(again[key], plots['cams'][0][key]['n'], strict=True))
+        assert sum(again[key]) == train['corners'] and moved <= 0.02 * train['corners'], (key, moved)
+
+
+def test_error_by_angle_plots_of_two_cameras_use_each_camera_s_own_pose(tmp_path: Path, app_frames) -> None:
+    """Checklist 15c: with two cameras each has its own bins, at its own place on the rig."""
+    args = ['--dataset-path', str(_stereo_dataset(tmp_path, app_frames)), '--dataset-type', 'euroc',
+            '--aprilgrid', str(_aprilgrid(tmp_path)), '--result-path', str(tmp_path / 'result'),
+            '--cam-types', 'pinhole', 'pinhole']
+    log = tmp_path / 'app.log'
+    proc = _start_app(args, log)
+    app = App(proc, *_address(proc, log), log)
+    try:
+        assert app.request('POST', '/api/config', {'grid_confirmed': True})[1]['ok']
+        assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+        state = app.wait_idle()
+        assert state['view']['camera'] == {'frames': len(app_frames), 'cams': 2, 'solved': True}, state['progress']
+        result = Path(state['config']['result_path'])
+        plots = app.request('GET', '/api/plots?step=camera')[1]
+        _check_angle_plots(plots, json.loads((result / 'run_status.json').read_text())['train'], cams=2)
+        for cam in (0, 1):
+            again = _bins_of_the_marks(app, len(app_frames), result / 'calibration.json', cam)
+            for key in ('angle', 'direction'):
+                moved = sum(abs(a - b) for a, b in zip(again[key], plots['cams'][cam][key]['n'], strict=True))
+                assert moved <= 0.02 * sum(again[key]), (cam, key, moved)
+        # The cameras sit apart, so they do not see the grid at the same angles.
+        assert plots['cams'][0]['angle']['n'] != plots['cams'][1]['angle']['n']
+    finally:
+        _stop(app)
+
+
+def test_error_by_angle_plots_leave_out_what_the_solve_left_out(tmp_path: Path, app_frames) -> None:
+    """Checklist 15c: held-out frames, rejected corners and a dropped frame are not counted."""
+    few, many = _outlier_frames()
+    images = [f[0] for f in app_frames] + [few, many]
+    args = ['--dataset-path', str(_mono_dataset(tmp_path, images)), '--dataset-type', 'euroc',
+            '--aprilgrid', str(_aprilgrid(tmp_path)), '--result-path', str(tmp_path / 'result'), '--cam-types', 'pinhole']
+    log = tmp_path / 'app.log'
+    proc = _start_app(args, log)
+    app = App(proc, *_address(proc, log), log)
+    try:
+        assert app.request('POST', '/api/config', {'grid_confirmed': True, 'holdout_every': 4, 'reject_px': 2.0})[1]['ok']
+        assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+        state = app.wait_idle()
+        status = json.loads((Path(state['config']['result_path']) / 'run_status.json').read_text())
+        marks = [app.request('GET', f'/api/overlay?step=camera&i={i}&cam=0')[1] for i in range(len(images))]
+        # Each rule has something to leave out, or the test proves nothing.
+        assert any(m['held_out'] and m['has_pose'] for m in marks)
+        assert any(m['rejected'] and m['has_pose'] and not m['held_out'] for m in marks)
+        assert any(not m['has_pose'] and m['corners'] for m in marks)
+        assert status['holdout']['corners'] > 0
+        _check_angle_plots(app.request('GET', '/api/plots?step=camera')[1], status['train'])
     finally:
         _stop(app)
 
