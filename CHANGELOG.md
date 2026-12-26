@@ -4,6 +4,17 @@ All notable changes to `basalt_ros2`. Format follows Added / Changed / Fixed, ne
 
 This file tracks shipped changes. Planning and review detail lives in `dev/notes/`.
 
+## 2026-12-27
+
+### Added
+
+- Calibration app, image view: zoom. Scroll over a picture to zoom about the pointer (up to x40), drag to move it, double click for the whole picture. Each camera zooms on its own and keeps its zoom from frame to frame; the caption gives the zoom. Marks stay at most 6 px on the screen, and past two screen pixels to one of the picture the pixels are drawn as squares. Pictures wider than 1600 px are sent scaled to 1600 px, so their zoom shows that scaled picture.
+
+### Fixed
+
+- Calibration app, image view key: the "first guess" mark had no entry in the key, and it was a small ring that differed from a used corner only by size and colour; it is now a filled dot with its own entry. The key drew "solved" larger than the picture does. The key now names only the marks whose View tick boxes are on.
+- Calibration app, image view: marks were drawn half a pixel of the recording up and left of their corners, since a corner at (0, 0) is the middle of the first pixel. It is under one screen pixel on a whole picture and shows once zoomed in.
+
 ## 2026-12-26
 
 ### Added

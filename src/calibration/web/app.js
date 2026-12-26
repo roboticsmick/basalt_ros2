@@ -595,7 +595,13 @@ function renderSingle(step) {
 const MARK_COLOUR = { used: '#0CFFE1', held: '#ffb000', rej: '#ff6b6b', nopose: '#ffd93d',
   solve: '#ffffff', detector: '#ff0083', init: '#785ef0' };
 const LEGEND = [['used', 'used'], ['solve', 'solved'], ['held', 'held out'], ['rej', 'rejected'],
-  ['detector', 'refused by the detector'], ['nopose', 'no pose']];
+  ['detector', 'refused by the detector'], ['nopose', 'no pose'], ['init', 'first guess']];
+// The View tick box that draws each kind of mark.
+const MARK_BOX = { used: 'corners', held: 'corners', nopose: 'corners', rej: 'rejected', detector: 'rejected',
+  solve: 'solve', init: 'init' };
+// Size of a mark against the size of a corner's mark.
+const MARK_SIZE = { solve: 0.6, init: 0.6 };
+const MAX_ZOOM = 40;
 const SHOW_IDS = { corners: 'v-corners', solve: 'v-solve', rejected: 'v-rejected', init: 'v-init', ids: 'v-ids' };
 
 let imagesKey = '';
@@ -603,7 +609,7 @@ let viewFrame = 0;       // frame number shown
 let viewLoading = false; // a frame is being fetched
 let viewWanted = null;   // frame asked for while another was loading
 let viewShownId = -1;    // S.view.id the pictures belong to
-let viewCams = [];       // per camera: { canvas, info, picture, marks, fullW, fullH, shown }
+let viewCams = [];       // per camera: { canvas, info, picture, marks, fullW, fullH, shown, zoom, cx, cy }
 let viewLastMs = 0;      // time the last frame took from the request to the drawing
 
 /** Draw one mark of size s at (x, y). */
@@ -616,7 +622,7 @@ function drawMark(g, kind, x, y, s) {
   else if (kind === 'rej') { g.moveTo(x - s, y - s); g.lineTo(x + s, y + s); g.moveTo(x + s, y - s); g.lineTo(x - s, y + s); }
   else if (kind === 'detector') { g.moveTo(x, y - s); g.lineTo(x + s, y); g.lineTo(x, y + s); g.lineTo(x - s, y); g.closePath(); }
   else if (kind === 'solve') { g.moveTo(x - s, y); g.lineTo(x + s, y); g.moveTo(x, y - s); g.lineTo(x, y + s); }
-  else g.arc(x, y, s * 0.6, 0, 7);
+  else { g.arc(x, y, s, 0, 7); g.fillStyle = MARK_COLOUR[kind]; g.fill(); }
   g.stroke();
 }
 
@@ -630,14 +636,15 @@ function renderLegend() {
       const c = el('canvas', { width: 24, height: 24 });
       const g = c.getContext('2d');
       g.lineWidth = 3;
-      drawMark(g, kind, 12, 12, 8);
+      drawMark(g, kind, 12, 12, 8 * (MARK_SIZE[kind] || 1));
       const entry = el('span', {}, c, name);
       entry.dataset.kind = kind;
       $('legend').append(entry);
     }
   }
   for (const entry of $('legend').children) {
-    entry.hidden = viewStep() === 'imu' && CAMERA_ONLY_MARKS.includes(entry.dataset.kind);
+    const kind = entry.dataset.kind;
+    entry.hidden = !$(SHOW_IDS[MARK_BOX[kind]]).checked || (viewStep() === 'imu' && CAMERA_ONLY_MARKS.includes(kind));
   }
 }
 
@@ -675,6 +682,70 @@ function captionOf(m, info) {
   return text;
 }
 
+/**
+ * Where a camera's picture sits in its canvas of W by H px: the screen
+ * place of its top left edge and the screen px to one px of the recording.
+ * cam.zoom is 1 for the whole picture; cam.cx, cam.cy is the point of the
+ * picture, in px of the recording, held at the middle of the canvas; it
+ * is brought back inside the picture here.
+ */
+function placeCam(cam, W, H) {
+  const fit = Math.min(W / cam.fullW, H / cam.fullH);
+  const scale = fit * cam.zoom;
+  cam.cx = Math.max(0, Math.min(cam.fullW, cam.cx));
+  cam.cy = Math.max(0, Math.min(cam.fullH, cam.cy));
+  if (cam.zoom === 1) { cam.cx = cam.fullW / 2; cam.cy = cam.fullH / 2; }
+  return { x0: W / 2 - cam.cx * scale, y0: H / 2 - cam.cy * scale, scale };
+}
+
+/** Zoom a camera's picture by factor, keeping the point under (px, py) of its canvas in place. */
+function zoomCam(cam, factor, px, py) {
+  if (!cam.picture) return;
+  const W = cam.canvas.clientWidth, H = cam.canvas.clientHeight;
+  const was = placeCam(cam, W, H);
+  const ix = (px - was.x0) / was.scale, iy = (py - was.y0) / was.scale;
+  cam.zoom = Math.max(1, Math.min(MAX_ZOOM, cam.zoom * factor));
+  const scale = Math.min(W / cam.fullW, H / cam.fullH) * cam.zoom;
+  cam.cx = ix - (px - W / 2) / scale;
+  cam.cy = iy - (py - H / 2) / scale;
+  drawCam(cam);
+}
+
+/** Scroll to zoom, drag to move, double click for the whole picture. */
+function addZoom(cam) {
+  const cv = cam.canvas;
+  cv.title = 'Scroll to zoom, drag to move, double click for the whole picture';
+  // WHY: offsetX is rounded to a whole px; the half px lost at each step
+  // moves the point under the pointer as the zoom grows.
+  const at = (e) => { const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  cv.addEventListener('wheel', (e) => {
+    // A sideways scroll, and a scroll out of a whole picture, go to the page.
+    if (!e.deltaY || (cam.zoom === 1 && e.deltaY > 0)) return;
+    e.preventDefault();
+    // One notch of a wheel (100) is x1.25; a trackpad sends many small steps.
+    zoomCam(cam, 1.25 ** (-Math.max(-100, Math.min(100, e.deltaY)) / 100), ...at(e));
+    // WHY: not passive, or preventDefault is ignored and the page scrolls too.
+  }, { passive: false });
+  let last = null;  // where the pointer was at the last move of a drag
+  cv.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || cam.zoom === 1) return;
+    cv.setPointerCapture(e.pointerId);
+    last = at(e);
+  });
+  cv.addEventListener('pointermove', (e) => {
+    if (!last || !cam.picture || !cv.hasPointerCapture(e.pointerId)) return;
+    const { scale } = placeCam(cam, cv.clientWidth, cv.clientHeight);
+    const now = at(e);
+    cam.cx -= (now[0] - last[0]) / scale;
+    cam.cy -= (now[1] - last[1]) / scale;
+    last = now;
+    drawCam(cam);
+  });
+  cv.addEventListener('pointerup', () => { last = null; });
+  cv.addEventListener('pointercancel', () => { last = null; });
+  cv.addEventListener('dblclick', () => { cam.zoom = 1; drawCam(cam); });
+}
+
 function drawCam(cam) {
   const cv = cam.canvas;
   const dpr = window.devicePixelRatio || 1;
@@ -686,10 +757,12 @@ function drawCam(cam) {
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, W, H);
   cam.drawn = [];
-  cam.info.textContent = captionOf(cam.marks, viewInfo());
+  cam.info.textContent = captionOf(cam.marks, viewInfo()) + (cam.zoom > 1 ? `, zoom x${fmt(cam.zoom, 1)}` : '');
+  cv.style.cursor = cam.zoom > 1 ? 'grab' : '';
   if (!cam.picture) return;
-  const ar = cam.fullW / cam.fullH;
-  const w = Math.min(W, H * ar), h = w / ar, x0 = (W - w) / 2, y0 = (H - h) / 2;
+  const { x0, y0, scale } = placeCam(cam, W, H);
+  const w = cam.fullW * scale, h = cam.fullH * scale;
+  g.imageSmoothingEnabled = scale * dpr * cam.fullW / cam.picture.width < 2;
   g.drawImage(cam.picture, x0, y0, w, h);
   // Solved and first-guess points of corners out of view fall outside the
   // picture; they are not drawn over the panel.
@@ -697,15 +770,15 @@ function drawCam(cam) {
   g.beginPath();
   g.rect(x0, y0, w, h);
   g.clip();
-  const scale = w / cam.fullW;
   const s = Math.max(3, Math.min(6, w / 130));
   const show = {};
   for (const [k, id] of Object.entries(SHOW_IDS)) show[k] = $(id).checked;
   g.lineWidth = 1.5;
   g.font = '600 11px sans-serif';
   for (const m of marksOf(cam.marks, show)) {
-    const x = x0 + m.x * scale, y = y0 + m.y * scale;
-    drawMark(g, m.kind, x, y, m.kind === 'solve' ? s * 0.6 : s);
+    // WHY: a corner at (0, 0) is the middle of the first pixel, not its edge.
+    const x = x0 + (m.x + 0.5) * scale, y = y0 + (m.y + 0.5) * scale;
+    drawMark(g, m.kind, x, y, s * (MARK_SIZE[m.kind] || 1));
     if (show.ids && m.id !== undefined && m.kind !== 'solve') { g.fillStyle = '#fff'; g.fillText(m.id, x + s + 1, y - s); }
     cam.drawn.push({ kind: m.kind, x: m.x, y: m.y, px: x, py: y });
   }
@@ -713,7 +786,7 @@ function drawCam(cam) {
 }
 
 /** For the page check: what each camera's picture shows now. */
-window.calibMarks = () => viewCams.map((c) => ({ frame: c.shown, loaded: !!c.picture, ms: viewLastMs, fullW: c.fullW, fullH: c.fullH, caption: c.info.textContent, marks: c.drawn || [] }));
+window.calibMarks = () => viewCams.map((c) => ({ frame: c.shown, loaded: !!c.picture, ms: viewLastMs, fullW: c.fullW, fullH: c.fullH, zoom: c.zoom, cx: c.cx, cy: c.cy, caption: c.info.textContent, marks: c.drawn || [] }));
 
 async function fetchPicture(i, cam) {
   const r = await fetch(`/api/frame?i=${i}&cam=${cam}`, { headers: { 'X-Calib-Token': TOKEN } });
@@ -788,7 +861,8 @@ function renderImages() {
       if (info) {
         const canvas = el('canvas', {});
         pic.append(canvas);
-        viewCams.push({ canvas, info: cap, picture: null, marks: null, fullW: 0, fullH: 0, drawn: [], shown: -1 });
+        viewCams.push({ canvas, info: cap, picture: null, marks: null, fullW: 0, fullH: 0, drawn: [], shown: -1, zoom: 1, cx: 0, cy: 0 });
+        addZoom(viewCams[viewCams.length - 1]);
       } else pic.append(el('div', { class: 'empty' }, why));
       slots.push(el('div', { class: 'panel cam' }, el('div', { class: 'cap' }, el('b', {}, title), cap), pic));
     }
@@ -1161,7 +1235,7 @@ for (const b of document.querySelectorAll('[data-tab]')) b.addEventListener('cli
 $('frame').addEventListener('input', () => setFrame(Number($('frame').value)));
 $('b-prev').onclick = () => setFrame(viewFrame - 1);
 $('b-next').onclick = () => setFrame(viewFrame + 1);
-for (const id of Object.values(SHOW_IDS)) $(id).addEventListener('change', () => viewCams.forEach(drawCam));
+for (const id of Object.values(SHOW_IDS)) $(id).addEventListener('change', () => { renderLegend(); viewCams.forEach(drawCam); });
 new ResizeObserver(() => viewCams.forEach(drawCam)).observe($('images'));
 $('b-log').onclick = () => { $('log').hidden = !$('log').hidden; $('b-log').textContent = $('log').hidden ? 'Show log' : 'Hide log'; if (!$('log').hidden) addLog([]); };
 

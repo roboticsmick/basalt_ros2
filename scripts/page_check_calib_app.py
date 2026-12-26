@@ -438,7 +438,8 @@ async ([frame, step]) => {
       if (Math.abs(k.x - m.corners[i][0]) > 0.01 || Math.abs(k.y - m.corners[i][1]) > 0.01) bad.push(at + `corner ${i} is not the server's`);
     });
     for (const k of s.marks) {
-      if (Math.abs(k.px - (x0 + k.x * scale)) > 1 || Math.abs(k.py - (y0 + k.y * scale)) > 1) { bad.push(at + 'a mark is drawn off its place'); break; }
+      // A corner at (0, 0) is the middle of the first pixel.
+      if (Math.abs(k.px - (x0 + (k.x + 0.5) * scale)) > 0.6 || Math.abs(k.py - (y0 + (k.y + 0.5) * scale)) > 0.6) { bad.push(at + 'a mark is drawn off its place'); break; }
       if (['solve', 'init'].includes(k.kind)) continue;  // a corner out of view is solved outside the picture
       if (k.px < x0 - 1 || k.px > x0 + s.fullW * scale + 1 || k.py < y0 - 1 || k.py > y0 + s.fullH * scale + 1) { bad.push(at + 'a mark is outside the picture'); break; }
     }
@@ -680,6 +681,84 @@ def check_single_steps(page: Page, problems: list[str]) -> None:
         go(page, 'cam')
 
 
+def check_key(page: Page, problems: list[str], step: str) -> None:
+    """The key names every kind of mark drawn, only the kinds the step can
+    make, and none whose View tick box is off."""
+    legend_js = "() => [...document.querySelectorAll('#legend span')].filter((e) => e.checkVisibility()).map((e) => e.dataset.kind)"
+    legend = page.evaluate(legend_js)
+    # The camera + IMU step holds no frame out and rejects no corner.
+    wanted = ['used', 'solve', 'detector', 'nopose'] if step == 'imu' else ['used', 'solve', 'held', 'rej', 'detector', 'nopose']
+    if legend != wanted:
+        problems.append(f'image view: the legend shows {legend}, not {wanted}')
+    page.check('#v-init')
+    legend = page.evaluate(legend_js)
+    drawn = set(page.evaluate('() => window.calibMarks().flatMap((c) => c.marks.map((m) => m.kind))'))
+    if drawn - set(legend) or 'init' not in legend:
+        problems.append(f'image view: the key {legend} misses marks drawn, {sorted(drawn)}')
+    page.uncheck('#v-init')
+    page.uncheck('#v-solve')
+    if {'init', 'solve'} & set(page.evaluate(legend_js)):
+        problems.append('image view: the key names marks whose tick boxes are off')
+    page.check('#v-solve')
+
+
+def check_zoom(page: Page, problems: list[str]) -> None:
+    """Scrolling over a picture zooms about the pointer with the marks kept
+    on their corners, dragging moves it, and a double click shows the whole
+    picture again."""
+    marks = lambda: page.evaluate('() => window.calibMarks()[0]')  # noqa: E731
+    before = marks()
+    corners = [m for m in before['marks'] if m['kind'] == 'used']
+    if len(corners) < 2:
+        problems.append('image view: zoom not checked, the frame has under two used corners')
+        return
+    page.locator('#images canvas').first.scroll_into_view_if_needed()
+    box = page.locator('#images canvas').first.bounding_box()
+    a = corners[0]
+    # The page is told the pointer's place in whole px, so the pointer is put on one.
+    at = (round(box['x'] + a['px']), round(box['y'] + a['py']))
+    off = (a['px'] - (at[0] - box['x']), a['py'] - (at[1] - box['y']))
+    page.mouse.move(*at)
+    for _ in range(12):
+        page.mouse.wheel(0, -100)
+    page.wait_for_function('() => window.calibMarks()[0].zoom > 14')
+    # A sideways scroll is not a zoom.
+    page.mouse.wheel(100, 0)
+    after = marks()
+    if abs(after['zoom'] - 1.25 ** 12) > 0.01:
+        problems.append(f"image view: twelve notches and a sideways scroll gave zoom {after['zoom']:.2f}")
+    b = next(m for m in after['marks'] if m['x'] == a['x'] and m['y'] == a['y'])
+    # The point under the pointer stays; a corner off[] px from it is zoom times as far.
+    slip = (b['px'] - a['px'] - off[0] * (after['zoom'] - 1), b['py'] - a['py'] - off[1] * (after['zoom'] - 1))
+    if abs(slip[0]) > 0.1 or abs(slip[1]) > 0.1:
+        problems.append(f"image view: zooming moved the point under the pointer by {slip[0]:.2f}, {slip[1]:.2f} px")
+    # A corner sits on the middle of its pixel: half a pixel of the recording
+    # is over two screen px at this zoom.
+    scale = min(box['width'] / after['fullW'], box['height'] / after['fullH']) * after['zoom']
+    want = (box['width'] / 2 + (a['x'] + 0.5 - after['cx']) * scale, box['height'] / 2 + (a['y'] + 0.5 - after['cy']) * scale)
+    if scale < 2 or abs(b['px'] - want[0]) > 0.3 or abs(b['py'] - want[1]) > 0.3:
+        problems.append(f"image view: at {scale:.1f} screen px to one, a corner is drawn {b['px'] - want[0]:.2f}, {b['py'] - want[1]:.2f} px off the middle of its pixel")
+    # Two corners are zoom times further apart on the screen, so the marks moved with the picture.
+    far = lambda ms: next(m for m in ms if m['x'] == corners[1]['x'] and m['y'] == corners[1]['y'])  # noqa: E731
+    apart = lambda p, q: ((p['px'] - q['px']) ** 2 + (p['py'] - q['py']) ** 2) ** 0.5  # noqa: E731
+    grew = (apart(far(after['marks']), b), apart(far(before['marks']), a))
+    if abs(grew[0] - grew[1] * after['zoom']) > 1:
+        problems.append(f"image view: at zoom {after['zoom']:.2f} two corners are {grew[0]:.1f} px apart, {grew[1]:.1f} px before")
+    if f"zoom x{after['zoom']:.1f}" not in after['caption']:
+        problems.append(f"image view: the caption reads \"{after['caption']}\" at zoom {after['zoom']:.1f}")
+    page.mouse.down()
+    page.mouse.move(at[0] + 30, at[1] + 20, steps=3)
+    page.mouse.up()
+    c = next(m for m in marks()['marks'] if m['x'] == a['x'] and m['y'] == a['y'])
+    if abs(c['px'] - b['px'] - 30) > 0.1 or abs(c['py'] - b['py'] - 20) > 0.1:
+        problems.append(f"image view: a drag of 30, 20 px moved the picture {c['px'] - b['px']:.1f}, {c['py'] - b['py']:.1f} px")
+    page.mouse.dblclick(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+    back = marks()
+    d = next(m for m in back['marks'] if m['x'] == a['x'] and m['y'] == a['y'])
+    if back['zoom'] != 1 or abs(d['px'] - a['px']) > 0.01 or abs(d['py'] - a['py']) > 0.01:
+        problems.append(f"image view: a double click left the zoom at {back['zoom']}")
+
+
 def check_image_view(page: Page, problems: list[str], limit_ms: float, step: str) -> dict:
     """Checklist 15a and 15b: pictures with the server's marks on them, the
     frame controls, the View tick boxes, the legend, and the time one frame
@@ -724,11 +803,8 @@ def check_image_view(page: Page, problems: list[str], limit_ms: float, step: str
     page.uncheck('#v-init')
     if count(['init']) != before:
         problems.append('image view: First guess off still draws')
-    # The camera + IMU step holds no frame out and rejects no corner.
-    legend = page.evaluate("() => [...document.querySelectorAll('#legend span')].filter((e) => e.checkVisibility()).map((e) => e.dataset.kind)")
-    wanted = ['used', 'solve', 'detector', 'nopose'] if step == 'imu' else ['used', 'solve', 'held', 'rej', 'detector', 'nopose']
-    if legend != wanted:
-        problems.append(f'image view: the legend shows {legend}, not {wanted}')
+    check_key(page, problems, step)
+    check_zoom(page, problems)
     all_problems.extend(p.replace('image view:', f'image view, {step} step:', 1) for p in problems)
     ordered = sorted(times)
     return {'frames': view['frames'], 'median_ms': round(ordered[len(ordered) // 2], 1), 'slowest_ms': round(ordered[-1], 1)}
