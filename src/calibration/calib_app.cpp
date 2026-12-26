@@ -13,6 +13,7 @@
 #include <basalt/utils/assert.h>
 #include <basalt/utils/filesystem.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -136,8 +137,10 @@ nlohmann::json configToJson(const CalibAppConfig &c) {
           {"skip_images", c.skip_images},
           {"save_yaml", c.save_yaml},
           {"holdout_every", c.holdout_every},
+          {"holdout_on", c.holdout_on},
           {"radtan8_terms", c.radtan8_terms},
           {"reject_px", c.reject_px},
+          {"reject_on", c.reject_on},
           {"imu_noise", c.imu_noise},
           {"continue_to_imu", c.continue_to_imu},
           {"grid_confirmed", c.grid_confirmed},
@@ -238,6 +241,16 @@ bool configInRange(const CalibAppConfig &c, std::string &error) {
     error = "holdout_every must be 0, or 2 to 100000";
     return false;
   }
+  // WHY: an option that is on needs a number the run can use; 0 would run
+  // without it while the page shows the box ticked.
+  if (c.reject_on && !(c.reject_px > 0)) {
+    error = "reject_px must be above 0 when reject_on is set";
+    return false;
+  }
+  if (c.holdout_on && c.holdout_every < 2) {
+    error = "holdout_every must be 2 or more when holdout_on is set";
+    return false;
+  }
   if (c.imu_noise.size() != 4) {
     error = "imu_noise needs four values";
     return false;
@@ -259,6 +272,24 @@ std::string stallKey(const CalibAppConfig &c) {
                     (c.save_yaml ? "yaml" : "json");
   for (const double v : c.imu_noise) key += '\n' + std::to_string(v);
   return key;
+}
+
+/// @brief Reads the tick box of an option that also has a number.
+/// @param j the request.
+/// @param on_key name of the tick box.
+/// @param number_key name of the option's number.
+/// @param number_set true when the number, after this request, is above 0.
+/// @param[in,out] on the tick box; unchanged when j has neither key.
+/// @throws nlohmann::json::exception when the tick box is not a boolean.
+// WHY: callers that send the number alone (scripts, an older page) have no
+// tick box; for them a number above 0 meant "on".
+void optionOnFromJson(const nlohmann::json &j, const char *on_key,
+                      const char *number_key, bool number_set, bool &on) {
+  if (j.contains(on_key)) {
+    on = j.at(on_key).get<bool>();
+  } else if (j.contains(number_key)) {
+    on = number_set;
+  }
 }
 
 }  // namespace
@@ -283,6 +314,9 @@ bool configFromJson(const nlohmann::json &j, CalibAppConfig &config,
       return false;
     }
     if (j.contains("reject_px")) c.reject_px = j.at("reject_px").get<double>();
+    optionOnFromJson(j, "reject_on", "reject_px", c.reject_px > 0, c.reject_on);
+    optionOnFromJson(j, "holdout_on", "holdout_every", c.holdout_every > 0,
+                     c.holdout_on);
     if (j.contains("imu_noise"))
       c.imu_noise = j.at("imu_noise").get<std::vector<double>>();
     // A new grid is never confirmed in the request that sets it.
@@ -870,6 +904,14 @@ bool CalibApp::start(const std::string &what, std::string &error) {
     error = "choose at least one camera";
     return false;
   }
+  // WHY: the camera step fails on this pair only after it has loaded the
+  // recording, with an error that names a command line flag.
+  if ((what == "camera" || what == "all") && c.radtan8_terms == 4 &&
+      std::any_of(c.cam_types.begin(), c.cam_types.end(),
+                  [](const std::string &t) { return t != "pinhole-radtan8"; })) {
+    error = "Lens terms 4 needs the pinhole-radtan8 lens model for every camera";
+    return false;
+  }
   if (!c.grid_confirmed) {
     error = "confirm that the grid matches the board you filmed";
     return false;
@@ -1041,9 +1083,9 @@ int CalibApp::runCameraStep(const CalibAppConfig &c) {
       c.dataset_path, c.dataset_type, c.aprilgrid_path, c.result_path,
       c.cam_cache_name, c.skip_images, c.cam_types, /*show_gui=*/true,
       c.save_yaml);
-  cam_->setHoldoutEvery(c.holdout_every);
+  cam_->setHoldoutEvery(c.holdout_on ? c.holdout_every : 0);
   cam_->setRadtan8Terms(c.radtan8_terms);
-  cam_->setRejectPx(c.reject_px);
+  cam_->setRejectPx(c.reject_on ? c.reject_px : 0.0);
   cam_->setCamTopics(c.cam_topics);
   cam_->setRefuseLowRam(true);
   cam_->setCornersReadyObserver(

@@ -38,9 +38,13 @@ struct CalibAppConfig {
   std::string imu_cache_name = "calib-cam-imu";  ///< camera-IMU step caches
   int skip_images = 1;     ///< as --skip-images
   bool save_yaml = false;  ///< also write calibration.yaml
-  int holdout_every = 0;   ///< as --holdout-every
+  int holdout_every = 0;   ///< as --holdout-every, used while holdout_on
   int radtan8_terms = 8;   ///< as --radtan8-terms
-  double reject_px = 0.0;  ///< as --reject-px
+  double reject_px = 0.0;  ///< as --reject-px, used while reject_on
+  /// The page's tick boxes: when false the run leaves the option out and the
+  /// number is only kept for the next time the box is ticked.
+  bool holdout_on = false;
+  bool reject_on = false;  ///< as holdout_on, for reject_px
   /// accelerometer noise, gyroscope noise, accelerometer bias and gyroscope
   /// bias standard deviations, the order CamImuCalib takes.
   std::vector<double> imu_noise = {0.02, 0.0005, 0.001, 0.0001};
@@ -53,7 +57,9 @@ struct CalibAppConfig {
 nlohmann::json configToJson(const CalibAppConfig &config);
 
 /// @brief Read the fields the page may set from JSON.
-/// @param j the page's object; missing keys keep the value in config.
+/// @param j the page's object; missing keys keep the value in config, except
+/// that `reject_px` or `holdout_every` sent without `reject_on` or
+/// `holdout_on` sets that box to "number above 0".
 /// @param[in,out] config updated in place.
 /// @param[out] error why a value was refused.
 /// @return false, with config unchanged, when a value has the wrong type or

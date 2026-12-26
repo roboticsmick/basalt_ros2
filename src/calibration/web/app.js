@@ -133,10 +133,17 @@ function fillForm() {
   $('f-yaml').checked = c.save_yaml;
   $('f-continue').checked = c.continue_to_imu;
   $('f-terms').value = String(c.radtan8_terms);
-  if (c.cam_types.length) $('f-lens').value = c.cam_types[0];
+  if (c.cam_types.length) { $('f-lens').value = c.cam_types[0]; $('o-lens').value = c.cam_types[0]; }
+  // The lists show the first camera's model; say so when the others differ.
+  const mixed = new Set(c.cam_types).size > 1;
+  for (const id of ['f-lens', 'o-lens']) $(id).title = mixed ? `The cameras have ${c.cam_types.join(', ')}; a choice here sets every camera.` : '';
   c.imu_noise.forEach((v, i) => { setValue('n' + i, v); setValue('s' + i, v); });
   setValue('o-reject', c.reject_px || '');
   setValue('o-holdout', c.holdout_every || '');
+  for (const [id, on] of [['o-reject', c.reject_on], ['o-holdout', c.holdout_on]]) {
+    $(id + '-on').checked = on;
+    $(id).classList.toggle('unused', !on);
+  }
   $('o-terms').value = String(c.radtan8_terms);
 }
 
@@ -218,11 +225,43 @@ async function sendForm() {
   return r.ok;
 }
 
-/** Settings from the step view's sidebar. */
-async function sendSide(fields) {
-  const r = await api('/api/config', fields);
-  if (!r.ok) toast(r.error);
-  await refresh();
+let sideSends = Promise.resolve();
+
+/**
+ * Settings from the step view's sidebar.
+ * @param {object} fields the settings to change
+ * @returns {Promise<void>} done when the page shows the new settings
+ */
+function sendSide(fields) {
+  // WHY: the server answers requests on several threads, so two sends made
+  // close together (a number typed, then its box clicked) could be applied
+  // in the other order. Each waits for the one before, failed or not.
+  const send = sideSends.then(async () => {
+    const r = await api('/api/config', fields);
+    if (!r.ok) toast(r.error);
+    await refresh();
+  });
+  sideSends = send.catch(() => {});
+  return send;
+}
+
+/**
+ * Sends an option's tick box and number together.
+ * @param {string} id the number field; its tick box is id + '-on'
+ * @param {string} numberKey the setting that holds the number
+ * @param {string} onKey the setting that holds the tick box
+ */
+function sendOption(id, numberKey, onKey) {
+  const box = $(id + '-on');
+  const n = Number($(id).value) || 0;
+  // WHY: the server refuses a ticked box without a number, and its error
+  // names the setting, not the field.
+  if (box.checked && !n) {
+    box.checked = false;
+    toast(`"${box.parentElement.textContent}" needs a number; its box is off.`);
+    $(id).focus();
+  }
+  sendSide({ [numberKey]: n, [onKey]: box.checked });
 }
 
 /** Why RUN ALL cannot start yet, or '' when it can. */
@@ -233,6 +272,9 @@ function goBlock() {
   if (!S.config.aprilgrid_path) return 'Choose the grid.';
   if (!S.config.grid_confirmed) return 'Tick the grid box to confirm the board you filmed: the wrong one scales the baseline with no error.';
   if (!S.config.result_path) return 'Choose where to save.';
+  if (S.config.radtan8_terms === 4 && S.config.cam_types.some((t) => t !== 'pinhole-radtan8')) {
+    return 'Lens terms 4 needs the pinhole-radtan8 lens model: choose 8 terms or that model.';
+  }
   return '';
 }
 
@@ -478,7 +520,9 @@ function renderSide(step) {
   $('opt-cam').hidden = step !== 'camera';
   $('opt-imu').hidden = step !== 'imu';
   $('d-noise').hidden = step !== 'imu';
-  for (const id of ['o-reject', 'o-holdout', 'o-terms', 's0', 's1', 's2', 's3']) $(id).disabled = S.running;
+  for (const id of ['o-reject', 'o-reject-on', 'o-holdout', 'o-holdout-on', 'o-terms', 's0', 's1', 's2', 's3']) $(id).disabled = S.running;
+  // Without a camera list there is nothing to give the lens model to.
+  $('o-lens').disabled = S.running || !S.config.cam_types.length;
 }
 
 // ---------- image view ----------
@@ -910,6 +954,9 @@ $('dlg-ok').onclick = async () => {
 // ---------- runs ----------
 
 async function run(step) {
+  // WHY: a field left by the click on RUN has its send still in the queue;
+  // the run would start with the setting from before it.
+  await sideSends;
   if (tab === 'open' && !(await sendForm())) return;
   const r = await api('/api/run', { step });
   if (!r.ok) { toast(r.error); return; }
@@ -928,8 +975,12 @@ $('b-result').onclick = () => openDialog('result');
 $('f-result').addEventListener('change', () => chooseResult($('f-result').value, false));
 $('f-lens').addEventListener('change', () => { camerasTouched = true; });
 for (const id of ['f-gridok', 'f-yaml', 'f-continue', 'f-terms', 'f-lens', 'n0', 'n1', 'n2', 'n3']) $(id).addEventListener('change', sendForm);
-$('o-reject').addEventListener('change', () => sendSide({ reject_px: Number($('o-reject').value) || 0 }));
-$('o-holdout').addEventListener('change', () => sendSide({ holdout_every: Number($('o-holdout').value) || 0 }));
+for (const [id, numberKey, onKey] of [['o-reject', 'reject_px', 'reject_on'], ['o-holdout', 'holdout_every', 'holdout_on']]) {
+  $(id).addEventListener('change', () => sendOption(id, numberKey, onKey));
+  $(id + '-on').addEventListener('change', () => sendOption(id, numberKey, onKey));
+}
+// One lens model for every camera of the run, as on Open recording.
+$('o-lens').addEventListener('change', () => sendSide({ cam_types: S.config.cam_types.map(() => $('o-lens').value) }));
 $('o-terms').addEventListener('change', () => sendSide({ radtan8_terms: Number($('o-terms').value) }));
 for (const i of [0, 1, 2, 3]) $('s' + i).addEventListener('change', () => sendSide({ imu_noise: [0, 1, 2, 3].map((k) => Number($('s' + k).value)) }));
 for (const b of document.querySelectorAll('[data-tab]')) b.addEventListener('click', () => setTab(b.dataset.tab));

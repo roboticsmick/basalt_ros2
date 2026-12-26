@@ -667,7 +667,10 @@ def test_bad_settings_are_refused(app: App) -> None:
     for body in ({'cam_types': ['fisheye']}, {'radtan8_terms': 5}, {'imu_noise': [0, 1, 1, 1]},
                  {'imu_noise': [1, 1, 1]}, {'reject_px': -1}, {'dataset_path': 3},
                  {'holdout_every': 1}, {'holdout_every': -2}, {'holdout_every': 2.5},
-                 {'radtan8_terms': 8.0}, {'holdout_every': 1e20}):
+                 {'radtan8_terms': 8.0}, {'holdout_every': 1e20},
+                 # Checklist 15j3: a ticked box needs a number the run can use.
+                 {'reject_on': True}, {'holdout_on': True}, {'reject_on': True, 'reject_px': 0},
+                 {'holdout_on': True, 'holdout_every': 0}, {'reject_on': 1}, {'holdout_on': 'yes'}):
         status, reply = app.request('POST', '/api/config', body)
         assert status == 400 and not reply['ok'], (body, reply)
     status, reply = app.request('POST', '/api/config', 'not an object')
@@ -679,6 +682,98 @@ def test_sidebar_options_reach_the_settings(app: App) -> None:
     assert app.request('POST', '/api/config', {'holdout_every': 5, 'reject_px': 2.5})[1]['ok']
     cfg = app.request('GET', '/api/state')[1]['config']
     assert cfg['holdout_every'] == 5 and cfg['reject_px'] == 2.5
+    # A number sent alone is "on", as before the tick boxes; 0 sent alone is "off".
+    assert cfg['holdout_on'] is True and cfg['reject_on'] is True
+    assert app.request('POST', '/api/config', {'reject_px': 0})[1]['ok']
+    cfg = app.request('GET', '/api/state')[1]['config']
+    assert cfg['reject_on'] is False and cfg['holdout_on'] is True
+    assert app.request('POST', '/api/config', {'holdout_every': 0})[1]['ok']
+    cfg = app.request('GET', '/api/state')[1]['config']
+    assert cfg['holdout_on'] is False and cfg['reject_on'] is False
+    # A request with neither key of an option leaves its box alone, off with a kept number or on.
+    assert app.request('POST', '/api/config', {'reject_px': 3.0, 'reject_on': False, 'holdout_every': 5})[1]['ok']
+    assert app.request('POST', '/api/config', {'save_yaml': True})[1]['ok']
+    cfg = app.request('GET', '/api/state')[1]['config']
+    assert (cfg['reject_px'], cfg['reject_on'], cfg['holdout_every'], cfg['holdout_on']) == (3.0, False, 5, True)
+    # The box alone turns a kept number back on.
+    assert app.request('POST', '/api/config', {'reject_on': True})[1]['ok']
+    cfg = app.request('GET', '/api/state')[1]['config']
+    assert (cfg['reject_px'], cfg['reject_on']) == (3.0, True)
+    # Each box follows its own number: hold-out 0 sent alone turns hold-out off beside a reject number above 0.
+    assert app.request('POST', '/api/config', {'holdout_every': 0})[1]['ok']
+    cfg = app.request('GET', '/api/state')[1]['config']
+    assert (cfg['holdout_on'], cfg['reject_on']) == (False, True)
+
+
+def test_option_with_its_box_off_keeps_its_number_and_is_left_out_of_the_run(app: App) -> None:
+    """Checklist 15j3: the tick box, not an empty field, turns "Drop corners above" and "Hold out" off."""
+    result = Path(app.request('GET', '/api/state')[1]['config']['result_path'])
+    numbers = {'holdout_every': 4, 'reject_px': 2.0}
+    assert app.request('POST', '/api/config', {'grid_confirmed': True})[1]['ok']
+    # One box on at a time, so a box wired to the other option's number is seen.
+    for holdout_on, reject_on in ((True, False), (False, True), (False, False)):
+        boxes = {**numbers, 'holdout_on': holdout_on, 'reject_on': reject_on}
+        assert app.request('POST', '/api/config', boxes)[1]['ok']
+        cfg = app.request('GET', '/api/state')[1]['config']
+        assert {k: cfg[k] for k in boxes} == boxes
+        assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+        state = app.wait_idle()
+        assert state['progress']['camera_state'] == 'saved', state['progress']
+        status = json.loads((result / 'run_status.json').read_text())
+        assert (status.get('holdout_every') == 4, 'holdout' in status) == (holdout_on, holdout_on), status
+        assert ('reject' in status and status['reject']['px_at_800'] == 2.0, 'reject' in status) == (reject_on, reject_on), status
+    # A number typed while the box is off is kept and still not used.
+    assert app.request('POST', '/api/config', {'reject_px': 3.0, 'reject_on': False})[1]['ok']
+    cfg = app.request('GET', '/api/state')[1]['config']
+    assert cfg['reject_px'] == 3.0 and cfg['reject_on'] is False
+
+
+def test_lens_model_changed_between_two_runs_is_the_model_of_the_second_result(app: App) -> None:
+    """Checklist 15j4: the "Lens model" list of Options changes the model and the step runs again in place."""
+    result = Path(app.request('GET', '/api/state')[1]['config']['result_path'])
+    assert app.request('POST', '/api/config', {'grid_confirmed': True})[1]['ok']
+    # The second model is what the list sends: one entry for each camera of the settings.
+    for model, terms in (('pinhole', 4), ('pinhole-radtan8', 13), ('kb4', 8)):
+        assert app.request('POST', '/api/config', {'cam_types': [model]})[1]['ok']
+        assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+        state = app.wait_idle()
+        assert state['progress']['camera_state'] == 'saved', (model, state['progress'])
+        saved = json.loads((result / 'calibration.json').read_text())['value0']['intrinsics']
+        # Not the result before under a new name: the model's own number of terms was solved.
+        assert [(cam['camera_type'], len(cam['intrinsics'])) for cam in saved] == [(model, terms)], saved
+        assert state['results']['camera']['grade']['pass'] is True, (model, state['results']['camera']['grade'])
+
+
+def test_four_lens_terms_with_another_lens_model_are_refused_before_the_run(app: App) -> None:
+    """Checklist 15j4: the pair the camera step cannot run is refused at RUN, in the page's words."""
+    assert app.request('POST', '/api/config', {'grid_confirmed': True, 'cam_types': ['kb4'], 'radtan8_terms': 4})[1]['ok']
+    status, reply = app.request('POST', '/api/run', {'step': 'all'})
+    assert status != 200 and reply['error'] == 'Lens terms 4 needs the pinhole-radtan8 lens model for every camera', reply
+    assert app.request('GET', '/api/state')[1]['running'] is False
+    # Either way out is accepted: the model the terms belong to, or 8 terms.
+    assert app.request('POST', '/api/config', {'cam_types': ['pinhole-radtan8']})[1]['ok']
+    assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+    assert app.wait_idle()['progress']['camera_state'] == 'saved'
+    assert app.request('POST', '/api/config', {'cam_types': ['kb4'], 'radtan8_terms': 8})[1]['ok']
+    assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+    assert app.wait_idle()['progress']['camera_state'] == 'saved'
+
+
+def test_options_given_on_the_command_line_start_with_their_boxes_on(tmp_path: Path, app_frames) -> None:
+    """Checklist 15j3: --holdout-every and --reject-px each tick their own box; without them the boxes are off."""
+    args = ['--dataset-path', str(_mono_dataset(tmp_path, [f[0] for f in app_frames])), '--dataset-type', 'euroc',
+            '--aprilgrid', str(_aprilgrid(tmp_path)), '--result-path', str(tmp_path / 'result'), '--cam-types', 'pinhole']
+    for n, (extra, want) in enumerate(((['--holdout-every', '4'], (4, True, 0.0, False)),
+                                       (['--reject-px', '2.0'], (0, False, 2.0, True)),
+                                       ([], (0, False, 0.0, False)))):
+        log = tmp_path / f'app_{n}.log'
+        proc = _start_app(args + extra, log)
+        app = App(proc, *_address(proc, log), log)
+        try:
+            cfg = app.request('GET', '/api/state')[1]['config']
+            assert (cfg['holdout_every'], cfg['holdout_on'], cfg['reject_px'], cfg['reject_on']) == want, cfg
+        finally:
+            _stop(app)
 
 
 def test_save_is_refused_without_an_unsaved_imu_result(app: App) -> None:

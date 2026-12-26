@@ -66,6 +66,8 @@ details{border-top:1px solid var(--line);padding-top:8px}
 summary{cursor:pointer;color:var(--marine-blue);font-weight:600}
 details>div{display:flex;flex-direction:column;gap:8px;padding:8px 0 0}
 .field{display:grid;grid-template-columns:1fr 84px;gap:8px;align-items:center}
+input.unused{color:var(--text-2)}
+.field.wide{grid-template-columns:1fr 150px}
 .note{font-size:12px;color:var(--text-2)}
 .note.warn{color:var(--warn)}
 .btns{display:flex;flex-wrap:wrap;gap:6px}

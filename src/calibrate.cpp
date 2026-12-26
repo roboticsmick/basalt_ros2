@@ -287,8 +287,10 @@ int main(int argc, char **argv) {
   config.skip_images = skip_images;
   config.save_yaml = (output_format == "yaml");
   config.holdout_every = holdout_every;
+  config.holdout_on = holdout_every > 0;
   config.radtan8_terms = radtan8_terms;
   config.reject_px = reject_px;
+  config.reject_on = reject_px > 0;
   config.imu_noise = imu_noise;
   config.start_tab = 1;
   // The page takes absolute paths only; the command line may be relative.

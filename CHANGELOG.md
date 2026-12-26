@@ -12,6 +12,15 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 - `GET /api/plots?step=camera`: bin centres, mean error and corner count of both plots as JSON, behind the token.
 - `AngleErrorBins` and `addAngleErrors` in `calibration_helper.h` and `CalibOverlay::angle_errors`; `CalibApp::anglePlots()`.
 - `scripts/page_check_calib_app.py --plots`: checks in Chrome that both plots are drawn for each camera with every point inside the axes.
+- `scripts/page_check_calib_app.py --options`: checks in Chrome that the two option tick boxes turn their option on and off while the number stays in the field, and that "Lens model" in Options sets every camera's lens model.
+
+### Changed
+
+- Calibration app, tab 1 Options: "Drop corners above, px" and "Hold out every Nth frame" each have a tick box. The box turns the option on and off, and the number stays in the field while the box is off, so it does not have to be typed again. Before, an empty field meant off. A box cannot be on without a number: ticked on an empty field, or left ticked when the field is emptied, it unticks itself and says the option needs a number.
+- Calibration app, tab 1 Options: a "Lens model" list, the same choice as on Open recording, so the lens model can be changed and the step run again without leaving the tab. It sets one model for every camera of the run; when the cameras have different models, both lists say so in their tooltip.
+- Calibration app: RUN ALL is refused with "Lens terms 4 needs the pinhole-radtan8 lens model" when 4 terms are chosen with another model, and the page says so beside the button. Before, the camera step loaded the recording and then failed.
+- Calibration app: RUN waits for a setting typed in the sidebar just before the click, so the run uses it.
+- `/api/config` and the `config` of `/api/state` have `reject_on` and `holdout_on` beside `reject_px` and `holdout_every`. A request that sends only the number still switches the option on when the number is above 0 and off when it is 0, and `--reject-px` and `--holdout-every` start the app with the box ticked. `reject_on` without a `reject_px` above 0, and `holdout_on` without a `holdout_every` of 2 or more, are refused. The calibration itself is unchanged: a run with the box off is a run without the option.
 
 ### Fixed
 

@@ -5,7 +5,7 @@ against an app that is already running:
 
     BASALT_CALIB_URL=URL dev/scratch/playwright_venv/bin/python scripts/page_check_calib_app.py \
         [--shots DIR] [--run all|camera|imu] [--sizes 1280x720,640x480] \
-        [--image-view [--frame-ms 100]] [--plots] \
+        [--image-view [--frame-ms 100]] [--plots] [--options] \
         [--mockup MOCKUP.html --compare DIR]
 
 It fails, with exit 1, on a page error, a control outside its panel or the
@@ -23,6 +23,15 @@ With --plots, tab 1 must draw "Error by angle" and "Error by direction" for
 each camera of a camera step run in this app, with every point inside the
 axes and the x axis inside 0 to 180 and -180 to 180 degrees.
 
+With --options, the tick boxes beside "Drop corners above" and "Hold out
+every Nth frame" must turn the option on and off in the app's settings while
+the number stays in the field, and a box ticked on an empty field must not
+stay ticked, and the "Lens model" list must set every camera's lens model and
+agree with the list of Open recording. The settings are put back afterwards.
+With --run as well, the options must be locked while the step runs; give the
+app a new result folder, or a run from the cache can end before the page
+shows it running.
+
 With --mockup, each view is also shown at 1280x720 beside the same view of the
 approved mockup, saved as one picture per view in --compare, and the order of
 the parts both pages share is checked against the mockup's: the image area
@@ -37,7 +46,9 @@ import sys
 import os
 import time
 import urllib.parse
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from playwright.sync_api import Browser, Page, sync_playwright
 
@@ -161,8 +172,11 @@ def time_frames_during_run(page: Page, view: dict, step: str) -> dict:
     return {'median_ms': round(ordered[len(ordered) // 2], 1), 'slowest_ms': round(ordered[-1], 1), 'frames_timed': len(times)}
 
 
-def run_from_page(page: Page, step: str, shots: Path | None, problems: list[str], timing: dict | None = None) -> dict:
+def run_from_page(page: Page, step: str, shots: Path | None, problems: list[str], timing: dict | None = None,
+                  options: bool = False) -> dict:
     go(page, 'open')
+    if options:
+        page.evaluate(WATCH_OPTIONS_JS)
     if not page.is_checked('#f-gridok'):
         page.check('#f-gridok')
         page.wait_for_timeout(500)
@@ -190,6 +204,8 @@ def run_from_page(page: Page, step: str, shots: Path | None, problems: list[str]
             return s
         time.sleep(0.3 if untimed else 2)
     page.wait_for_timeout(1500)
+    if options:
+        check_options_locked(page, problems)
     shot(page, shots, f'run_{step}_end')
     go(page, 'cam')
     shot(page, shots, f'run_{step}_cameras')
@@ -210,6 +226,158 @@ def check_banner(page: Page, want: str | None, without: str | None, problems: li
         problems.append(f'banner: "{want}" is not in "{text}"')
     if without is not None and without in text:
         problems.append(f'banner: "{without}" is in "{text}"')
+
+
+# Runs in the page: holds the next settings request back for 300 ms, so a
+# request made after it would reach the app first if the page did not queue them.
+SLOW_FIRST_SEND_JS = r"""
+() => {
+  const send = window.fetch;
+  window.fetch = async (url, options) => {
+    if (String(url).endsWith('/api/config')) {
+      window.fetch = send;
+      await new Promise((done) => setTimeout(done, 300));
+    }
+    return send(url, options);
+  };
+}
+"""
+
+
+def _act(page: Page, action: Callable[[], object]) -> None:
+    """Do one thing in the page and wait until it has sent it and read the settings back."""
+    # Without the wait the next click lands before the page has shown the
+    # settings of this one, far faster than a person can click.
+    with page.expect_response(lambda r: r.url.endswith('/api/state')) as reply:
+        action()
+    reply.value.body()
+    page.evaluate('() => new Promise((done) => setTimeout(done, 0))')
+
+
+def _leave(page: Page, field: str, text: str) -> None:
+    """Type into a field and leave it, which is what sends its number."""
+    page.fill(field, text)
+    page.evaluate('document.activeElement.blur()')
+
+
+def _typed(page: Page, field: str, text: str) -> None:
+    """Type a number and wait for the page to send it; the same number again sends nothing."""
+    if page.input_value(field) != text:
+        _act(page, lambda: _leave(page, field, text))
+
+
+def _option_settles(page: Page, option: tuple[str, str, str], number: float, on: bool, what: str,
+                    problems: list[str]) -> None:
+    """The settings and the page must both show this number and this box, the field dimmed only when off."""
+    field, number_key, on_key = option
+    want = {number_key: number, on_key: on}
+    got, shown = {}, ()
+    for _ in range(40):
+        cfg = state(page)['config']
+        got = {k: cfg[k] for k in want}
+        dimmed = 'unused' in (page.get_attribute(field, 'class') or '')
+        shown = (page.input_value(field), page.is_checked(field + '-on'), dimmed)
+        if got == want and shown == (f'{number:g}' if number else '', on, not on):
+            return
+        page.wait_for_timeout(50)
+    problems.append(f'options: {what}: settings {got}, page shows (number, box, dimmed) {shown}, wanted {want}')
+
+
+def _box_needs_a_number(page: Page, option: tuple[str, str, str], label: str, action: Callable[[], object],
+                        what: str, problems: list[str]) -> None:
+    """A box that would be on without a number goes off, with the page's own message naming the option."""
+    told = page.locator('.toast').count()
+    _act(page, action)
+    _option_settles(page, option, 0, False, what, problems)
+    said = page.locator('.toast').all_inner_texts()
+    if len(said) <= told or said[-1] != f'"{label}" needs a number; its box is off.':
+        problems.append(f'options: {what}: the messages went from {told} to {said}')
+
+
+def _check_option_box(page: Page, option: tuple[str, str, str], label: str, number: float,
+                      before: dict[str, Any], problems: list[str]) -> None:
+    """One option of tab 1 with a number: its tick box turns it on and off, and the number stays."""
+    field, number_key, on_key = option
+    box = field + '-on'
+    text = f'{number:g}'
+    # The box is clicked, not check()ed: check() fails when the page unticks
+    # the box again, as it does for an empty field.
+    _typed(page, field, '')
+    _option_settles(page, option, 0, False, 'field emptied', problems)
+    _box_needs_a_number(page, option, label, lambda: page.click(box), 'box ticked on an empty field', problems)
+    _typed(page, field, text)
+    _option_settles(page, option, number, False, 'number typed with the box off', problems)
+    _act(page, lambda: page.click(box))
+    _option_settles(page, option, number, True, 'box ticked', problems)
+    _act(page, lambda: page.click(box))
+    _option_settles(page, option, number, False, 'box unticked', problems)
+    _act(page, lambda: page.click(box))
+    _box_needs_a_number(page, option, label, lambda: _leave(page, field, ''), 'field emptied with the box on',
+                        problems)
+    # A number typed and its box clicked at once: the two sends must be applied
+    # in that order, even when the first is slow to leave.
+    page.evaluate(SLOW_FIRST_SEND_JS)
+    _leave(page, field, text)
+    page.click(box)
+    # Long enough for the slow send to land, or the look comes before it.
+    page.wait_for_timeout(800)
+    _option_settles(page, option, number, True, 'number typed and the box clicked at once', problems)
+    # Put back what the app had, through the page, so the page shows it too.
+    _typed(page, field, f'{before[number_key]:g}' if before[number_key] else '')
+    if page.is_checked(box) != before[on_key]:
+        _act(page, lambda: page.click(box))
+    _option_settles(page, option, before[number_key], before[on_key], 'settings put back', problems)
+
+
+def check_option_boxes(page: Page, problems: list[str]) -> None:
+    """Tab 1 Options: a tick box, not an empty field, turns each option with a number on and off."""
+    go(page, 'cam')
+    page.evaluate("document.getElementById('d-options').open = true")
+    keys = ('reject_px', 'reject_on', 'holdout_every', 'holdout_on', 'cam_types')
+    before = {k: v for k, v in state(page)['config'].items() if k in keys}
+    _check_option_box(page, ('#o-reject', 'reject_px', 'reject_on'), 'Drop corners above, px', 2.5, before, problems)
+    _check_option_box(page, ('#o-holdout', 'holdout_every', 'holdout_on'), 'Hold out every Nth frame', 5, before,
+                      problems)
+    # The lens model of Open recording is in Options too, one model for every camera.
+    if not before['cam_types']:
+        problems.append('options: the app has no camera list, so the lens model was not checked')
+        return
+    if len(set(before['cam_types'])) > 1:
+        # One choice sets every camera, so the list cannot put a mixed set back.
+        problems.append(f"options: the cameras have {before['cam_types']}, so the lens model was not checked")
+        return
+    other = 'kb4' if before['cam_types'][0] != 'kb4' else 'ds'
+    for lens in (other, before['cam_types'][0]):
+        _act(page, lambda: page.select_option('#o-lens', lens))
+        got = state(page)['config']['cam_types']
+        shown = (page.input_value('#o-lens'), page.input_value('#f-lens'))
+        if got != [lens] * len(before['cam_types']) or shown != (lens, lens):
+            problems.append(f'options: lens model {lens} chosen: settings {got}, Options and Open recording show {shown}')
+
+
+# Runs in the page before a run: notes every option that can still be changed
+# at a moment when Cancel is on, which is only while the page shows a step running.
+WATCH_OPTIONS_JS = r"""
+() => {
+  const ids = ['o-reject', 'o-reject-on', 'o-holdout', 'o-holdout-on', 'o-lens', 'o-terms'];
+  const seen = window.optionsLock = { ran: false, free: [] };
+  const cancel = document.getElementById('b-cancel');
+  new MutationObserver(() => {
+    if (cancel.disabled) return;
+    seen.ran = true;
+    for (const id of ids) if (!document.getElementById(id).disabled && !seen.free.includes(id)) seen.free.push(id);
+  }).observe(cancel, { attributes: true, attributeFilter: ['disabled'] });
+}
+"""
+
+
+def check_options_locked(page: Page, problems: list[str]) -> None:
+    """After a run watched by WATCH_OPTIONS_JS: the Options of tab 1 could not be changed during it."""
+    seen = page.evaluate('window.optionsLock')
+    if not seen['ran']:
+        problems.append('options: the page never showed the step running, so the lock was not checked')
+    if seen['free']:
+        problems.append(f"options: {seen['free']} could be changed while a step ran")
 
 
 # Runs in the page: what each camera's picture shows against the marks the
@@ -502,6 +670,8 @@ def main() -> int:
                     help='check the pictures and marks of each tab whose step has run in this app')
     ap.add_argument('--plots', action='store_true',
                     help='check the plots "Error by angle" and "Error by direction" of a camera step run in this app')
+    ap.add_argument('--options', action='store_true',
+                    help='check the tick boxes of "Drop corners above" and "Hold out every Nth frame", and "Lens model"')
     ap.add_argument('--frame-ms', type=float, default=100.0, help='longest time one frame may take, ms')
     ap.add_argument('--banner', help='text the Cameras tab banner must hold after --run')
     ap.add_argument('--banner-without', help='text the Cameras tab banner must not hold after --run')
@@ -539,8 +709,15 @@ def main() -> int:
             page.goto(args.url)
             page.wait_for_selector('nav button.on, #view-open:not([hidden])', timeout=20000)
             check_views(page, size, args.shots, errors, problems)
+            if args.options:
+                check_option_boxes(page, problems)
+                go(page, 'cam')
+                page.evaluate("document.getElementById('d-options').open = true")
+                check_layout(page, f'{size} options open', errors, problems)
+                shot(page, args.shots, f'{size}_options')
             if args.run and size == args.sizes.split(',')[0]:
-                result = run_from_page(page, args.run, args.shots, problems, during_run if args.image_view else None)
+                result = run_from_page(page, args.run, args.shots, problems, during_run if args.image_view else None,
+                                       args.options)
                 check_layout(page, f'{size} after run', errors, problems)
                 check_banner(page, args.banner, args.banner_without, problems)
             if args.image_view and size == args.sizes.split(',')[0]:

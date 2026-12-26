@@ -68,8 +68,9 @@
     <button id="b-save" class="main" hidden>SAVE</button>
     <details id="d-options"><summary>Options</summary>
       <div id="opt-cam">
-        <label class="field"><span>Drop corners above, px</span><input type="number" step="any" min="0" id="o-reject" placeholder="off"></label>
-        <label class="field"><span>Hold out every Nth frame</span><input type="number" step="1" min="0" id="o-holdout" placeholder="off"></label>
+        <div class="field"><label><input type="checkbox" id="o-reject-on"><span>Drop corners above, px</span></label><input type="number" step="any" min="0" id="o-reject" aria-label="Drop corners above, px, value"></div>
+        <div class="field"><label><input type="checkbox" id="o-holdout-on"><span>Hold out every Nth frame</span></label><input type="number" step="1" min="0" id="o-holdout" aria-label="Hold out every Nth frame, value"></div>
+        <label class="field wide"><span>Lens model</span><select id="o-lens"><option>pinhole-radtan8</option><option>pinhole</option><option>kb4</option><option>ds</option><option>eucm</option><option>ucm</option></select></label>
         <label class="field"><span>Lens terms</span><select id="o-terms"><option value="4">4</option><option value="8">8</option></select></label>
       </div>
       <div id="opt-imu">
