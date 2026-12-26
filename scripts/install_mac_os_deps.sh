@@ -17,7 +17,6 @@ brew install \
      lz4 \
      clang-format \
      tbb \
-     glew \
      eigen \
      ccache \
      lz4 \

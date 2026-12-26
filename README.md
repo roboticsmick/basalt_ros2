@@ -79,7 +79,7 @@ rosdep install --from-paths src --ignore-src -r -y
 
 `-DBASALT_INSTANTIATIONS_FLOAT=ON` is required for basalt_ros2. It enables float optical flow templates not compiled upstream, and the float VIO estimator (faster on ARM NEON).
 
-Calibration tools (`basalt_calibrate`, `basalt_calibrate_imu`) are built by default. They require **Pangolin** (vendored in `thirdparty/`), an OpenGL GUI library that renders the older calibration windows (`--pangolin`). The calibration app needs no extra library: its page and cpp-httplib are built in.
+Calibration tools (`basalt_calibrate`, `basalt_calibrate_imu`) are built by default. The calibration app needs no extra library: its page and cpp-httplib are built in.
 
 **Step 1 - Build the camera driver and dependencies.** For the OAK-FFC-3P example, this is depthai-ros:
 
@@ -90,7 +90,7 @@ rosdep install --from-paths src --ignore-src -r -y
 MAKEFLAGS="-j1 -l1" colcon build --symlink-install --executor sequential
 ```
 
-> `-j1 -l1 --executor sequential` keeps RAM usage safe on Raspberry Pi 5. Pangolin's link step is heavy, and parallel builds can OOM with 16 GB.
+> `-j1 -l1 --executor sequential` keeps RAM usage safe on Raspberry Pi 5. Parallel builds can run out of memory with 16 GB.
 
 **Step 2 - Build basalt_ros2** (after your camera driver is installed):
 
@@ -141,21 +141,26 @@ Run step 1 and then step 2 with the same recording and the same `--result-path`.
 - A folder in `runs/` that ends in `.tmp` was left by a program that was stopped. Delete it.
 - Names in `runs/` sort in the order the steps finished. When two finish in one second, or the clock was set back, the later one takes the next free number.
 - Both programs hold every image of the recording in memory, as 8-bit grey (`mono16` as 16-bit). The 12.2 GB `bgr8` recording `stereo_imu_air_02` (3980 images of 1280 x 800) needs 5.1 GB of free RAM. Run one at a time.
-- Each program prints `RAM: this run needs about ... GB` before it reads the recording. A run above 2 GB, or one whose size cannot be estimated, refuses to start while another one is running, in either program; the lock is `/run/user/<uid>/basalt_calib.lock`. A window refuses to load when the RAM needed is more than is free; `--no-gui` only warns.
+- Each program prints `RAM: this run needs about ... GB` before it reads the recording. A run above 2 GB, or one whose size cannot be estimated, refuses to start while another one is running, in either program; the lock is `/run/user/<uid>/basalt_calib.lock`. The app refuses to load a recording that needs more RAM than is free; `--no-gui` only warns.
 
 #### The calibration app
 
-`basalt_calibrate` and `basalt_calibrate_imu`, run without `--no-gui` or `--gui-quit`, open the calibration app in a Chrome window, or the default browser. With the arguments of the commands below, every field is already filled in.
+`basalt_calibrate` without `--no-gui` or `--gui-quit`, and `basalt_calibrate_imu` without `--gui-quit`, open the calibration app in a Chrome window, or the default browser. With the arguments of the commands below, every field is already filled in. Tick "This is the board I filmed" on Open recording first: nothing runs until the board is confirmed.
 
-- Tab 1, Cameras, is step 1. Tab 2, Camera + IMU, is step 2: the same steps as pressing `load_dataset detect_corners init_cam_poses init_cam_imu init_opt optimize save_calib`, including the second solve that estimates the camera time offset, with `opt_intr` off. Tab 2 is off for a recording without IMU data.
-- RUN ALL runs tab 1, then tab 2 when "Continue to the IMU step" is ticked and the camera result is within its limits. Each step saves the files in the table above. Tab 2 reuses the recording and corners of tab 1, so the bag is read once.
+- The "Camera calibration" tab is step 1. The "Camera + IMU calibration" tab is step 2: the same steps as pressing `load_dataset detect_corners init_cam_poses init_cam_imu init_opt optimize save_calib`, including the second solve that estimates the camera time offset, with `opt_intr` off. It is off for a recording without IMU data.
+- RUN ALL runs the camera step, then the IMU step when "Continue to the IMU step" is ticked and the camera result is within its limits. Each step saves the files in the table above. The IMU step reuses the recording and corners of the camera step, so the bag is read once. RUN IMU STEP on the second tab runs step 2 alone, from the camera result in the result folder.
 - The results table grades each step: camera mean error under 1.0 px; camera-IMU mean error under 2 px, with a caution above 1 px; gravity within 0.15 m/s^2 of 9.81; converged.
+- Under the graded rows, the camera results give one line for each camera: its own mean error and images used, its lens, and from the second camera on its distance from cam 0, to check against a ruler.
+- The pictures show each camera's frame with its marks; the key beside the frame slider names them, and the View tick boxes switch each kind on and off. Scroll over a picture to zoom, drag to move it, and double click for the whole picture. Pictures wider than 1600 px are shown scaled to 1600 px.
+- The plots of the camera step: solver error, error per image, error by angle from the picture's centre and by direction around it, and the vignette. The plots of the IMU step: solver error, accelerometer, gyroscope and position, each fitted line over its measured points, and rotation error. The fitted lines should follow the measured points.
+- "Fit vignette", on the Vignette plot of the camera tab, fits the brightness fall-off of each lens, writes `vingette_<n>.png` to the result folder and plots the curves. It needs the camera step solved in this session of the app, into the same result folder. It does not write `calibration.json`, but a later `save_calib` of "Single steps" writes the vignette into it.
+- "Single steps" presses one button of the step at a time, with the names of `--gui-press` except `run_all`, `init_mocap` and `save_mocap_calib`. A `save_calib` that changes the calibration removes `run_status.json`, which RUN IMU STEP needs; RUN ALL or `--no-gui` writes it again.
 - Cancel stops after the current image or solver step and saves nothing.
-- When tab 2 finishes without converging, nothing is saved and SAVE appears. SAVE keeps that result, marked not converged in `run_status_imu.json`; check it before use. Its camera time offset is not solved: the second solve runs only after the first converges.
+- When the IMU step finishes without converging, nothing is saved and SAVE appears. SAVE keeps that result, marked not converged in `run_status_imu.json`; check it before use. Its camera time offset is not solved: the second solve runs only after the first converges.
 - Open recording shows the RAM the run needs and the free RAM. A run needing more than is free is refused before the recording is read.
 - The app listens on 127.0.0.1 only, and every request needs the token in the address it prints. Over SSH, forward that port and open the address. `--no-browser` prints the address without opening a browser.
 - Starting it again shows the app that is running. Closing the page does not stop a run; the app stops 20 s after the last page closes, when nothing is running.
-- `--pangolin` opens the older window instead. `basalt_calibrate_imu --gui-press run_all --gui-quit` runs step 2 with no window.
+- `basalt_calibrate_imu --gui-press run_all --gui-quit` runs step 2 without opening the app.
 
 ### 2.2 AprilGrid Config
 
@@ -268,7 +273,7 @@ cd $DEV_HOME/ros2_ws/build/basalt_ros2
 echo "exit code $?"
 ```
 
-To see the images and corners, leave out `--no-gui` and press `run_all` in the window. It does the same and writes the same files. The window does not respond until it ends; progress is in the terminal.
+To see the images and corners, leave out `--no-gui`, tick "This is the board I filmed" and press RUN ALL in the app. With "Continue to the IMU step" unticked it does the same and writes the same files; ticked, it goes on to step 2 and `calibration.json` then holds the camera-IMU result.
 
 **Check the result** before step 2:
 
@@ -305,7 +310,7 @@ cd $DEV_HOME/ros2_ws/src/basalt_ros2
 python3 scripts/stills_to_euroc.py --input <stills folder> --output <dataset folder>
 ```
 
-**2. Calibrate without the GUI.** Use a fresh `--result-path` for each dataset and each camera model. A run refuses a folder whose cached corners or poses come from another dataset, and writes `run_status.json` with its exit code, dataset path and frames used per camera.
+**2. Calibrate without the app.** Use a fresh `--result-path` for each dataset and each camera model. A run refuses a folder whose cached corners or poses come from another dataset, and writes `run_status.json` with its exit code, dataset path and frames used per camera.
 
 ```bash
 cd $DEV_HOME/ros2_ws/build/basalt_ros2
@@ -314,18 +319,17 @@ cd $DEV_HOME/ros2_ws/build/basalt_ros2
 
 To try another model on the same images, copy `calib-cam_detected_corners.cereal` and `calib-cam_dataset_stamp.txt` from the first result folder into a new one to skip corner detection.
 
-**Or calibrate with the GUI.** Leave out `--no-gui` and press `run_all`. It runs the same stages with the same checks and options as `--no-gui`, writes the same `calibration.json`, `per_image_reprojection.csv` and `run_status.json`, and leaves the result on screen. Its exit code is printed in the terminal.
+**Or calibrate in the app.** Leave out `--no-gui`, tick "This is the board I filmed" and press RUN ALL. It runs the same stages with the same checks and options as `--no-gui`, and writes the same `calibration.json`, `per_image_reprojection.csv` and `run_status.json`. The bullets below name the buttons of "Single steps" and `--gui-press`; `run_all` is RUN ALL.
 
 ```bash
 cd $DEV_HOME/ros2_ws/build/basalt_ros2
 ./basalt_calibrate --dataset-path <dataset folder> --dataset-type euroc --aprilgrid $DEV_HOME/ros2_ws/src/basalt_ros2/config/calibration/aprilgrid.json --result-path <result folder> --cam-types pinhole-radtan8
 ```
 
-- The window does not respond while `run_all` runs. Progress is in the terminal.
 - The files of an earlier run, `run_status.json` included, stay until the new result is complete, so a run that fails (exit code 1) leaves them as they were. Check the exit code: `run_status.json` describes the last camera run that was saved, not the one that failed. A result folder or file that cannot be written is refused before the images are loaded.
 - `run_all` sets `huber_thresh`, `stop_thresh` and `opt_intr` back to their defaults.
 - A `--result-path` whose corner or pose cache has no `calib-cam_dataset_stamp.txt` is refused. `detect_corners` writes the stamp, so pressing `load_dataset` and `detect_corners` again clears the refusal.
-- `optimize` and `opt_until_converge` are refused until `init_opt` has been pressed since the calibration was last loaded, reset or saved by `run_all`. After `run_all` this keeps the model on screen the one in the files. `save_calib` writes the calibration `run_all` saved.
+- `optimize` is refused until `init_opt` has been pressed since the calibration was last loaded, reset or saved by `run_all`. So after `run_all` the app holds the calibration that is in the files. `save_calib` writes the calibration `run_all` saved.
 - After a `run_all` that failed (exit code 1) there is no calibration to save or optimise.
 - The other buttons run the plain solve: `init_opt` ignores `--holdout-every`, `--radtan8-terms 4` and `--reject-px`, and writes no report. It needs 3 usable frames per camera, as `run_all` does.
 - `load_dataset` leaves out corners and poses cached by another dataset or without a stamp, and says so; press `detect_corners`. It also leaves out a `calibration.json` made for another number of cameras or another image size.
@@ -333,7 +337,6 @@ cd $DEV_HOME/ros2_ws/build/basalt_ros2
 - `save_calib` writes `calibration.json`, and `calibration.yaml` with `--output-format yaml`, in full before it replaces either. When the calibration differs from the one that was there, it removes `run_status.json` and `per_image_reprojection.csv`, which describe the older one. If a file is read-only or the disk is full, it reports the error and the earlier files stay.
 - A save without `--output-format yaml` renames an older `calibration.yaml` to `calibration.yaml.old` (then `.old2`, and so on), so it cannot be taken for the new result. A read-only one refuses the save.
 - A button that uses the corners waits while they are being detected.
-- The image overlay does not mark held-out frames or rejected corners, and draws a frame that has no pose with the board in the wrong place.
 
 **3. Export the intrinsics.** Exports only a converged run (exit 0) made from `--dataset`, into a folder other than the result or dataset folder. Writes `calibration.json` (Basalt format), `intrinsics.json` (fx, fy, cx, cy, model, coefficients, image size, mean and max reprojection error over the frames used) and `per_image_reprojection.csv` (source filename, worst first; frames not used in the solve have `used` 0 and no error).
 
@@ -349,17 +352,17 @@ python3 scripts/export_mono_intrinsics.py --result <result folder> --dataset <da
 | `basalt_calibrate --holdout-every` | 0, or an integer of 2 or more | 0 | With `--no-gui` or `run_all`, keeps every N-th frame out of the solve and reports its error separately, as the `holdout` block in `run_status.json` and the `holdout` column in the CSV. Compare camera models on this figure. |
 | `basalt_calibrate --radtan8-terms` | 8 or 4 | 8 | With `--no-gui` or `run_all`, and `pinhole-radtan8` on every camera. 8 estimates k1, k2, p1, p2, k3, k4, k5, k6. 4 estimates k1, k2, p1, p2 and holds k3 to k6 at exactly 0, and `run_status.json` records `"radtan8_terms": 4`. Compare the two with `--holdout-every` before choosing 4. |
 | `basalt_calibrate --reject-px` | 0, or a number from 1e-6 to 1000 | 0 | With `--no-gui` or `run_all`. After the solve, leaves out corners whose reprojection error is above this many pixels at 800 px image height (scaled by image height / 800), drops a frame that loses more than half its corners or keeps fewer than 15, and refits, for up to 6 passes or until the rejected set stops changing. Held-out frames are never rejected. Each refit can take up to 200 iterations. Exit 2 if the rejected set is still changing after the last pass. Adds `num_rejected` and `frame_dropped` columns to the CSV and a `reject` block to `run_status.json`; with the option on, the `train` block covers kept corners only. 0 is off. |
-| `basalt_calibrate --gui-press` | Button names: `run_all`, `load_dataset`, `detect_corners`, `init_cam_intr`, `init_cam_poses`, `init_cam_extr`, `init_opt`, `optimize`, `save_calib`, `compute_vign` | None | With the GUI, presses these buttons in order at start, for example `--gui-press run_all`. An unknown name exits 1 before anything runs. Each press waits for corner detection to end. Refused with `--no-gui`. |
-| `basalt_calibrate --gui-quit` | Flag | Off | With the GUI, exits after `--gui-press` instead of opening the app. The presses carry on after one fails. Exit 1 if a pressed button could not do its work, else 2 if `run_all` saved but did not converge, else 0. No window opens, so it runs with no display, which is how the tests run the GUI. |
-| `basalt_calibrate --cam-topics` | Image topics of a ROS 2 bag | Every image topic, alphabetical | ROS 2 bags only, with or without the GUI. Calibrates only these topics; the order given sets the camera ids, so `--cam-types` follows the same order. One topic of a stereo bag gives a single-camera calibration. A topic that is not an image topic of the bag, a topic given twice, a topic holding whitespace, or the option with another dataset type exits 1. The dataset stamp records the list, so a corner cache made for other topics is refused. |
+| `basalt_calibrate --gui-press` | Button names: `run_all`, `load_dataset`, `detect_corners`, `init_cam_intr`, `init_cam_poses`, `init_cam_extr`, `init_opt`, `optimize`, `save_calib`, `compute_vign` | None | Presses these buttons in order at start, for example `--gui-press run_all`. An unknown name exits 1 before anything runs. Each press waits for corner detection to end. Refused with `--no-gui`. |
+| `basalt_calibrate --gui-quit` | Flag | Off | Exits after `--gui-press` instead of opening the app. The presses carry on after one fails. Exit 1 if a pressed button could not do its work, else 2 if `run_all` saved but did not converge, else 0. No window opens, so it runs with no display, which is how the tests run the buttons. |
+| `basalt_calibrate --cam-topics` | Image topics of a ROS 2 bag | Every image topic, alphabetical | ROS 2 bags only, with or without `--no-gui`. Calibrates only these topics; the order given sets the camera ids, so `--cam-types` follows the same order. One topic of a stereo bag gives a single-camera calibration. A topic that is not an image topic of the bag, a topic given twice, a topic holding whitespace, or the option with another dataset type exits 1. The dataset stamp records the list, so a corner cache made for other topics is refused. |
 | `basalt_calibrate_imu --cam-topics` | Image topics of a ROS 2 bag | Every image topic, alphabetical | Give the list the camera calibration in the result folder was made with. A bag whose camera count differs from `calibration.json` is refused at `load_dataset`. |
-| `basalt_calibrate_imu --gui-press` | Button names: `load_dataset`, `detect_corners`, `init_cam_poses`, `init_cam_imu`, `init_opt`, `optimize`, `init_mocap`, `save_calib`, `save_mocap_calib` | None | Presses these buttons in order at start and waits for each. An unknown name exits 1 before anything runs. Every button except `load_dataset` is refused until a dataset is loaded. `optimize` repeats until the solver converges, at most 200 iterations, with the panel's default options (except `opt_intr` with `--opt-intr`), then again with the camera-IMU time offset free unless `--no-opt-cam-time-offset` is given. `save_calib` and `init_mocap` are refused until `init_opt` has run, and `save_mocap_calib` until `init_mocap` has. |
+| `basalt_calibrate_imu --gui-press` | Button names: `load_dataset`, `detect_corners`, `init_cam_poses`, `init_cam_imu`, `init_opt`, `optimize`, `init_mocap`, `save_calib`, `save_mocap_calib`, `run_all` | None | Presses these buttons in order at start and waits for each. An unknown name exits 1 before anything runs. Every button except `load_dataset` is refused until a dataset is loaded. `optimize` repeats until the solver converges, at most 200 iterations, with the default options (except `opt_intr` with `--opt-intr`), then again with the camera-IMU time offset free unless `--no-opt-cam-time-offset` is given. `save_calib` and `init_mocap` are refused until `init_opt` has run, and `save_mocap_calib` until `init_mocap` has. |
 | `basalt_calibrate_imu --gui-quit` | Flag | Off | Exits after `--gui-press` instead of opening the app. The presses stop at the first that fails, so `save_calib` never follows a failed step. Exit 1 if a button could not do its work, 2 if `optimize` did not converge, else 0. No window opens, so it runs with no display. |
-| `basalt_calibrate_imu --opt-intr` | Flag | Off | Starts with `opt_intr` ticked, so `optimize` also changes the camera intrinsics. Not advised. Switched off again, with a warning, when the camera result has four distortion terms. |
-| `basalt_calibrate_imu --opt-cam-time-offset`, `--no-opt-cam-time-offset` | Flag | On | The `optimize` of `--gui-press` also estimates the camera-IMU time offset: it solves with the offset fixed until converged, then again with it free, at most 200 iterations each. The second solve also ends when, over 10 accepted steps, the cost falls by under 1e-5 of it, the offset moves under 0.001 ms and the camera positions under 0.01 mm. Writes `cam_time_offset_ns`, one value for all cameras. `--no-opt-cam-time-offset` keeps the value in `calibration.json`. No effect on the `--pangolin` window, where you tick `opt_cam_time_offset`; the app always runs the second solve. `--opt-cam-time-offset` without `optimize` in `--gui-press` exits 1. |
+| `basalt_calibrate_imu --opt-intr` | Flag | Off | With `--gui-press` only: `optimize` also changes the camera intrinsics. Not advised: it estimates the lens again from this recording and can put the IMU centimetres from its true position while the reprojection error still looks good. The app never does this. Switched off again, with a warning, when the camera result has four distortion terms. |
+| `basalt_calibrate_imu --opt-cam-time-offset`, `--no-opt-cam-time-offset` | Flag | On | The `optimize` of `--gui-press` also estimates the camera-IMU time offset: it solves with the offset fixed until converged, then again with it free, at most 200 iterations each. The second solve also ends when, over 10 accepted steps, the cost falls by under 1e-5 of it, the offset moves under 0.001 ms and the camera positions under 0.01 mm. Writes `cam_time_offset_ns`, one value for all cameras. `--no-opt-cam-time-offset` keeps the value in `calibration.json`. The app always runs the second solve. `--opt-cam-time-offset` without `optimize` or `run_all` in `--gui-press` exits 1. |
 | `--cam-types` | `pinhole`, `pinhole-radtan8`, `kb4`, `ds`, `eucm`, `ucm` | Required | One model per camera. For in-camera dewarped images (GoPro Linear) use `pinhole-radtan8` or `pinhole`; `kb4` starts as a fisheye and drops most frames. |
 
-- Images longer than 4000 px on one side may lose tags in detection with no error. On 5568 x 4872 GoPro stills, 17 of 152 frames got no pose and a quarter of the corners were missed; at `--downscale 2` every frame was used, and on the frames where both sizes found all 144 corners the error was the same. `basalt_calibrate` and `basalt_calibrate_imu` print one warning when detection meets such an image, on any camera and frame. It is not printed when a corner cache is loaded, and it goes to the terminal only, not the GUI. The 4000 px limit sits between the two sizes measured and is an estimate.
+- Images longer than 4000 px on one side may lose tags in detection with no error. On 5568 x 4872 GoPro stills, 17 of 152 frames got no pose and a quarter of the corners were missed; at `--downscale 2` every frame was used, and on the frames where both sizes found all 144 corners the error was the same. `basalt_calibrate` and `basalt_calibrate_imu` print one warning when detection meets such an image, on any camera and frame. It is not printed when a corner cache is loaded, and it goes to the terminal and the app's log. The 4000 px limit sits between the two sizes measured and is an estimate.
 - Peak memory is about 15 GB when detecting corners on 27 MP images with 8 threads, and 2.7 GB at `--downscale 2` with 8 threads pinned to 4 cores.
 - `--no-gui` also works for the stereo and multi-camera runs above.
 
@@ -374,7 +377,7 @@ cd $DEV_HOME/ros2_ws/build/basalt_ros2
 ./basalt_calibrate --no-gui --dataset-path <bag folder> --dataset-type bag2 --aprilgrid <aprilgrid.json> --result-path <result folder> --cam-types pinhole-radtan8 --cam-topics <image topic>
 ```
 
-To use the GUI, leave out `--no-gui` and press `run_all`.
+To use the app, leave out `--no-gui`, tick "This is the board I filmed", untick "Continue to the IMU step" and press RUN ALL.
 
 **2. Calibrate the camera to the IMU.** Reads the camera calibration from the result folder and writes `calibration.json` with the camera-to-IMU transform added, and `run_status_imu.json`.
 
@@ -383,7 +386,7 @@ cd $DEV_HOME/ros2_ws/build/basalt_ros2
 ./basalt_calibrate_imu --dataset-path <bag folder> --dataset-type bag2 --aprilgrid <aprilgrid.json> --result-path <result folder> --cam-topics <image topic> --gui-press load_dataset detect_corners init_cam_poses init_cam_imu init_opt optimize save_calib --gui-quit
 ```
 
-- To use the window instead, follow section 2.5 and add `--cam-topics`.
+- To use the app instead, follow section 2.5 and add `--cam-topics`.
 - Set the IMU noise flags for your IMU, from the table in section 2.5. Without them the BNO086 values are used.
 - Datasheet accuracy figures, such as 0.3 m/s^2 or 3.1 deg/s, are not noise densities. Used as noise they leave the camera-to-IMU translation at zero while the reprojection error still looks good.
 - Check `run_status_imu.json` as in section 2.5.
@@ -405,7 +408,7 @@ cd $DEV_HOME/ros2_ws/build/basalt_ros2
 
 ### 2.5 Step 2: IMU Stereo Calibration
 
-Use the **same recording** and **same `--result-path`** as Step 1. This presses the buttons of the window for you, in order, and shows no window:
+Use the **same recording** and **same `--result-path`** as Step 1. This presses the buttons for you, in order, without opening the app:
 
 ```bash
 cd $DEV_HOME/ros2_ws/build/basalt_ros2
@@ -450,16 +453,9 @@ python3 scripts/compare_calib.py <result folder>/calibration.json <other result 
 
 > Do not set `gyro-noise-std` above 0.002. It de-weights gyroscope measurements and prevents rotation constraints.
 
-**Or use the app.** Leave out `--gui-press` with its button names, and `--gui-quit`: tab 2's RUN IMU STEP does the steps below in order. **Or the older window,** with `--pangolin` added:
+**Or use the app.** Leave out `--gui-press` with its button names, and `--gui-quit`, then tick "This is the board I filmed" and press RUN IMU STEP on the "Camera + IMU calibration" tab. It does the same steps in order, the second solve for the camera time offset included.
 
-1. Press `load_dataset` → `detect_corners` → `init_cam_poses` → `init_cam_imu` → `init_opt`, each after the one before has finished in the terminal.
-2. Enable `opt_until_converge` → wait for "Optimization Converged !!" in the terminal.
-3. Enable `opt_cam_time_offset`, then `opt_until_converge` again → wait. This estimates the camera-IMU time offset. Do it after step 2, not before. The window has no step limit here, so on a long recording it may not stop by itself: untick `opt_until_converge` once `cam_time_offset_ns` in the terminal moves by under 1000 over 10 steps and `Current error` no longer falls.
-4. Press `save_calib`.
-
-> Leave `opt_intr` off. It estimates the lens again from this recording and can put the IMU centimetres from its true position while the reprojection error still looks good. With a four-term camera result it is switched off by itself; with any other result a warning says it changes the intrinsics.
-
-In the window, the spline plots (solid) should follow the raw IMU data (dashed).
+In the app's plots, the fitted accelerometer, gyroscope and position lines should follow the measured points.
 
 ### 2.6 Step 3: Merge Calibrations and Generate Deployment Files
 

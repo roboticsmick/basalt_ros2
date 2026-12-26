@@ -10,6 +10,14 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 - Calibration app, image view: zoom. Scroll over a picture to zoom about the pointer (up to x40), drag to move it, double click for the whole picture. Each camera zooms on its own and keeps its zoom from frame to frame; the caption gives the zoom. Marks stay at most 6 px on the screen, and past two screen pixels to one of the picture the pixels are drawn as squares. Pictures wider than 1600 px are sent scaled to 1600 px, so their zoom shows that scaled picture.
 
+### Changed
+
+- README section 2 describes the finished calibration app: the two tabs by name, the pictures with their key and zoom, the plots, "Fit vignette", "Single steps" and the per-camera results. Lines about the removed Pangolin window and `--pangolin` are gone.
+
+### Removed
+
+- `libglew-dev` from `scripts/install_ubuntu_deps.sh` and `glew` from `scripts/install_mac_os_deps.sh`; nothing in this package uses OpenGL since the Pangolin window was removed.
+
 ### Fixed
 
 - Calibration app, image view key: the "first guess" mark had no entry in the key, and it was a small ring that differed from a used corner only by size and colour; it is now a filled dot with its own entry. The key drew "solved" larger than the picture does. The key now names only the marks whose View tick boxes are on.
