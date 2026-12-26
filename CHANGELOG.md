@@ -8,9 +8,13 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Added
 
+- Calibration app, tab 2: the plots "Accel", "Gyro", "Position" and "Rotation error", beside "Solver error". Accel and Gyro show the IMU readings as dots once the corners of the recording are found, and after a solve the readings the solved motion gives as lines. Position shows the IMU position worked out from the grid in camera 0 as dots and the solved motion as lines. Rotation error is the angle between the two orientations. A time without a value is a gap; the old Pangolin window drew 0 there. A recording longer than 4000 readings shows every Nth one, readings and solved values at the same times.
+- `GET /api/plots?step=imu`: times, readings and solved values of those plots as JSON, behind the token. It answers 404 before the IMU step has read a recording, and for one without IMU readings.
+- `MotionPlots` in `calibration_helper.h` and `CalibOverlay::motion`; `CalibApp::plots()`, which replaces `anglePlots()` and serves both steps.
+- `scripts/page_check_calib_app.py --plots` also checks the four plots of tab 2 when the app holds a solved IMU step.
 - Calibration app, tab 1: the plots "Error by angle" and "Error by direction". They show each camera's mean reprojection error against the angle between a corner and the optical axis, and against the direction around the axis (0 degrees is down in the picture, 90 degrees is right), in 2 degree bins. They count the corners of `mean_px` in `run_status.json`: frames without a pose, held-out frames and corners left out by `--reject-px` are not counted. A bin with fewer than 4 corners is not drawn, and the x axis shows only the part that has points. The plots are made from a step run in this app, so a result from an earlier session shows "No data yet" until the camera step is run again.
 - `GET /api/plots?step=camera`: bin centres, mean error and corner count of both plots as JSON, behind the token.
-- `AngleErrorBins` and `addAngleErrors` in `calibration_helper.h` and `CalibOverlay::angle_errors`; `CalibApp::anglePlots()`.
+- `AngleErrorBins` and `addAngleErrors` in `calibration_helper.h` and `CalibOverlay::angle_errors`.
 - `scripts/page_check_calib_app.py --plots`: checks in Chrome that both plots are drawn for each camera with every point inside the axes.
 - `scripts/page_check_calib_app.py --options`: checks in Chrome that the two option tick boxes turn their option on and off while the number stays in the field, and that "Lens model" in Options sets every camera's lens model.
 

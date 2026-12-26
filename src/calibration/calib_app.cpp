@@ -578,6 +578,53 @@ nlohmann::json viewSummary(const std::shared_ptr<const CalibOverlay> &view) {
           {"solved", view->solved}};
 }
 
+/// @brief A series for the page: NaN becomes null, and values keep six
+/// decimals, which is finer than a plot shows and a third of the text.
+nlohmann::json seriesJson(const std::vector<double> &values) {
+  nlohmann::json out = nlohmann::json::array();
+  for (const double v : values) {
+    if (std::isfinite(v)) {
+      out.push_back(std::round(v * 1e6) / 1e6);
+    } else {
+      out.push_back(nullptr);
+    }
+  }
+  return out;
+}
+
+/// @brief The x, y and z series of one quantity.
+nlohmann::json axesJson(const MotionPlots::Axes &axes) {
+  return nlohmann::json::array(
+      {seriesJson(axes[0]), seriesJson(axes[1]), seriesJson(axes[2])});
+}
+
+/// @brief Readings against the fitted motion, see CalibApp::plots.
+/// @return null when the recording has no IMU readings.
+nlohmann::json motionJson(const MotionPlots &m) {
+  if (m.imu_t_s.empty()) return nullptr;
+  for (size_t k = 0; k < 3; k++) {
+    BASALT_ASSERT(m.accel_raw[k].size() == m.imu_t_s.size() &&
+                  m.accel_fit[k].size() == m.imu_t_s.size());
+    BASALT_ASSERT(m.gyro_raw[k].size() == m.imu_t_s.size() &&
+                  m.gyro_fit[k].size() == m.imu_t_s.size());
+    BASALT_ASSERT(m.position_measured[k].size() == m.pose_t_s.size() &&
+                  m.position_fit[k].size() == m.pose_t_s.size());
+  }
+  BASALT_ASSERT(m.rotation_error_deg.size() == m.pose_t_s.size());
+  return {{"ok", true},
+          {"imu",
+           {{"t", seriesJson(m.imu_t_s)},
+            {"accel",
+             {{"raw", axesJson(m.accel_raw)}, {"fit", axesJson(m.accel_fit)}}},
+            {"gyro",
+             {{"raw", axesJson(m.gyro_raw)}, {"fit", axesJson(m.gyro_fit)}}}}},
+          {"pose",
+           {{"t", seriesJson(m.pose_t_s)},
+            {"measured", axesJson(m.position_measured)},
+            {"fit", axesJson(m.position_fit)},
+            {"rotation_error_deg", seriesJson(m.rotation_error_deg)}}}};
+}
+
 /// @brief One plot's bins as bin centres, means and counts.
 /// @param first_deg lower edge of bin 0, degrees.
 template <size_t N>
@@ -685,13 +732,15 @@ void CalibApp::dropImuView() {
   BASALT_ASSERT(has_recording);
 }
 
-nlohmann::json CalibApp::anglePlots(const std::string &step) const {
+nlohmann::json CalibApp::plots(const std::string &step) const {
   std::shared_ptr<const CalibOverlay> view;
   {
     const std::lock_guard<std::mutex> lock(mutex_);
     view = view_[step == "imu" ? 1 : 0];
   }
-  if (!view || view->angle_errors.empty()) return nullptr;
+  if (!view) return nullptr;
+  if (step == "imu") return motionJson(view->motion);
+  if (view->angle_errors.empty()) return nullptr;
   BASALT_ASSERT(view->angle_errors.size() == view->num_cams);
   nlohmann::json cams = nlohmann::json::array();
   for (const AngleErrorBins &b : view->angle_errors) {

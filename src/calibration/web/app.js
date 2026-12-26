@@ -19,9 +19,14 @@ let plotKind = { cam: 'solver', imu: 'solver' };
 let plot = null;
 let report = null;     // per-image errors of the camera step
 let reportTime = null;
-let anglePlots = null; // error by angle and by direction of the camera step
-let anglePlotsId = -1;  // S.view.id anglePlots was fetched for
-let anglePlotsWait = null;  // the request under way: { id, reply }
+// Plots the app works out for a step: error by angle and by direction for
+// the camera step, readings against the fitted motion for the IMU step.
+// id is the S.view.id data was fetched for, wait the request under way.
+const stepPlots = { camera: { data: null, id: -1, wait: null }, imu: { data: null, id: -1, wait: null } };
+// Tab 2's motion plots: name and unit.
+const MOTION_PLOTS = { accel: ['Accel', 'm/s²'], gyro: ['Gyro', 'rad/s'], pos: ['Position', 'm'], rot: ['Rotation error', 'degrees'] };
+let plotDrawn = null;  // { step, kind, id } of the step plot on screen
+let plotLegendRoom = 30;  // px kept under the plot for uPlot's own legend
 const histories = { camera: [], imu: [] };
 const logLines = [];
 let lastEvent = Date.now();
@@ -43,6 +48,8 @@ function el(tag, attrs, ...children) {
   return e;
 }
 
+const NO_ANSWER = 'the calibration program did not answer';
+
 async function api(path, body) {
   const opt = { headers: { 'X-Calib-Token': TOKEN } };
   if (body !== undefined) {
@@ -56,7 +63,7 @@ async function api(path, body) {
     if (!r.ok && j.ok === undefined) j.ok = false;
     return j;
   } catch (e) {
-    return { ok: false, error: 'the calibration program did not answer' };
+    return { ok: false, error: NO_ANSWER };
   }
 }
 
@@ -786,7 +793,7 @@ function render() {
 
 function renderPlotTabs(step) {
   const tabs = $('plottabs');
-  const kinds = step === 'camera' ? [['solver', 'Solver error'], ['image', 'Error per image'], ['angle', 'Error by angle'], ['dir', 'Error by direction']] : [['solver', 'Solver error']];
+  const kinds = step === 'camera' ? [['solver', 'Solver error'], ['image', 'Error per image'], ['angle', 'Error by angle'], ['dir', 'Error by direction']] : [['solver', 'Solver error'], ...Object.entries(MOTION_PLOTS).map(([k, v]) => [k, v[0]])];
   if (tabs.dataset.step === step) return;
   tabs.dataset.step = step;
   tabs.replaceChildren(...kinds.map(([k, name]) => el('button', { 'data-kind': k, class: plotKind[tab] === k ? 'on' : '',
@@ -803,23 +810,61 @@ async function loadReport() {
   reportTime = r.time;
 }
 
-/** Fetch the error by angle and by direction once for each state of the view. */
-async function loadAnglePlots() {
+/** Fetch a step's plots once for each state of the view. */
+async function loadStepPlots(step) {
+  const sp = stepPlots[step];
   const id = S.view ? S.view.id : -1;
-  if (id === anglePlotsId) return;
+  if (id === sp.id) return;
   // One request for each state of the view, however many draws wait for it.
-  if (!anglePlotsWait || anglePlotsWait.id !== id) {
-    const v = S.view ? S.view.camera : null;
-    // Asked only when the step has a solve.
-    anglePlotsWait = { id, reply: v && v.solved ? api('/api/plots?step=camera') : Promise.resolve(null) };
+  if (!sp.wait || sp.wait.id !== id) {
+    const v = S.view ? S.view[step] : null;
+    // The camera step has plots once it has a solve. The IMU step shows its
+    // readings as soon as the recording is read.
+    const has = v && (step === 'imu' || v.solved);
+    sp.wait = { id, reply: has ? api('/api/plots?step=' + step) : Promise.resolve(null) };
   }
-  const wait = anglePlotsWait;
+  const wait = sp.wait;
   const p = await wait.reply;
-  if (anglePlotsWait !== wait) return;  // a newer state of the view owns the plots
-  anglePlotsWait = null;
-  anglePlots = p && p.ok ? p : null;
-  // A refusal is tried again at the next draw.
-  if (!p || p.ok) anglePlotsId = id;
+  if (sp.wait !== wait) return;  // a newer state of the view owns the plots
+  sp.wait = null;
+  sp.data = p && p.ok ? p : null;
+  // WHY: only a request the app did not answer is tried again at the next
+  // draw. "No plots" stands for this state of the view, or a recording
+  // without IMU readings would be asked about at every piece of news.
+  if (!p || p.ok || p.error !== NO_ANSWER) sp.id = id;
+}
+
+/** True for a plot made from a step's plots and not from the solver's history or the report. */
+function isStepPlot(step, kind) {
+  return step === 'camera' ? kind === 'angle' || kind === 'dir' : kind in MOTION_PLOTS;
+}
+
+/** Data and series of one of tab 2's motion plots, or null when there is none. */
+function motionPlotData(m, kind, colours) {
+  const xyz = ['x', 'y', 'z'].map((axis, i) => [colours[i], axis]);
+  const base = { xLabel: 'time, s', yLabel: MOTION_PLOTS[kind][1], legend: xyz };
+  if (kind === 'rot') {
+    const e = m.pose.rotation_error_deg;
+    if (!e.some((v) => v !== null)) return null;
+    return { ...base, legend: [[colours[0], 'angle between the solved motion and the pose from the grid']], data: [m.pose.t, e], series: [{}, { label: 'fitted against measured', stroke: colours[0], width: 2, spanGaps: false }] };
+  }
+  // Dots are what was measured, lines what the solved motion gives.
+  const [t, dots, lines, dotName] = kind === 'pos' ? [m.pose.t, m.pose.measured, m.pose.fit, 'from the grid'] : [m.imu.t, m.imu[kind].raw, m.imu[kind].fit, 'reading'];
+  if (!t.length) return null;
+  const series = [{}];
+  const data = [t];
+  ['x', 'y', 'z'].forEach((axis, i) => {
+    data.push(dots[i]);
+    series.push({ label: `${axis} ${dotName}`, stroke: colours[i], width: 0, points: { show: true, size: 2, fill: colours[i] + '99', stroke: colours[i] + '99' } });
+  });
+  // A line is listed only when the motion has a value, so the readings alone show before a solve.
+  ['x', 'y', 'z'].forEach((axis, i) => {
+    if (!lines[i].some((v) => v !== null)) return;
+    data.push(lines[i]);
+    series.push({ label: `${axis} fitted`, stroke: colours[i], width: 2, spanGaps: false, points: { show: false } });
+  });
+  const dotsAre = kind === 'pos' ? 'from the grid in camera 0' : 'readings';
+  return { ...base, data, series, note: data.length > 4 ? `dots: ${dotsAre}, lines: solved motion` : `dots: ${dotsAre}` };
 }
 
 // A bin with fewer corners than this is not drawn: its mean is noise.
@@ -828,8 +873,13 @@ const MIN_BIN_CORNERS = 4;
 /** Data and series for the chosen plot, or null when there is none. */
 async function plotData(step) {
   const colours = ['#3399f3', '#ff0083', '#0CFFE1', '#ffd93d'];
-  if ((plotKind[tab] === 'angle' || plotKind[tab] === 'dir') && step === 'camera') {
-    await loadAnglePlots();
+  if (step === 'imu' && isStepPlot(step, plotKind[tab])) {
+    await loadStepPlots('imu');
+    return stepPlots.imu.data ? motionPlotData(stepPlots.imu.data, plotKind[tab], colours) : null;
+  }
+  if (step === 'camera' && isStepPlot(step, plotKind[tab])) {
+    await loadStepPlots('camera');
+    const anglePlots = stepPlots.camera.data;
     if (!anglePlots || !anglePlots.cams.length) return null;
     const key = plotKind[tab] === 'angle' ? 'angle' : 'direction';
     const x = anglePlots.cams[0][key].x;
@@ -869,23 +919,47 @@ async function drawPlot() {
   if (!S || tab === 'open') return;
   const seq = ++drawSeq;
   const step = tab === 'imu' ? 'imu' : 'camera';
+  const kind = plotKind[tab];
   if (plot) { plot.destroy(); plot = null; }
+  plotDrawn = null;
   const d = await plotData(step);
   // A newer draw started meanwhile; it owns the plot.
   if (seq !== drawSeq) return;
+  if (isStepPlot(step, kind)) plotDrawn = { step, kind, id: stepPlots[step].id };
   $('plot-empty').hidden = !!d;
+  // WHY: uPlot's own legend takes a line for each series and does not fit
+  // the box with six of them; these plots name their colours in one line.
+  const legend = $('plot-legend');
+  legend.hidden = !d || !d.legend;
+  legend.replaceChildren(...(d && d.legend ? d.legend.map(([colour, text]) => {
+    const dot = el('i');
+    dot.style.background = colour;
+    return el('span', {}, dot, text);
+  }) : []), ...(d && d.note ? [el('span', {}, d.note)] : []));
   if (!d) return;
   if (plot) { plot.destroy(); plot = null; }
+  plotLegendRoom = d.legend ? 0 : 30;
   const rect = $('plot').getBoundingClientRect();
   plot = new uPlot({
-    width: Math.max(200, rect.width), height: Math.max(120, rect.height - 30),
-    series: d.series, axes: [{ stroke: '#a9adc4', grid: { stroke: '#333344' }, label: d.xLabel }, { stroke: '#a9adc4', grid: { stroke: '#333344' }, label: 'px' }],
+    width: Math.max(200, rect.width), height: Math.max(120, rect.height - plotLegendRoom),
+    series: d.series, axes: [{ stroke: '#a9adc4', grid: { stroke: '#333344' }, label: d.xLabel }, { stroke: '#a9adc4', grid: { stroke: '#333344' }, label: d.yLabel || 'px' }],
     // Auto range: the axes always hold every point (checklist 12a).
-    scales: { x: { time: false }, y: { auto: true } }, legend: { show: d.series.length > 2 },
+    scales: { x: { time: false }, y: { auto: true } }, legend: { show: d.series.length > 2 && !d.legend },
   }, d.data, $('plot'));
 }
 
-new ResizeObserver(() => { if (plot) { const r = $('plot').getBoundingClientRect(); plot.setSize({ width: Math.max(200, r.width), height: Math.max(120, r.height - 30) }); } }).observe($('plot'));
+/** Redraw after news from the app, unless the plot on screen is a step plot of the view as it still is. */
+function refreshPlot() {
+  const step = tab === 'imu' ? 'imu' : 'camera';
+  // WHY: a step plot changes only with the view, and the app sends news many
+  // times a second while it solves; building a plot of thousands of points
+  // each time would stall the page.
+  const d = plotDrawn;
+  if (d && d.step === step && d.kind === plotKind[tab] && S.view && d.id === S.view.id) return;
+  drawPlot();
+}
+
+new ResizeObserver(() => { if (plot) { const r = $('plot').getBoundingClientRect(); plot.setSize({ width: Math.max(200, r.width), height: Math.max(120, r.height - plotLegendRoom) }); } }).observe($('plot'));
 
 // ---------- folder browser ----------
 
@@ -1012,7 +1086,7 @@ function onState(s) {
   if (p.step && p.history) histories[p.step] = p.history;
   if (!formLoaded) { formLoaded = true; fillForm(); }
   render();
-  if (tab !== 'open' && (S.running || prevRunning)) drawPlot();
+  if (tab !== 'open' && (S.running || prevRunning)) refreshPlot();
   if (prevRunning && !S.running) loadRecent();
   if (prevRunning && !S.running && p.job === 'done' && p.step === 'imu') setTab('imu');
 }

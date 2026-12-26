@@ -718,6 +718,78 @@ inline void addAngleErrors(
   }
 }
 
+/// @brief Readings against the fitted motion of the camera + IMU step, for the
+/// plots "Accel", "Gyro", "Position" and "Rotation error". Every series of a
+/// group has one value per time; a value that does not exist is NaN.
+struct MotionPlots {
+  /// Most samples kept of a series, so a long recording stays quick to send
+  /// and to draw.
+  static constexpr size_t MAX_SAMPLES = 4000;
+  using Axes = std::array<std::vector<double>, 3>;  //!< x, y, z
+
+  std::vector<double> imu_t_s;  //!< seconds after the first IMU reading
+  Axes accel_raw;               //!< accelerometer readings, m/s^2
+  Axes accel_fit;  //!< what the fitted motion makes it read, m/s^2
+  Axes gyro_raw;   //!< gyro readings, rad/s
+  Axes gyro_fit;   //!< what the fitted motion makes it read, rad/s
+
+  /// Image stamps, without the camera time offset, on the same zero as
+  /// imu_t_s; negative for an image before the first IMU reading.
+  std::vector<double> pose_t_s;
+  Axes position_measured;  //!< IMU position from the grid in camera 0, m
+  Axes position_fit;       //!< IMU position of the fitted motion, m
+  /// Angle between the measured and the fitted orientation, degrees.
+  std::vector<double> rotation_error_deg;
+
+  /// @brief Step that thins n samples to at most MAX_SAMPLES.
+  /// @return 1 when n fits, else the smallest step that does.
+  static size_t stride(size_t n) {
+    return n <= MAX_SAMPLES ? 1 : (n + MAX_SAMPLES - 1) / MAX_SAMPLES;
+  }
+
+  /// @brief Add the readings of one IMU time.
+  /// @param t_s seconds after the first IMU reading.
+  /// @param accel accelerometer reading, m/s^2.
+  /// @param accel_fitted what the fitted motion makes it read, m/s^2; NaN
+  /// where the motion has no value.
+  /// @param gyro gyro reading, rad/s.
+  /// @param gyro_fitted what the fitted motion makes it read, rad/s; NaN
+  /// where the motion has no value.
+  void addImu(double t_s, const Eigen::Vector3d& accel,
+              const Eigen::Vector3d& accel_fitted, const Eigen::Vector3d& gyro,
+              const Eigen::Vector3d& gyro_fitted) {
+    BASALT_ASSERT(std::isfinite(t_s));
+    BASALT_ASSERT(imu_t_s.size() < MAX_SAMPLES);
+    imu_t_s.push_back(t_s);
+    for (size_t k = 0; k < 3; k++) {
+      accel_raw[k].push_back(accel[k]);
+      accel_fit[k].push_back(accel_fitted[k]);
+      gyro_raw[k].push_back(gyro[k]);
+      gyro_fit[k].push_back(gyro_fitted[k]);
+    }
+  }
+
+  /// @brief Add the positions of one image time.
+  /// @param t_s image stamp, seconds after the first IMU reading.
+  /// @param measured IMU position from the grid, m; NaN for a frame without a
+  /// pose.
+  /// @param fitted IMU position of the fitted motion, m; NaN where the motion
+  /// has no value.
+  /// @param error_deg angle between the two orientations, degrees; NaN unless
+  /// both exist.
+  void addPose(double t_s, const Eigen::Vector3d& measured,
+               const Eigen::Vector3d& fitted, double error_deg) {
+    BASALT_ASSERT(std::isfinite(t_s));
+    BASALT_ASSERT(pose_t_s.size() < MAX_SAMPLES);
+    pose_t_s.push_back(t_s);
+    for (size_t k = 0; k < 3; k++) {
+      position_measured[k].push_back(measured[k]);
+      position_fit[k].push_back(fitted[k]);
+    }
+    rotation_error_deg.push_back(error_deg);
+  }
+};
+
 /// @brief Everything an image view draws for one calibration step. Built by
 /// the thread that owns the calibrator and never changed afterwards, so any
 /// thread may read it.
@@ -729,6 +801,9 @@ struct CalibOverlay {
   /// Error by angle and by direction, one entry per camera, over the corners
   /// the solve used. Empty when the step has no solve or no such plots.
   std::vector<AngleErrorBins> angle_errors;
+  /// Readings and fitted motion of the camera + IMU step. Empty for the
+  /// camera step and for a recording without IMU readings.
+  MotionPlots motion;
 
   /// @brief Marks of one frame and camera.
   /// @return an empty set when the frame has none.

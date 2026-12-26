@@ -441,16 +441,27 @@ def show_frame(page: Page, frame: int) -> float:
 # What a plot of tab 1 shows: its tab's name, the text under the x axis, and the axis ends it must stay inside.
 ANGLE_PLOTS = {'angle': ('Error by angle', 'angle from the centre, degrees', 0.0, 180.0),
                'dir': ('Error by direction', 'direction around the centre, degrees (0 = down, 90 = right)', -180.0, 180.0)}
-# The drawn plot: series, points and the range of each axis. `plot` and `plotKind` are the page's own variables.
+# The drawn plot: series, points and the range of each axis. `plot`, `plotKind` and `tab` are the page's own
+# variables.
 PLOT_JS = """() => (!plot || !document.getElementById('plot-empty').hidden ? null : {
-  kind: plotKind.cam, series: plot.series.length - 1,
+  kind: plotKind[tab], series: plot.series.length - 1,
   points: plot.data.slice(1).map((y) => y.filter((v) => v !== null).length),
   lowest: Math.min(...plot.data.slice(1).flat().filter((v) => v !== null)),
   highest: Math.max(...plot.data.slice(1).flat().filter((v) => v !== null)),
   x: [plot.scales.x.min, plot.scales.x.max], y: [plot.scales.y.min, plot.scales.y.max],
   first: plot.data[0][0], last: plot.data[0][plot.data[0].length - 1],
   ends_drawn: [0, plot.data[0].length - 1].every((j) => plot.data.slice(1).some((y) => y[j] !== null)),
-  label: plot.axes[0].label })"""
+  label: plot.axes[0].label, y_label: plot.axes[1].label,
+  names: plot.series.slice(1).map((s) => s.label),
+  legend: document.getElementById('plot-legend').hidden ? null : document.getElementById('plot-legend').innerText,
+  overflow: Math.round(plot.root.getBoundingClientRect().bottom - document.getElementById('plot').getBoundingClientRect().bottom) })"""
+# What a plot of tab 2 shows: its tab's name, the text beside the y axis, and its series when a solve exists.
+MOTION_SERIES = [f'{axis} {what}' for what in ('reading', 'fitted') for axis in 'xyz']
+MOTION_LEGEND = {'accel': 'readings', 'gyro': 'readings', 'pos': 'from the grid', 'rot': 'angle between'}
+MOTION_PLOTS = {'accel': ('Accel', 'm/s²', MOTION_SERIES),
+                'gyro': ('Gyro', 'rad/s', MOTION_SERIES),
+                'pos': ('Position', 'm', [f'{axis} {what}' for what in ('from the grid', 'fitted') for axis in 'xyz']),
+                'rot': ('Rotation error', 'degrees', ['fitted against measured'])}
 
 
 def check_angle_plots(page: Page, problems: list[str], shots: Path | None, size: str) -> dict:
@@ -464,21 +475,8 @@ def check_angle_plots(page: Page, problems: list[str], shots: Path | None, size:
     cams = view['cams']
     seen: dict = {}
     for kind, (name, label, low, high) in ANGLE_PLOTS.items():
-        button = page.locator(f'#plottabs button[data-kind="{kind}"]')
-        if button.count() != 1 or button.inner_text() != name:
-            problems.append(f'plots: no plot tab named "{name}"')
-            continue
-        button.click()
-        drawn = None
-        deadline = time.monotonic() + 20
-        # NOTE: not page.wait_for_function, which the page's script rules refuse.
-        while time.monotonic() < deadline:
-            drawn = page.evaluate(PLOT_JS)
-            if drawn and drawn['kind'] == kind:
-                break
-            page.wait_for_timeout(20)
-        if not drawn or drawn['kind'] != kind:
-            problems.append(f'plots: "{name}" was not drawn')
+        drawn = _draw_plot(page, kind, name, problems)
+        if not drawn:
             continue
         seen[kind] = drawn
         if drawn['series'] != cams or min(drawn['points']) == 0:
@@ -492,6 +490,52 @@ def check_angle_plots(page: Page, problems: list[str], shots: Path | None, size:
             problems.append(f'plots: "{name}" has an end of its x axis with no point')
         if not (drawn['y'][0] <= drawn['lowest'] and drawn['highest'] <= drawn['y'][1]) or drawn['lowest'] < 0:
             problems.append(f'plots: "{name}" has points from {drawn["lowest"]} to {drawn["highest"]} px on the y axis {drawn["y"]}')
+    return seen
+
+
+def _draw_plot(page: Page, kind: str, name: str, problems: list[str]) -> dict | None:
+    """Press a plot tab and wait until that plot is drawn."""
+    button = page.locator(f'#plottabs button[data-kind="{kind}"]')
+    if button.count() != 1 or button.inner_text() != name:
+        problems.append(f'plots: no plot tab named "{name}"')
+        return None
+    button.click()
+    deadline = time.monotonic() + 20
+    # NOTE: not page.wait_for_function, which the page's script rules refuse.
+    while time.monotonic() < deadline:
+        drawn = page.evaluate(PLOT_JS)
+        if drawn and drawn['kind'] == kind:
+            return drawn
+        page.wait_for_timeout(20)
+    problems.append(f'plots: "{name}" was not drawn')
+    return None
+
+
+def check_motion_plots(page: Page, problems: list[str], shots: Path | None, size: str) -> dict:
+    """Checklist 15d: tab 2 draws "Accel", "Gyro", "Position" and "Rotation error"
+    with readings and fitted values, every point inside the axes."""
+    view = state(page)['view']['imu']
+    if not view or not view['solved']:
+        return {}
+    go(page, 'imu')
+    seen: dict = {}
+    for kind, (name, unit, names) in MOTION_PLOTS.items():
+        drawn = _draw_plot(page, kind, name, problems)
+        if not drawn:
+            continue
+        seen[kind] = drawn
+        shot(page, shots, f'{size}_plot_{kind}')
+        if drawn['names'] != names or min(drawn['points']) < 10:
+            problems.append(f'plots: "{name}" has the series {drawn["names"]} with {drawn["points"]} points')
+        # WHY: uPlot's own legend of six series ran out of the plot's box; the page names the colours in a line.
+        if drawn['overflow'] > 1 or MOTION_LEGEND[kind] not in (drawn['legend'] or ''):
+            problems.append(f'plots: "{name}" runs {drawn["overflow"]} px out of its box, or its legend reads "{drawn["legend"]}"')
+        if drawn['label'] != 'time, s' or drawn['y_label'] != unit:
+            problems.append(f'plots: "{name}" has the axis texts "{drawn["label"]}" and "{drawn["y_label"]}"')
+        if not (drawn['x'][0] <= drawn['first'] < drawn['last'] <= drawn['x'][1]):
+            problems.append(f'plots: "{name}" has points from {drawn["first"]} to {drawn["last"]} s on the x axis {drawn["x"]}')
+        if not (drawn['y'][0] <= drawn['lowest'] and drawn['highest'] <= drawn['y'][1]):
+            problems.append(f'plots: "{name}" has points from {drawn["lowest"]} to {drawn["highest"]} on the y axis {drawn["y"]}')
     return seen
 
 
@@ -669,7 +713,8 @@ def main() -> int:
     ap.add_argument('--image-view', action='store_true',
                     help='check the pictures and marks of each tab whose step has run in this app')
     ap.add_argument('--plots', action='store_true',
-                    help='check the plots "Error by angle" and "Error by direction" of a camera step run in this app')
+                    help='check the plots "Error by angle" and "Error by direction" of a camera step run in this app, '
+                         'and the four motion plots of tab 2 when it also holds a solved IMU step')
     ap.add_argument('--options', action='store_true',
                     help='check the tick boxes of "Drop corners above" and "Hold out every Nth frame", and "Lens model"')
     ap.add_argument('--frame-ms', type=float, default=100.0, help='longest time one frame may take, ms')
@@ -733,6 +778,10 @@ def main() -> int:
             if args.plots and size == args.sizes.split(',')[0]:
                 plots = check_angle_plots(page, problems, args.shots, size)
                 check_layout(page, f'{size} plots', errors, problems)
+                motion = check_motion_plots(page, problems, args.shots, size)
+                if motion:
+                    plots.update(motion)
+                    check_layout(page, f'{size} motion plots', errors, problems)
             page.close()
         if args.mockup:
             compare_with_mockup(browser, args.url, args.mockup, args.compare, args.setup, problems)

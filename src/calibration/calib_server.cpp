@@ -341,7 +341,7 @@ void addViewRoutes(httplib::Server &svr, CalibApp &app) {
     if (step != "camera" && step != "imu") {
       return sendError(res, "say which step");
     }
-    const nlohmann::json plots = app.anglePlots(step);
+    const nlohmann::json plots = app.plots(step);
     if (plots.is_null()) {
       return sendError(res, "there are no plots to show", 404);
     }

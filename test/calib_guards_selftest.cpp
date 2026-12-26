@@ -329,6 +329,42 @@ bool frameOverlayMarks() {
   return check(ok, "frame_overlay_marks");
 }
 
+/// 15d: thinning keeps every sample of a short recording and never more than
+/// the limit of a long one, and a kept sample lands in every series.
+bool motionPlotsThinning() {
+  using Plots = basalt::MotionPlots;
+  const size_t max = Plots::MAX_SAMPLES;
+  bool ok = Plots::stride(0) == 1 && Plots::stride(1) == 1 &&
+            Plots::stride(max) == 1 && Plots::stride(max + 1) == 2 &&
+            Plots::stride(2 * max) == 2 && Plots::stride(2 * max + 1) == 3;
+  const size_t sizes[] = {max - 1, max, max + 1, 3 * max - 1, 25 * max + 7};
+  for (const size_t n : sizes) {
+    const size_t step = Plots::stride(n);
+    const size_t kept = (n + step - 1) / step;
+    // Never over the limit, and no coarser than needed.
+    ok = ok && kept <= max && (step == 1 || (n + step - 2) / (step - 1) > max);
+  }
+
+  Plots plots;
+  const Eigen::Vector3d none =
+      Eigen::Vector3d::Constant(std::numeric_limits<double>::quiet_NaN());
+  plots.addImu(0.5, Eigen::Vector3d(1, 2, 3), none, Eigen::Vector3d(4, 5, 6),
+               Eigen::Vector3d(7, 8, 9));
+  plots.addPose(0.25, none, Eigen::Vector3d(1, 2, 3), none[0]);
+  ok = ok && plots.imu_t_s.size() == 1 && plots.pose_t_s.size() == 1 &&
+       plots.rotation_error_deg.size() == 1;
+  for (size_t k = 0; k < 3; k++) {
+    ok = ok && plots.accel_raw[k].size() == 1 &&
+         plots.accel_raw[k][0] == static_cast<double>(k + 1) &&
+         std::isnan(plots.accel_fit[k][0]) &&
+         plots.gyro_raw[k][0] == static_cast<double>(k + 4) &&
+         plots.gyro_fit[k][0] == static_cast<double>(k + 7) &&
+         std::isnan(plots.position_measured[k][0]) &&
+         plots.position_fit[k][0] == static_cast<double>(k + 1);
+  }
+  return check(ok, "motion_plots_thinning");
+}
+
 /// 15c: every corner lands in one bin of each plot, the bin centres stay
 /// inside the axes, and the two angles at the very end of an axis do not
 /// fall off it.
@@ -2230,6 +2266,7 @@ int main() {
   if (!frameOverlayStateCase()) return 1;
   if (!frameOverlayMarks()) return 1;
   if (!angleErrorBins()) return 1;
+  if (!motionPlotsThinning()) return 1;
   if (!angleErrorsOfAFrame()) return 1;
   if (!costDropDecision()) return 1;
   if (!fixedIntrinsicsStayFixed()) return 1;

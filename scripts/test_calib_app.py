@@ -20,7 +20,7 @@ import numpy.typing as npt
 import pytest
 
 from test_mono_euroc_calibrate import (BAG_TOPICS, BINARY, IMU_BINARY, IMU_IN_CAMERA, _aprilgrid, _board_texture, _camera_stage,
-                                       _corner_pixels, _mono_dataset, _motion_pose, _outlier_frames,
+                                       _corner_pixels, _imu_in_board, _imu_sample, _mono_dataset, _motion_pose, _outlier_frames,
                                        _pairs_with_a_wider_held_out_rig, _render, _render_set, _run, _run_bag,
                                        _shuffled_frames, _stereo_dataset, _true_corners, _write_bag,
                                        _write_motion_bag)
@@ -443,12 +443,72 @@ def _off_a_corner(points: list[list[float]], corners: npt.NDArray[np.float64]) -
     return float(d.min(axis=1).max())
 
 
+LATE_BAG_IMU_SKIP = 12   # IMU samples left out at the start of late_bag
+LATE_BAG_IMU_HZ = 200
+
+
+def _check_motion_plots(app: App, frames: int) -> None:
+    """Checklist 15d: tab 2's plots hold the IMU readings and, beside them, what the solved motion gives.
+
+    late_bag is made from a known motion, so the fitted values are compared with that motion itself: gravity
+    left out, the wrong frame or the wrong time for a sample show as an error many times the limit. The bag's
+    IMU has no bias, so a solved bias that is not put back on would pass.
+    """
+    assert app.request('GET', '/api/plots?step=imu', token=False)[0] == 403
+    status, plots = app.request('GET', '/api/plots?step=imu')
+    assert status == 200 and plots['ok'], plots
+    imu, pose = plots['imu'], plots['pose']
+    # Time 0 is the first IMU reading, which is sample LATE_BAG_IMU_SKIP of the motion.
+    first_s = LATE_BAG_IMU_SKIP / LATE_BAG_IMU_HZ
+    n = int(12.0 * LATE_BAG_IMU_HZ) - LATE_BAG_IMU_SKIP
+    assert len(imu['t']) == n and imu['t'][0] == 0 and imu['t'] == sorted(imu['t'])
+    assert imu['t'][-1] == pytest.approx((n - 1) / LATE_BAG_IMU_HZ, abs=1e-6)
+    truth = [_imu_sample(t + first_s, IMU_IN_CAMERA) for t in imu['t']]
+    for key, column, raw_limit, fit_limit in (('accel', 1, 0.05, MOTION_ACCEL_FIT), ('gyro', 0, 0.003, MOTION_GYRO_FIT)):
+        for axis in range(3):
+            raw, fit = imu[key]['raw'][axis], imu[key]['fit'][axis]
+            assert len(raw) == len(fit) == n and None not in raw, (key, axis)
+            want = np.array([sample[column][axis] for sample in truth])
+            assert np.abs(np.array(raw) - want).max() < raw_limit, (key, axis)
+            have = [i for i, v in enumerate(fit) if v is not None]
+            # Where the motion has values they are one stretch, over nearly all of the recording.
+            assert have == list(range(have[0], have[-1] + 1)) and len(have) > 0.95 * n, (key, axis, len(have))
+            assert np.abs(np.array([fit[i] for i in have]) - want[have]).max() < fit_limit, (key, axis)
+
+    # One position for each image. The image stamps are VIEW_IMAGE_LATE_NS late, which the solve finds.
+    assert len(pose['t']) == len(pose['rotation_error_deg']) == frames
+    late_s = VIEW_IMAGE_LATE_NS * 1e-9
+    seen = {'measured': 0, 'fit': 0}
+    for i, t in enumerate(pose['t']):
+        want = _imu_in_board(t + first_s - late_s, IMU_IN_CAMERA)[1]
+        for key, limit in (('measured', MOTION_POSITION_MEASURED), ('fit', MOTION_POSITION_FIT)):
+            p = [pose[key][axis][i] for axis in range(3)]
+            assert (p[0] is None) == (p[1] is None) == (p[2] is None), (key, i)
+            if p[0] is not None:
+                seen[key] += 1
+                assert np.abs(np.array(p) - want).max() < limit, (key, i, p, want)
+        both = pose['measured'][0][i] is not None and pose['fit'][0][i] is not None
+        error = pose['rotation_error_deg'][i]
+        assert (error is not None) == both and (error is None or 0 <= error < MOTION_ROTATION_DEG), (i, error)
+    assert seen['measured'] == frames, seen
+    # The images start before the IMU: the motion has no value for those frames, as in the image view.
+    assert pose['fit'][0][0] is None and frames - 12 < seen['fit'] < frames, seen
+
+
+# Largest distance allowed between a value of the plots and the true motion of late_bag. Measured 2026-12-26:
+# accel 0.019 m/s^2, gyro 0.0009 rad/s, position from the grid 0.020 m, fitted position 0.00095 m, 0.87 degrees.
+MOTION_ACCEL_FIT, MOTION_GYRO_FIT = 0.03, 0.0015                # m/s^2, rad/s
+MOTION_POSITION_MEASURED, MOTION_POSITION_FIT = 0.03, 0.0015    # m
+MOTION_ROTATION_DEG = 1.5
+
+
 def test_imu_image_view_gives_the_marks_of_the_solve(tmp_path: Path, late_bag: Path,
                                                      late_bag_corners: list[np.ndarray]) -> None:
     """Checklist 15b: tab 2 shows the solved points at the time the solver read, for the frames it solved."""
     app = _imu_app(tmp_path, late_bag, -VIEW_IMAGE_LATE_NS)
     try:
         assert app.request('GET', '/api/overlay?step=imu&i=0&cam=0')[0] == 404
+        assert app.request('GET', '/api/plots?step=imu')[0] == 404
         assert app.request('POST', '/api/run', {'step': 'imu'})[0] == 200
         state = app.wait_idle()
         assert state['progress']['imu_state'] == 'saved', state['progress']
@@ -476,6 +536,7 @@ def test_imu_image_view_gives_the_marks_of_the_solve(tmp_path: Path, late_bag: P
         assert not marks[0]['has_pose'] and not marks[1]['has_pose'] and marks[n // 2]['has_pose']
         assert 0 < sum(not m['has_pose'] for m in marks) < 12
         assert app.raw('/api/frame?i=0&cam=0')[0] == 200
+        _check_motion_plots(app, n)
 
         # A second run drops the first run's marks: the view changes three times (dropped, corners ready,
         # solved), not twice. That the drop comes before the load is not tested.
@@ -509,6 +570,12 @@ def test_imu_image_view_of_a_cancelled_solve_has_no_solved_points(tmp_path: Path
         frame = state['view']['imu']['frames'] // 2
         marks = app.request('GET', f'/api/overlay?step=imu&i={frame}&cam=0')[1]
         assert len(marks['corners']) > 0 and not marks['solved_points'] and not marks['has_pose']
+        # 15d: the plots show the readings alone, with nothing of the solve that stopped.
+        plots = app.request('GET', '/api/plots?step=imu')[1]
+        assert plots['ok'] and len(plots['imu']['t']) > 2000 and plots['pose']['t'] == [], plots['pose']
+        for key in ('accel', 'gyro'):
+            assert all(None not in axis for axis in plots['imu'][key]['raw'])
+            assert all(set(axis) == {None} for axis in plots['imu'][key]['fit'])
     finally:
         _stop(app)
 

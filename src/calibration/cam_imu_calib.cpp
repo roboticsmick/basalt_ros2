@@ -42,6 +42,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <algorithm>
 #include <cmath>
 #include <ctime>
+#include <limits>
 #include <sstream>
 #include <system_error>
 
@@ -256,6 +257,86 @@ int CamImuCalib::runAll() {
 
 void CamImuCalib::runAllButton() { action_ok_ = runAll() == 0; }
 
+namespace {
+// WHY: a time without a fitted value is NaN, a gap in the plot; a 0 or an
+// identity pose would read as real motion and stretch the axes.
+const Eigen::Vector3d NO_VALUE =
+    Eigen::Vector3d::Constant(std::numeric_limits<double>::quiet_NaN());
+}  // namespace
+
+void CamImuCalib::fillImuPlots(bool solved, MotionPlots &plots) const {
+  BASALT_ASSERT(vio_dataset != nullptr);
+  BASALT_ASSERT(!solved || calib_opt != nullptr);
+  BASALT_ASSERT(plots.imu_t_s.empty());
+  const auto &accel = vio_dataset->get_accel_data();
+  const auto &gyro = vio_dataset->get_gyro_data();
+  const size_t num_imu = std::min(accel.size(), gyro.size());
+  if (num_imu == 0) return;
+  const int64_t start_ns = accel[0].timestamp_ns;
+  const int64_t min_ns = solved ? calib_opt->getSplineMinTimeNs() : 0;
+  const int64_t max_ns = solved ? calib_opt->getSplineMaxTimeNs() : 0;
+
+  // NOTE: the reading and the fitted value are taken at the same kept times,
+  // so thinning never shifts one against the other.
+  const size_t imu_step = MotionPlots::stride(num_imu);
+  for (size_t i = 0; i < num_imu; i += imu_step) {
+    const int64_t t_ns = accel[i].timestamp_ns;
+    Eigen::Vector3d accel_fit = NO_VALUE;
+    Eigen::Vector3d gyro_fit = NO_VALUE;
+    if (solved && t_ns >= min_ns && t_ns < max_ns) {
+      // What the sensors read on the fitted motion: acceleration and gravity
+      // turned into the IMU frame, then the solved bias put back on.
+      const Sophus::SO3d R_i_w = calib_opt->getT_w_i(t_ns).so3().inverse();
+      accel_fit = calib_opt->getAccelBias().invertCalibration(
+          R_i_w * (calib_opt->getTransAccelWorld(t_ns) + calib_opt->getG()));
+      gyro_fit = calib_opt->getGyroBias().invertCalibration(
+          calib_opt->getRotVelBody(t_ns));
+    }
+    plots.addImu(static_cast<double>(t_ns - start_ns) * 1e-9, accel[i].data,
+                 accel_fit, gyro[i].data, gyro_fit);
+  }
+  BASALT_ASSERT(plots.imu_t_s.size() == (num_imu + imu_step - 1) / imu_step);
+}
+
+void CamImuCalib::fillPosePlots(MotionPlots &plots) const {
+  BASALT_ASSERT(vio_dataset != nullptr && calib_opt != nullptr);
+  BASALT_ASSERT(plots.pose_t_s.empty());
+  const auto &accel = vio_dataset->get_accel_data();
+  if (accel.empty()) return;
+  const int64_t start_ns = accel[0].timestamp_ns;
+  const int64_t min_ns = calib_opt->getSplineMinTimeNs();
+  const int64_t max_ns = calib_opt->getSplineMaxTimeNs();
+
+  const std::vector<int64_t> &frames = vio_dataset->get_image_timestamps();
+  const size_t frame_step = MotionPlots::stride(frames.size());
+  for (size_t i = 0; i < frames.size(); i += frame_step) {
+    // The solver reads the motion at the image time plus the camera time
+    // offset, see overlay().
+    const int64_t t_ns = frames[i] + calib_opt->getCamTimeOffsetNs();
+    const bool on_spline = t_ns >= min_ns && t_ns < max_ns;
+    const auto it = calib_init_poses.find(TimeCamId(frames[i], 0));
+    const bool measured = it != calib_init_poses.end() &&
+                          it->second.num_inliers >= MIN_CORNERS;
+    Sophus::SE3d T_w_i_fit;
+    Sophus::SE3d T_w_i_meas;
+    if (on_spline) T_w_i_fit = calib_opt->getT_w_i(t_ns);
+    if (measured) {
+      T_w_i_meas = it->second.T_a_c * calib_opt->getCamT_i_c(0).inverse();
+    }
+    const double error_deg =
+        on_spline && measured
+            ? T_w_i_fit.unit_quaternion().angularDistance(
+                  T_w_i_meas.unit_quaternion()) *
+                  180.0 / M_PI
+            : NO_VALUE[0];
+    plots.addPose(static_cast<double>(frames[i] - start_ns) * 1e-9,
+                  measured ? T_w_i_meas.translation() : NO_VALUE,
+                  on_spline ? T_w_i_fit.translation() : NO_VALUE, error_deg);
+  }
+  BASALT_ASSERT(plots.pose_t_s.size() ==
+                (frames.size() + frame_step - 1) / frame_step);
+}
+
 std::shared_ptr<const CalibOverlay> CamImuCalib::overlay() const {
   auto out = std::make_shared<CalibOverlay>();
   if (!vio_dataset) return out;
@@ -267,6 +348,9 @@ std::shared_ptr<const CalibOverlay> CamImuCalib::overlay() const {
                 calib_opt->calibInitialized() && calib_opt->initialized();
   BASALT_ASSERT(!out->solved ||
                 calib_opt->calib->intrinsics.size() == out->num_cams);
+  fillImuPlots(out->solved, out->motion);
+  // Positions need the solved camera-to-IMU transform.
+  if (out->solved) fillPosePlots(out->motion);
   // This step holds no frame out and rejects no corner.
   const std::set<int64_t> no_holdout;
   const CornerRejection no_rejection;

@@ -188,7 +188,8 @@ class CamImuCalib {
   /// running.
   /// @return a copy that no later call changes; empty before a load and
   /// after a refused one. A frame that init_opt left out, or that the camera
-  /// time offset moves off the spline, has no solved points.
+  /// time offset moves off the spline, has no solved points. Its motion
+  /// plots hold the IMU readings, and the fitted values once a solve exists.
   std::shared_ptr<const CalibOverlay> overlay() const;
 
   /// @brief Have runAll call back once the corners of its recording are
@@ -356,6 +357,19 @@ class CamImuCalib {
   std::function<void()> corners_ready_observer_;  //!< may be empty
   /// Image times init_opt gave the solver; empty before it.
   std::set<int64_t> solve_frames_;
+
+  /// @brief Fill the accel and gyro series: the readings, and what the fitted
+  /// motion makes the sensors read.
+  /// @param solved a solve exists, so the motion has values.
+  /// @param[out] plots IMU series empty on entry; filled with at most
+  /// MotionPlots::MAX_SAMPLES values each.
+  /// @pre vio_dataset is set.
+  void fillImuPlots(bool solved, MotionPlots &plots) const;
+  /// @brief Fill the position and rotation error series.
+  /// @param[out] plots pose series empty on entry; filled with at most
+  /// MotionPlots::MAX_SAMPLES values each.
+  /// @pre vio_dataset is set and a solve exists.
+  void fillPosePlots(MotionPlots &plots) const;
 
   /// @brief Write the corner maps and the dataset stamp to this step's cache.
   /// @return false, after a message, when either cannot be written.
