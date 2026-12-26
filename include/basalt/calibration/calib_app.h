@@ -26,6 +26,13 @@ class CamImuCalib;
 class VioDataset;
 struct CalibOverlay;
 
+/// @brief Smallest reject_px other than 0, for --reject-px and the page.
+///
+/// WHY: the number is scaled by image height / 800 before use. A subnormal
+/// number scales to 0 on a small image and stops the camera step at the
+/// assert in selectRejectedCorners; 1e-6 px is far below any real limit.
+constexpr double MIN_REJECT_PX = 1e-6;
+
 /// @brief The settings of one session, from the command line or the page.
 struct CalibAppConfig {
   std::string dataset_path;    ///< recording: bag file or folder, EuRoC folder

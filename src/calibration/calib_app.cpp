@@ -232,8 +232,10 @@ bool configInRange(const CalibAppConfig &c, std::string &error) {
     error = "radtan8_terms must be 4 or 8";
     return false;
   }
-  if (!(c.reject_px >= 0 && c.reject_px <= 1000)) {
-    error = "reject_px must be 0 to 1000";
+  // Same limits as --reject-px; see MIN_REJECT_PX.
+  if (!(c.reject_px >= 0 && c.reject_px <= 1000) ||
+      (c.reject_px > 0 && c.reject_px < MIN_REJECT_PX)) {
+    error = "reject_px must be 0, or a number from 1e-6 to 1000";
     return false;
   }
   // Same rule as --holdout-every: one frame in one is every frame.

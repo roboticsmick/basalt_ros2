@@ -62,10 +62,9 @@ static bool runOptionsAreValid(bool no_gui, int holdout_every,
   }
   // WHY: CLI11 parses "nan", and NaN passes its range check and every
   // comparison below, so it reached setRejectPx and aborted on its assert.
-  // A threshold that is tiny but not 0 can round to 0 once it is scaled.
-  constexpr double MIN_REJECT_PX = 1e-6;
+  // The lower limit is basalt::MIN_REJECT_PX.
   if (!std::isfinite(reject_px) || reject_px < 0 ||
-      (reject_px > 0 && reject_px < MIN_REJECT_PX)) {
+      (reject_px > 0 && reject_px < basalt::MIN_REJECT_PX)) {
     std::cerr << "ERROR: --reject-px must be 0, or a number from 1e-6 to 1000"
               << std::endl;
     return false;

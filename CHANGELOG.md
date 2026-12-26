@@ -25,6 +25,7 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 ### Fixed
 
 - Camera calibration with `--holdout-every` and more than one camera: `train` in `run_status.json`, the training rows of `per_image_reprojection.csv` and the printed per-camera totals gave the error of a model the held-out fit had refitted, not of the calibration that was saved. The fit is one joint solve with fixed intrinsics, so it moved the camera-to-camera transform and every training pose (1.0 px reported for a 0.11 px result on a test set whose held-out pairs do not fit the rig). The training numbers now come from the saved result, and the app's image view and plots get the saved training poses back after the fit. `calibration.json` was never affected and runs without `--holdout-every` are unchanged. One-camera runs with `--holdout-every` that converge give the same files; one that does not converge (exit 2) can differ in the last printed digit of a training row. The `holdout` numbers are worked out as before.
+- Calibration app: `/api/config` refuses a `reject_px` above 0 and below 1e-6, as `--reject-px` does. The smallest numbers a computer can hold scale to 0 on a small image, which stops the camera step at an assert.
 - `scripts/page_check_calib_app.py --image-view` no longer times out on a recording without IMU data.
 
 ## 2026-12-25

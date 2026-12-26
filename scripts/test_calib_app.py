@@ -670,11 +670,16 @@ def test_bad_settings_are_refused(app: App) -> None:
                  {'radtan8_terms': 8.0}, {'holdout_every': 1e20},
                  # Checklist 15j3: a ticked box needs a number the run can use.
                  {'reject_on': True}, {'holdout_on': True}, {'reject_on': True, 'reject_px': 0},
-                 {'holdout_on': True, 'holdout_every': 0}, {'reject_on': 1}, {'holdout_on': 'yes'}):
+                 {'holdout_on': True, 'holdout_every': 0}, {'reject_on': 1}, {'holdout_on': 'yes'},
+                 # Below the smallest --reject-px. The last one scales to 0 on a small image, which the
+                 # camera step asserts against.
+                 {'reject_px': 1e-7}, {'reject_px': 1e-7, 'reject_on': False}, {'reject_px': 1001},
+                 {'reject_px': 5e-324, 'reject_on': True}):
         status, reply = app.request('POST', '/api/config', body)
         assert status == 400 and not reply['ok'], (body, reply)
     status, reply = app.request('POST', '/api/config', 'not an object')
     assert status == 400
+    assert app.request('POST', '/api/config', {'reject_px': 1e-6})[1]['ok']
 
 
 def test_sidebar_options_reach_the_settings(app: App) -> None:
