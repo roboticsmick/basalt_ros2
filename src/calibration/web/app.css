@@ -33,7 +33,6 @@ button.main:disabled{background:transparent;color:var(--text-3)}
 :focus-visible{outline:2px solid var(--cyan);outline-offset:1px}
 input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--marine-blue);margin:0;flex:none}
 label{display:flex;gap:8px;align-items:center;cursor:pointer}
-label.off{cursor:not-allowed;color:var(--text-3)}
 
 /* header */
 header{display:flex;align-items:stretch;gap:16px;height:46px;flex:none;padding:0 16px;background:var(--charcoal);border-bottom:1px solid var(--marine-blue)}

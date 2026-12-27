@@ -14,6 +14,7 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 - Calibration app, results: "Camera N to IMU" reads "x: -29.5 y: 4.0 z: 75.4 mm" with the target "Verify payload dimensions" and a yellow CHECK in place of "? MEASURE"; the camera table's distance from cam 0 names its axes the same way. Column headings are all capitals. The "Saved" line gives the result folder's path, so a copied table says where the result is.
 - Calibration app, motion plots: the solved fit is a thin white line over the coloured dots of the readings. Drawn in the dots' colour the two ran together.
+- Calibration app, camera + IMU tab: the three greyed tick boxes under Options are replaced by a line that says what the step solves. They could never be changed.
 - Calibration app: "Single steps" lists its buttons one under another, numbered in the order to press them. Every View tick box is on when the page opens.
 - README section 2 describes the finished calibration app: the two tabs by name, the pictures with their key and zoom, the plots, "Fit vignette", "Single steps" and the per-camera results. Lines about the removed Pangolin window and `--pangolin` are gone.
 

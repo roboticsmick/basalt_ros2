@@ -74,10 +74,7 @@
         <label class="field"><span>Lens terms</span><select id="o-terms"><option value="4">4</option><option value="8">8</option></select></label>
       </div>
       <div id="opt-imu">
-        <label class="off"><input type="checkbox" checked disabled><span>Solve the camera-IMU time offset</span></label>
-        <label class="off"><input type="checkbox" disabled><span>Solve IMU scale</span></label>
-        <label class="off"><input type="checkbox" disabled><span>Solve the lens again</span></label>
-        <div class="note">RUN IMU STEP solves the time offset in its second pass and keeps the camera step's lens.</div>
+        <div class="note">This step has no options. It solves where each camera sits from the IMU, gravity, the IMU biases and, in a second pass, the camera-IMU time offset. It keeps the camera step's lens and does not solve an IMU scale.</div>
       </div>
       <div>
         <label class="field off"><span>Robust limit, px</span><input type="text" value="4.0" disabled></label>
