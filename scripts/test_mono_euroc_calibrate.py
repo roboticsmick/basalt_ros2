@@ -448,6 +448,7 @@ def test_holdout_frames_are_scored_but_not_solved(tmp_path, frames):
     status = json.loads((tmp_path / 'a' / 'result' / 'run_status.json').read_text())
     assert status['frames_used'] == [len(images) - len(held)]
     assert status['holdout_every'] == 4 and status['holdout_converged'] is True
+    assert status['stop_rule'] in ('increment', 'relative_cost') and 0 <= status['stop_lambda'] < 1, status
     assert status['holdout']['corners'] == len(held) * ALL_CORNERS
     assert status['train']['corners'] == (len(images) - len(held)) * ALL_CORNERS
     for part in ('train', 'holdout'):
@@ -2875,6 +2876,7 @@ def test_imu_runs_start_from_the_camera_run(tmp_path: Path) -> None:
         assert _loaded_from(proc) == str(camera / 'calibration.json')
         imu = json.loads((result / 'run_status_imu.json').read_text())
         assert imu['converged'] is True and abs(imu['gravity_m_s2'] - 9.81) < 0.15, imu
+        assert imu['stop_rule'] in ('increment', 'relative_cost', 'settled_answer') and imu['stop_lambda'] >= 0, imu
         assert 0 < imu['mean_px'] < 1 and imu['corners'] > 0 and imu['dataset_path'] == str(late.resolve()), imu
         assert abs(imu['cam_time_offset_ns']) > 1_000_000, 'the results do not differ from the start'
         saved = json.loads((result / 'calibration.json').read_text())['value0']

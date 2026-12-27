@@ -4,6 +4,12 @@ All notable changes to `basalt_ros2`. Format follows Added / Changed / Fixed, ne
 
 This file tracks shipped changes. Planning and review detail lives in `dev/notes/`.
 
+## 2026-12-28
+
+### Added
+
+- `run_status.json` and `run_status_imu.json` name the test that ended the solve: `stop_rule` is `increment`, `relative_cost`, `settled_answer`, or `none` when the iteration limit was reached, and `stop_lambda` is the damping of the last increment solved. A solve that stopped on `relative_cost` at a high `stop_lambda` may be stalled, not finished. No result changes.
+
 ## 2026-12-27
 
 ### Added

@@ -51,6 +51,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <basalt/calibration/aprilgrid.h>
 #include <basalt/calibration/calibration_helper.h>
+#include <basalt/optimization/lm_step_rules.h>
 #include <basalt/image/image.h>
 #include <basalt/utils/test_utils.h>
 #include <basalt/utils/sophus_utils.hpp>
@@ -540,6 +541,9 @@ class CamCalib {
   Eigen::aligned_map<int64_t, Sophus::SE3d> dropped_poses_;
   int reject_passes_ = 0;       //!< refits done by rejectAndRefit
   bool reject_stable_ = false;  //!< rejected set stopped changing
+  /// Test that ended the last training solve, NONE at the iteration cap.
+  LmStopRule stop_rule_ = LmStopRule::NONE;
+  double stop_lambda_ = 0;  //!< damping of that solve's last increment
   std::vector<double> train_errors_px_;    //!< per-corner, filled by report
   std::vector<double> holdout_errors_px_;  //!< per-corner, filled by report
   std::function<void()> corners_ready_observer_;  //!< may be empty

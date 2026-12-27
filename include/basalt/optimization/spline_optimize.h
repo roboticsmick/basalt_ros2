@@ -531,6 +531,8 @@ class SplineOptimization {
                 int& num_points, double& reprojection_error,
                 bool print_info = true) {
     step_accepted_ = false;
+    stop_rule_ = LmStopRule::NONE;
+    stop_lambda_ = lambda;
     if (spline.numKnots() == 0) {
       std::cerr << "Spline not initialized. Run init_opt first!" << std::endl;
       error = 0;
@@ -641,7 +643,11 @@ class SplineOptimization {
       }
       double max_inc = inc_full.array().abs().maxCoeff();
 
-      if (lmIncrementConverged(max_inc, lambda, stop_thresh)) converged = true;
+      stop_lambda_ = lambda;
+      if (lmIncrementConverged(max_inc, lambda, stop_thresh)) {
+        converged = true;
+        stop_rule_ = LmStopRule::INCREMENT;
+      }
 
       Calibration<Scalar> calib_backup = *calib;
       MocapCalibration<Scalar> mocap_calib_backup = *mocap_calib;
@@ -720,7 +726,10 @@ class SplineOptimization {
         const bool small_drop =
             f_diff >= 0 && f_diff <= REL_COST_THRESH * lopt.error;
         small_cost_steps_ = small_drop ? small_cost_steps_ + 1 : 0;
-        if (small_cost_steps_ >= 2) converged = true;
+        if (small_cost_steps_ >= 2 && !converged) {
+          converged = true;
+          stop_rule_ = LmStopRule::REL_COST;
+        }
 
         step = true;
         step_accepted_ = true;
@@ -740,6 +749,13 @@ class SplineOptimization {
   /// step it tried was rejected.
   bool lastStepAccepted() const { return step_accepted_; }
 
+  /// @brief The test that ended the last optimize() as converged, NONE when
+  /// it did not converge.
+  LmStopRule lastStopRule() const { return stop_rule_; }
+
+  /// @brief Damping of the last increment the last optimize() solved.
+  double lastStopLambda() const { return stop_lambda_; }
+
   typename Calibration<Scalar>::Ptr calib;
   typename MocapCalibration<Scalar>::Ptr mocap_calib;
   bool mocap_initialized;
@@ -751,6 +767,8 @@ class SplineOptimization {
  private:
   int small_cost_steps_ = 0;  //!< accepted small-drop steps in a row
   bool step_accepted_ = false;  //!< see lastStepAccepted()
+  LmStopRule stop_rule_ = LmStopRule::NONE;  //!< see lastStopRule()
+  double stop_lambda_ = 0;  //!< see lastStopLambda()
 
   typedef typename Eigen::aligned_deque<PoseData>::const_iterator PoseDataIter;
   typedef typename Eigen::aligned_deque<GyroData>::const_iterator GyroDataIter;

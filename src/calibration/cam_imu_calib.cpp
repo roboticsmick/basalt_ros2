@@ -454,6 +454,7 @@ int CamImuCalib::iterateUntilConverged(bool stop_when_settled) {
                 << " ms and the camera positions under "
                 << 1e3 * SettledAnswer::POSITION_LIMIT_M << " mm" << std::endl;
       last_step_.converged = true;
+      last_step_.stop_rule = LmStopRule::SETTLED;
       return 0;
     }
   }
@@ -1197,7 +1198,8 @@ bool CamImuCalib::optimizeWithParam(bool print_info,
   auto finish = std::chrono::high_resolution_clock::now();
   solved_ = std::isfinite(error);
   last_step_ = {converged, num_points,
-                num_points > 0 ? reprojection_error / num_points : 0};
+                num_points > 0 ? reprojection_error / num_points : 0,
+                calib_opt->lastStopRule(), calib_opt->lastStopLambda()};
   if (!solved_) solver_opts_.opt_until_convg = false;
 
   if (stats) {
@@ -1367,6 +1369,8 @@ std::string CamImuCalib::runStatusJson() const {
   std::ostringstream os;
   os << "{\n  \"converged\": "
      << (last_step_.converged ? "true" : "false")
+     << ",\n  \"stop_rule\": \"" << lmStopRuleName(last_step_.stop_rule)
+     << "\",\n  \"stop_lambda\": " << last_step_.stop_lambda
      << ",\n  \"dataset_path\": \"" << absolute(dataset_path)
      << "\",\n  \"camera_calibration\": \""
      << absolute(camera_folder_ + "calibration.json")

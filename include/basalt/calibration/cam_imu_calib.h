@@ -50,6 +50,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <basalt/calibration/aprilgrid.h>
 #include <basalt/calibration/calibration_helper.h>
+#include <basalt/optimization/lm_step_rules.h>
 #include <basalt/utils/test_utils.h>
 #include <basalt/utils/sophus_utils.hpp>
 
@@ -408,6 +409,9 @@ class CamImuCalib {
     bool converged = false;
     int num_points = 0;
     double mean_px = 0;  //!< mean reprojection error
+    /// Test that ended the solve, NONE at the iteration cap.
+    LmStopRule stop_rule = LmStopRule::NONE;
+    double stop_lambda = 0;  //!< damping of the last increment solved
   };
   LastStep last_step_;
 

@@ -36,6 +36,29 @@ namespace basalt {
          corners_after >= corners_before;
 }
 
+/// Which test ended a solve.
+enum class LmStopRule {
+  NONE,       ///< not converged
+  INCREMENT,  ///< lmIncrementConverged()
+  REL_COST,   ///< accepted steps in a row with a small relative cost drop
+  SETTLED     ///< SettledAnswer, set by the camera-IMU calibrator
+};
+
+/// @brief Name of a stop rule as written to the run status files.
+[[nodiscard]] inline const char *lmStopRuleName(LmStopRule rule) {
+  switch (rule) {
+    case LmStopRule::INCREMENT:
+      return "increment";
+    case LmStopRule::REL_COST:
+      return "relative_cost";
+    case LmStopRule::SETTLED:
+      return "settled_answer";
+    case LmStopRule::NONE:
+      break;
+  }
+  return "none";
+}
+
 /// @brief True when the largest increment shows the solve has reached a
 /// minimum: it is under stop_thresh even with the damping taken out.
 ///
