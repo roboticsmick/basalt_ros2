@@ -414,18 +414,26 @@ int CamImuCalib::optimizeToConvergence() {
   // Checked here as well as by save_calib: a scripted run that cannot save
   // would lose the solve.
   if (!resultFolderIsWritable(cache_path)) return 1;
-  if (!free_time_offset_) return iterateUntilConverged(false);
+  if (!free_time_offset_ && !free_imu_scale_) {
+    return iterateUntilConverged(false);
+  }
 
-  // The option is put back as it was once both passes are done.
+  // The options are put back as they were once both passes are done.
   const bool ticked = solver_opts_.opt_cam_time_offset;
-  solver_opts_.opt_cam_time_offset = false;
+  const bool scale_ticked = solver_opts_.opt_imu_scale;
+  if (free_time_offset_) solver_opts_.opt_cam_time_offset = false;
   int code = iterateUntilConverged(false);
   if (code == 0) {
-    std::cout << "Solving again with the camera time offset free" << std::endl;
-    solver_opts_.opt_cam_time_offset = true;
-    code = iterateUntilConverged(true);
+    std::cout << "Solving again with"
+              << (free_time_offset_ ? " the camera time offset free" : "")
+              << (free_time_offset_ && free_imu_scale_ ? " and" : "")
+              << (free_imu_scale_ ? " the IMU scale free" : "") << std::endl;
+    if (free_time_offset_) solver_opts_.opt_cam_time_offset = true;
+    if (free_imu_scale_) solver_opts_.opt_imu_scale = true;
+    code = iterateUntilConverged(free_time_offset_);
   }
   solver_opts_.opt_cam_time_offset = ticked;
+  solver_opts_.opt_imu_scale = scale_ticked;
   return code;
 }
 
@@ -1382,8 +1390,9 @@ std::string CamImuCalib::runStatusJson() const {
      << ",\n  \"mean_px\": " << number(last_step_.mean_px)
      << ",\n  \"gravity_m_s2\": " << number(calib_opt->getG().norm())
      << ",\n  \"cam_time_offset_ns\": " << calib_opt->getCamTimeOffsetNs()
-     << ",\n  \"imu_topic\": " << nlohmann::json(vio_dataset->imuTopic()).dump()
-     << "\n}\n";
+     << ",\n  \"imu_topic\": " << nlohmann::json(vio_dataset->imuTopic()).dump();
+  if (free_imu_scale_) os << ",\n  \"imu_scale_solved\": true";
+  os << "\n}\n";
   return os.str();
 }
 

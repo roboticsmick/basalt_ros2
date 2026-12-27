@@ -207,6 +207,12 @@ int main(int argc, char **argv) {
 
   addScriptOptions(app, cam_topics, gui_press, gui_quit, opt_cam_time_offset,
                    opt_intr);
+  bool opt_imu_scale = false;
+  app.add_flag("--opt-imu-scale", opt_imu_scale,
+               "With --gui-press: the second solve of optimize also estimates "
+               "the accelerometer and gyro scale and misalignment. Off by "
+               "default, which suits an IMU calibrated at the factory. The "
+               "app and basalt_calibrate --with-imu never solve them.");
   app.add_option("--imu-topic", imu_topic,
                  "ROS 2 bag only: the IMU topic to use (default: the first "
                  "IMU topic of the bag that is not under /fcu).");
@@ -233,6 +239,18 @@ int main(int argc, char **argv) {
                                  app.count("--opt-cam-time-offset") > 0 &&
                                  (gui_quit || !gui_press.empty());
   if (!optionsAreValid(noise, gui_press, time_offset_asked)) return 1;
+  // WHY: without a scripted solve the flag did nothing, and the zeros it left
+  // in the result look the same as a scale solved to zero.
+  const bool solves = std::find(gui_press.begin(), gui_press.end(),
+                                "optimize") != gui_press.end() ||
+                      std::find(gui_press.begin(), gui_press.end(),
+                                "run_all") != gui_press.end();
+  if (opt_imu_scale && !solves) {
+    std::cerr << "ERROR: --opt-imu-scale needs optimize or run_all in "
+                 "--gui-press; the app never solves the IMU scale"
+              << std::endl;
+    return 1;
+  }
 
   // Without presses the app starts at once, so a second start finds the
   // running one before reading anything.
@@ -250,6 +268,7 @@ int main(int argc, char **argv) {
       cv.setCamTopics(cam_topics);
       cv.setImuTopic(imu_topic);
       cv.setOptCamTimeOffset(opt_cam_time_offset);
+      cv.setOptImuScale(opt_imu_scale);
       cv.setOptIntrinsics(opt_intr);
 
       // WHY: the presses carried on after a failure, so save_calib after a

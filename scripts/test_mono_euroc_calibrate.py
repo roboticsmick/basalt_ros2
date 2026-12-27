@@ -2690,6 +2690,25 @@ def test_imu_stage_converges_when_images_start_before_the_imu(tmp_path: Path) ->
     assert json.loads((result / 'calibration.json').read_text())['value0']['cam_time_offset_ns'] == -IMAGE_LATE_NS
 
 
+def test_imu_stage_solves_the_imu_scale_only_when_asked(tmp_path: Path) -> None:
+    """The scale and misalignment terms could not be solved at all: no flag reached opt_imu_scale."""
+    late = _late_image_bag(tmp_path / 'late', imu_noise=0.1)
+    scale: dict[str, list[float]] = {}
+    for name, extra in (('off', ()), ('on', ('--opt-imu-scale',))):
+        (tmp_path / name).mkdir()
+        grid, result = _camera_stage(late, tmp_path / name, 0)
+        proc = _run_imu_gui(late, result, grid, IMU_SOLVE, extra=extra)
+        assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+        assert ('and the IMU scale free' in proc.stdout) == (name == 'on')
+        value = json.loads((result / 'calibration.json').read_text())['value0']
+        scale[name] = [*value['calib_accel_bias'][3:], *value['calib_gyro_bias'][3:]]
+        status = json.loads((result / 'run_status_imu.json').read_text())
+        assert status.get('imu_scale_solved', False) == (name == 'on'), status
+    assert all(v == 0 for v in scale['off']), scale['off']
+    # The bag's IMU has no scale error, so the solved terms are small but no longer exactly zero.
+    assert any(v != 0 for v in scale['on']) and max(abs(v) for v in scale['on']) < 0.02, scale['on']
+
+
 def test_imu_stage_recovers_the_time_offset_and_the_extrinsic(tmp_path: Path) -> None:
     """H-I2: from an offset of 0 and a translation of zero, to 0.5 ms, 2 mm and 0.1 deg, with the default options.
 

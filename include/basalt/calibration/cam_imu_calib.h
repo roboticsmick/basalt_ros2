@@ -84,7 +84,7 @@ class CamImuCalib {
   ~CamImuCalib();
 
   /// Upper bound on optimiser iterations of one pass of a scripted optimize
-  /// press; setOptCamTimeOffset() adds a second pass.
+  /// press; setOptCamTimeOffset() or setOptImuScale() adds a second pass.
   static constexpr int MAX_OPT_ITERATIONS = 200;
 
   /// Frames closer than this to the first or last IMU sample are not solved.
@@ -211,6 +211,11 @@ class CamImuCalib {
   /// offset fixed until converged, then with it free. Off until called;
   /// basalt_calibrate_imu turns it on.
   void setOptCamTimeOffset(bool opt) { free_time_offset_ = opt; }
+
+  /// @brief Make the second solve of a scripted optimize press also estimate
+  /// the accelerometer and gyro scale and misalignment. Off until called.
+  /// @param opt true to estimate them.
+  void setOptImuScale(bool opt) { free_imu_scale_ = opt; }
 
   /// @brief Refuse a load that needs more than the free RAM, for the browser
   /// app.
@@ -364,6 +369,7 @@ class CamImuCalib {
   bool show_gui;
   bool save_yaml_;
   bool free_time_offset_ = false;  //!< set by setOptCamTimeOffset()
+  bool free_imu_scale_ = false;  //!< set by setOptImuScale()
 
   bool refuse_low_ram_ = false;  //!< set by setRefuseLowRam()
   VioDatasetPtr shared_dataset_;  //!< from shareCameraStep, else null
