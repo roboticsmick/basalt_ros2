@@ -1620,6 +1620,72 @@ size_t CamCalib::countUsableFrames(size_t cam_id) const {
   return usable;
 }
 
+bool CamCalib::addFrameFromPoses(int64_t t_ns, const CalibInitPoseMap &poses) {
+  // Same rule as initOptimization: the camera with the most inliers gives
+  // the initial pose, and the frame needs MIN_CORNERS.
+  const size_t num_cams = calib_opt->calib->T_i_c.size();
+  int max_inliers = -1;
+  size_t best_cam = 0;
+  for (size_t cam_id = 0; cam_id < num_cams; cam_id++) {
+    const auto it = poses.find(TimeCamId(t_ns, cam_id));
+    if (it != poses.end() &&
+        static_cast<int>(it->second.num_inliers) > max_inliers) {
+      max_inliers = static_cast<int>(it->second.num_inliers);
+      best_cam = cam_id;
+    }
+  }
+  if (max_inliers < static_cast<int>(MIN_CORNERS)) return false;
+
+  calib_opt->addPoseMeasurement(
+      t_ns, poses.at(TimeCamId(t_ns, best_cam)).T_a_c *
+                calib_opt->calib->T_i_c[best_cam].inverse());
+  for (size_t cam_id = 0; cam_id < num_cams; cam_id++) {
+    const auto cc_it = calib_corners.find(TimeCamId(t_ns, cam_id));
+    if (cc_it == calib_corners.end() ||
+        cc_it->second.corner_ids.size() < MIN_CORNERS) {
+      continue;
+    }
+    calib_opt->addAprilgridMeasurement(t_ns, cam_id, cc_it->second.corners,
+                                       cc_it->second.corner_ids);
+  }
+  return true;
+}
+
+size_t CamCalib::readmitFrames() {
+  BASALT_ASSERT(calib_opt && vio_dataset);
+  CalibInitPoseMap poses;
+  CalibHelper::initCamPoses(calib_opt->calib,
+                            april_grid.aprilgrid_corner_pos_3d, calib_corners,
+                            poses);
+  size_t added = 0;
+  for (const int64_t t_ns : vio_dataset->get_image_timestamps()) {
+    if (holdout_frames_.count(t_ns) > 0 || calib_opt->hasPose(t_ns)) continue;
+    if (addFrameFromPoses(t_ns, poses)) added++;
+  }
+  std::cout << "Frames added after the first solve: " << added << std::endl;
+  if (added == 0) return 0;
+  // NOTE: the held-out fit then takes its first poses from the solved lens
+  // too. With nothing added the first-guess poses stay, so the run is the
+  // same as one without the option.
+  calib_init_poses = std::move(poses);
+  calib_opt->init();
+  return added;
+}
+
+bool CamCalib::readmitAndResolve(int max_iterations, bool &converged,
+                                 std::vector<size_t> &used_frames) {
+  frames_readmitted_ = 0;
+  if (!readmit_frames_) return true;
+  if (stoppedByCancel()) return false;
+  frames_readmitted_ = readmitFrames();
+  if (frames_readmitted_ == 0) return true;
+  if (!solveToConvergence(max_iterations, converged)) return false;
+  for (size_t c = 0; c < used_frames.size(); c++) {
+    used_frames[c] = countUsedFrames(c);
+  }
+  return true;
+}
+
 void CamCalib::countUsableFramesAndWarn(const std::vector<size_t> &used) {
   frames_usable_.assign(used.size(), 0);
   for (size_t c = 0; c < used.size(); c++) {
@@ -1685,33 +1751,7 @@ bool CamCalib::fitHoldoutPoses(int max_iterations) {
 
   size_t added = 0;
   for (const int64_t t_ns : holdout_frames_) {
-    // Same rule as initOptimization: the camera with the most inliers
-    // gives the initial pose, and the frame needs MIN_CORNERS.
-    int max_inliers = -1;
-    size_t best_cam = 0;
-    for (size_t cam_id = 0; cam_id < calib_opt->calib->T_i_c.size(); cam_id++) {
-      const auto it = calib_init_poses.find(TimeCamId(t_ns, cam_id));
-      if (it != calib_init_poses.end() &&
-          static_cast<int>(it->second.num_inliers) > max_inliers) {
-        max_inliers = static_cast<int>(it->second.num_inliers);
-        best_cam = cam_id;
-      }
-    }
-    if (max_inliers < static_cast<int>(MIN_CORNERS)) continue;
-
-    const auto pose_it = calib_init_poses.find(TimeCamId(t_ns, best_cam));
-    calib_opt->addPoseMeasurement(
-        t_ns,
-        pose_it->second.T_a_c * calib_opt->calib->T_i_c[best_cam].inverse());
-    for (size_t cam_id = 0; cam_id < calib_opt->calib->T_i_c.size(); cam_id++) {
-      const auto cc_it = calib_corners.find(TimeCamId(t_ns, cam_id));
-      if (cc_it == calib_corners.end() ||
-          cc_it->second.corner_ids.size() < MIN_CORNERS) {
-        continue;
-      }
-      calib_opt->addAprilgridMeasurement(t_ns, cam_id, cc_it->second.corners,
-                                         cc_it->second.corner_ids);
-    }
+    if (!addFrameFromPoses(t_ns, calib_init_poses)) continue;
     added++;
   }
   std::cout << "Held-out frames: " << added << " of " << holdout_frames_.size()
@@ -1922,7 +1962,7 @@ bool CamCalib::rejectAndRefit(int max_iterations, bool &converged) {
   BASALT_ASSERT(reject_px_at_800_ > 0);
   BASALT_ASSERT(calib_opt && vio_dataset);
 
-  // The frames initOptimization put in the solve, in the order it used.
+  // The frames in the solve, in a fixed order.
   reject_frames_.clear();
   for (const auto &kv : calib_corners) {
     if (kv.second.corner_ids.size() >= MIN_CORNERS &&
@@ -2090,6 +2130,7 @@ int CamCalib::runStages(int max_iterations, bool &saved) {
 
   bool converged = false;
   if (!solveToConvergence(max_iterations, converged)) return 1;
+  if (!readmitAndResolve(max_iterations, converged, used_frames)) return 1;
   if (reject_px_at_800_ > 0) {
     if (!rejectAndRefit(max_iterations, converged)) return 1;
     for (size_t c = 0; c < used_frames.size(); c++) {
@@ -2188,6 +2229,9 @@ std::string CamCalib::runStatusJson(
   os << "],\n  \"train\": " << errorStatsJson(train_errors_px_);
   // Options that are off leave no field in the status of a default run.
   if (radtan8_terms_ == 4) os << ",\n  \"radtan8_terms\": 4";
+  if (readmit_frames_) {
+    os << ",\n  \"frames_readmitted\": " << frames_readmitted_;
+  }
   if (reject_px_at_800_ > 0) os << rejectStatusJson();
   if (holdout_every_ > 0) {
     os << ",\n  \"holdout_every\": " << holdout_every_

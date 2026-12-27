@@ -1327,6 +1327,22 @@ def _damage_euroc(dataset: Path, images: list[np.ndarray]) -> None:
     (cam / 'data.csv').write_text('\n'.join([*lines, '', '123', '']) + '\n')
 
 
+def test_readmit_frames_changes_nothing_when_no_frame_was_left_out(tmp_path: Path, frames) -> None:
+    """--readmit-frames solves again only when the solved lens gives a frame a first pose it lacked."""
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    grid = _aprilgrid(tmp_path)
+    for name, extra in (('off', ()), ('on', ('--readmit-frames',))):
+        proc = _run(dataset, tmp_path / name, grid, ['pinhole'], ('--holdout-every', '4', *extra))
+        assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    on = json.loads((tmp_path / 'on' / 'run_status.json').read_text())
+    off = json.loads((tmp_path / 'off' / 'run_status.json').read_text())
+    assert on.pop('frames_readmitted') == 0 and 'frames_readmitted' not in off, (on, off)
+    on['dataset_path'] = off['dataset_path']
+    assert on == off
+    for name in ('calibration.json', 'per_image_reprojection.csv'):
+        assert (tmp_path / 'on' / name).read_bytes() == (tmp_path / 'off' / name).read_bytes(), name
+
+
 def test_curved_lens_model_from_a_pinhole_start_is_reported(tmp_path: Path, frames) -> None:
     """ds and kb4 started from a pinhole fit lost most frames of a recording with exit 0 and nothing said."""
     dataset = _mono_dataset(tmp_path, [f[0] for f in frames])

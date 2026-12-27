@@ -184,6 +184,7 @@ struct RunSettings {
   std::string imu_topic;
   int skip_images = 1;
   bool save_yaml = false;
+  bool readmit_frames = false;
 };
 
 /// @brief --with-imu: the camera-IMU step after a camera step that
@@ -221,6 +222,7 @@ static void applyCameraOptions(basalt::CamCalib &cv, int holdout_every,
   cv.setHoldoutEvery(holdout_every);
   cv.setRadtan8Terms(radtan8_terms);
   cv.setRejectPx(reject_px);
+  cv.setReadmitFrames(run.readmit_frames);
   cv.setCamTopics(run.cam_topics);
   cv.setImuTopic(run.imu_topic);
 }
@@ -235,6 +237,7 @@ int main(int argc, char **argv) {
   int skip_images = 1;
   std::string output_format = "json";
   bool no_gui = false;
+  bool readmit_frames = false;
   int holdout_every = 0;
   int radtan8_terms = 8;
   double reject_px = 0.0;
@@ -278,6 +281,11 @@ int main(int argc, char **argv) {
                "--reject-px did not settle.");
 
   addRunOptions(app, holdout_every, radtan8_terms, reject_px);
+  app.add_flag("--readmit-frames", readmit_frames,
+               "With --no-gui or --gui-press run_all, not the app's RUN ALL: "
+               "after the first solve, compute the "
+               "first-guess poses again with the solved lens, add the frames "
+               "that now qualify and solve again.");
   addGuiScriptOptions(app, gui_press, gui_quit);
   app.add_flag("--no-browser", no_browser,
                "Start the browser app without opening a browser; open the "
@@ -338,7 +346,7 @@ int main(int argc, char **argv) {
       const bool save_yaml = (output_format == "yaml");
       const RunSettings run = {dataset_path, dataset_type, aprilgrid_path,
                                result_path,  cam_topics,   imu_topic,
-                               skip_images,  save_yaml};
+                               skip_images,  save_yaml,    readmit_frames};
       if (no_gui && with_imu) {
         int code = 0;
         {
