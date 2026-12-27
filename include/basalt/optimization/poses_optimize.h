@@ -190,6 +190,8 @@ class PosesOptimization {
     // check huber_thresh; any stop_thresh is safe, 0 or less never fires.
     BASALT_ASSERT(rel_cost_thresh < 1);
 
+    stop_rule_ = LmStopRule::NONE;
+    stop_lambda_ = lambda;
     error = 0;
     num_points = 0;
 
@@ -233,8 +235,10 @@ class PosesOptimization {
       }
       if (!fixed_intrinsics.empty()) zeroFixedIncrement(inc);
       double max_inc = inc.array().abs().maxCoeff();
+      stop_lambda_ = lambda;
       if (lmIncrementConverged(max_inc, lambda, stop_thresh)) {
         converged = true;
+        stop_rule_ = LmStopRule::INCREMENT;
         stop_reason = "max increment below stop_thresh";
       }
 
@@ -243,6 +247,7 @@ class PosesOptimization {
                        num_points, reprojection_error, rel_cost_converged);
       if (rel_cost_converged && !converged) {
         converged = true;
+        stop_rule_ = LmStopRule::REL_COST;
         stop_reason = "relative cost decrease below rel_cost_thresh";
       }
       max_iter--;
@@ -255,6 +260,13 @@ class PosesOptimization {
 
     return converged;
   }
+
+  /// @brief The test that ended the last optimize() as converged, NONE when
+  /// it did not converge.
+  LmStopRule lastStopRule() const { return stop_rule_; }
+
+  /// @brief Damping of the last increment the last optimize() solved.
+  double lastStopLambda() const { return stop_lambda_; }
 
   void recompute_size() {
     offset_poses.clear();
@@ -543,6 +555,8 @@ class PosesOptimization {
 
   /// Accepted steps in a row under the relative cost threshold.
   int small_cost_steps = 0;
+  LmStopRule stop_rule_ = LmStopRule::NONE;  //!< see lastStopRule()
+  double stop_lambda_ = 0;  //!< see lastStopLambda()
 
   std::unordered_map<int64_t, size_t> offset_poses;
   std::vector<size_t> offset_cam_intrinsics;

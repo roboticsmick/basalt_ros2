@@ -1767,6 +1767,8 @@ bool CamCalib::solveToConvergence(int max_iterations, bool &converged) {
     if (stoppedByCancel()) return false;
     std::map<std::string, double> stats;
     converged = optimizeWithParam(true, &stats);
+    stop_rule_ = calib_opt->lastStopRule();
+    stop_lambda_ = calib_opt->lastStopLambda();
     // WHY: the solver leaves the state unchanged when the cost is not
     // finite, so a later finite check passed and the untouched initial
     // guess was saved as if it were a calibration. Fail before saving.
@@ -2129,6 +2131,8 @@ std::string CamCalib::runStatusJson(
   std::ostringstream os;
   os << "{\n  \"exit_code\": " << exit_code
      << ",\n  \"converged\": " << (converged ? "true" : "false")
+     << ",\n  \"stop_rule\": \"" << lmStopRuleName(stop_rule_)
+     << "\",\n  \"stop_lambda\": " << stop_lambda_
      << ",\n  \"dataset_path\": \""
      << jsonEscaped(fs::weakly_canonical(dataset_path, ec).string())
      << "\",\n  \"frames_used\": [";
@@ -2136,8 +2140,8 @@ std::string CamCalib::runStatusJson(
     os << (c ? ", " : "") << used_frames[c];
   }
   os << "],\n  \"train\": " << errorStatsJson(train_errors_px_);
-  // WHY: default runs are compared byte for byte with stored results, so
-  // this field appears only for the four-term preset.
+  // WHY: scripts compare the status of default runs with stored ones field
+  // by field, so this field appears only for the four-term preset.
   if (radtan8_terms_ == 4) os << ",\n  \"radtan8_terms\": 4";
   if (reject_px_at_800_ > 0) os << rejectStatusJson();
   if (holdout_every_ > 0) {

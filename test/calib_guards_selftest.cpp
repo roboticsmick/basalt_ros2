@@ -203,6 +203,19 @@ bool incrementTestRemovesDamping() {
   return check(ok, "increment_test_removes_damping");
 }
 
+// The run status files name the stop rule; scripts match on these strings.
+bool stopRuleNamesAreFixed() {
+  using basalt::LmStopRule;
+  const auto is = [](LmStopRule rule, const char *name) {
+    return std::string(basalt::lmStopRuleName(rule)) == name;
+  };
+  const bool ok = is(LmStopRule::NONE, "none") &&
+                  is(LmStopRule::INCREMENT, "increment") &&
+                  is(LmStopRule::REL_COST, "relative_cost") &&
+                  is(LmStopRule::SETTLED, "settled_answer");
+  return check(ok, "stop_rule_names_are_fixed");
+}
+
 // The window looked up rejected corners with .at(), which throws for a frame
 // that has detected corners and no rejected ones.
 bool rejectedCornerLookupIsChecked() {
@@ -2298,6 +2311,7 @@ int main() {
   if (!lmStepRejectsCostRise()) return 1;
   if (!lmStepRejectsLostCorners()) return 1;
   if (!incrementTestRemovesDamping()) return 1;
+  if (!stopRuleNamesAreFixed()) return 1;
   if (!rejectedCornerLookupIsChecked()) return 1;
   if (!frameOverlayStateCase()) return 1;
   if (!frameOverlayMarks()) return 1;

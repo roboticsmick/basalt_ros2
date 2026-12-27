@@ -132,9 +132,11 @@ Run step 1 and then step 2 with the same recording and the same `--result-path`.
 | In the result folder | Written by | What it holds |
 | --- | --- | --- |
 | `calibration.json`, `calibration.yaml` | Both steps | The newest result. |
-| `run_status.json` | Step 1 | Exit code, frames used and reprojection errors of the camera step. |
+| `run_status.json` | Step 1 | Exit code, frames used, reprojection errors and the stop rule of the camera step. |
 | `per_image_reprojection.csv` | Step 1 | Reprojection error of every image. |
-| `run_status_imu.json` | Step 2 | Convergence, mean error, gravity, time offset, and the camera calibration it started from. |
+| `run_status_imu.json` | Step 2 | Convergence and its stop rule, mean error, gravity, time offset, and the camera calibration it started from. |
+
+`stop_rule` in both status files is `increment` (the step fell under the limit), `relative_cost` (the cost stopped falling), `settled_answer` (IMU step: offset and camera positions stopped moving) or `none` (iteration limit reached). `stop_lambda` is the damping of the last step solved; `relative_cost` at a `stop_lambda` near 100 can mean a stalled solve, not a finished one.
 | `runs/<yyyymmddhhmmss>_camera/`, `runs/<yyyymmddhhmmss>_imu/` | Both steps | One folder for each finished step, never overwritten. The files above are copies of the newest. |
 
 - Step 2 always starts from the camera result of step 1, also when you run it again.
