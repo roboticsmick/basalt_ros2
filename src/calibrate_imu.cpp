@@ -166,6 +166,7 @@ int main(int argc, char **argv) {
   int skip_images = 1;
   std::string output_format = "json";
   std::vector<std::string> cam_topics;
+  std::string imu_topic;
   std::vector<std::string> gui_press;
   bool gui_quit = false;
   bool opt_cam_time_offset = true;
@@ -206,6 +207,9 @@ int main(int argc, char **argv) {
 
   addScriptOptions(app, cam_topics, gui_press, gui_quit, opt_cam_time_offset,
                    opt_intr);
+  app.add_option("--imu-topic", imu_topic,
+                 "ROS 2 bag only: the IMU topic to use (default: the first "
+                 "IMU topic of the bag that is not under /fcu).");
   bool no_browser = false;
   app.add_flag("--no-browser", no_browser,
                "Start the browser app without opening a browser; open the "
@@ -244,6 +248,7 @@ int main(int argc, char **argv) {
           /*show_gui=*/true, save_yaml);
 
       cv.setCamTopics(cam_topics);
+      cv.setImuTopic(imu_topic);
       cv.setOptCamTimeOffset(opt_cam_time_offset);
       cv.setOptIntrinsics(opt_intr);
 
@@ -265,6 +270,7 @@ int main(int argc, char **argv) {
   config.aprilgrid_path = aprilgrid_path;
   config.result_path = result_path;
   config.cam_topics = cam_topics;
+  config.imu_topic = imu_topic;
   config.imu_cache_name = cache_dataset_name;
   config.skip_images = skip_images;
   config.save_yaml = (output_format == "yaml");

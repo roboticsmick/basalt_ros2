@@ -8,6 +8,7 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Added
 
+- `--imu-topic` on `basalt_calibrate` and `basalt_calibrate_imu`, and an IMU drop-down on the app's Open recording page when a bag holds more than one IMU topic. A bag from a robot with several IMUs can be calibrated against the one on the camera rig. A topic the bag does not have is refused with the list of its IMU topics; `run_status_imu.json` records the topic used. A bag whose IMU topics are all under `/fcu` now uses the first of them; before, it was read as having no IMU. `imu_topics` in `/api/inspect`, `imu_topic` in `/api/config` and `/api/state`.
 - Calibration app, image view: zoom. Scroll over a picture to zoom about the pointer (up to x40), drag to move it, double click for the whole picture. Each camera zooms on its own and keeps its zoom from frame to frame; the caption gives the zoom. Marks stay at most 6 px on the screen, and past two screen pixels to one of the picture the pixels are drawn as squares. Pictures wider than 1600 px are sent scaled to 1600 px, so their zoom shows that scaled picture.
 
 ### Changed
@@ -25,6 +26,7 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Fixed
 
+- Calibration app, Open recording: for a bag with more than one IMU topic the page named the one with the most messages, while the reader used the first in the bag. Both now use the same rule.
 - Calibration app, plots: the plot library's own legend ("Value -- cam 0 -- cam 1 --") ran out of the plot's box. Plots with more than one line name their colours in the line above the plot; a plot of one line has no legend.
 - Calibration app: a picture wider than 1600 px is scaled to an exact size, not by a factor, so marks near its bottom edge sit on their corners.
 - Calibration app: `/api/report` leaves out a report file over 32 MB, which it would have read a whole line at a time.

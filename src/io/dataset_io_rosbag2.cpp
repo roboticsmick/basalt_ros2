@@ -269,19 +269,30 @@ void Rosbag2IO::read(const std::string& path) {
 
   // Discover topics
   std::set<std::string> found_cam_topics;
+  std::vector<std::string> found_imu_topics;
   std::string imu_topic, mocap_topic, point_topic;
-  discoverTopics(reader, found_cam_topics, imu_topic, mocap_topic,
+  discoverTopics(reader, found_cam_topics, found_imu_topics, mocap_topic,
                  point_topic);
 
   std::vector<std::string> cam_topics;
-  if (!selectCamTopics(found_cam_topics, wanted_cam_topics_, cam_topics)) {
+  if (!selectCamTopics(found_cam_topics, wanted_cam_topics_, cam_topics) ||
+      !selectImuTopic(found_imu_topics, wanted_imu_topic_, imu_topic)) {
     // WHY: callers detect a failed read by a null dataset; an empty one
     // would pass as a bag with no cameras.
     data.reset();
     return;
   }
 
+  data->imu_topic = imu_topic;
   std::cout << "imu_topic: " << imu_topic << std::endl;
+  if (wanted_imu_topic_.empty() && found_imu_topics.size() > 1) {
+    std::cout << "NOTE: this bag has " << found_imu_topics.size()
+              << " IMU topics:";
+    for (const std::string& t : found_imu_topics) std::cout << ' ' << t;
+    std::cout << ". Choose another with --imu-topic, or on Open recording "
+                 "in the app."
+              << std::endl;
+  }
   std::cout << "mocap_topic: " << mocap_topic << std::endl;
   std::cout << "cam_topics: ";
   for (const std::string& s : cam_topics) std::cout << s << " ";
@@ -321,8 +332,9 @@ ImageMemoryEstimate Rosbag2IO::estimateImageMemory(const std::string& path) {
     rosbag2_cpp::readers::SequentialReader reader;
     reader.open(createStorageOptions(bag_info), createConverterOptions());
     std::set<std::string> found;
-    std::string imu_topic, mocap_topic, point_topic;
-    discoverTopics(reader, found, imu_topic, mocap_topic, point_topic);
+    std::vector<std::string> imu_topics;
+    std::string mocap_topic, point_topic;
+    discoverTopics(reader, found, imu_topics, mocap_topic, point_topic);
     std::vector<std::string> topics;
     if (!selectCamTopics(found, wanted_cam_topics_, topics)) return estimate;
 
@@ -408,6 +420,33 @@ bool Rosbag2IO::selectCamTopics(const std::set<std::string>& found,
   return true;
 }
 
+bool Rosbag2IO::selectImuTopic(const std::vector<std::string>& found,
+                               const std::string& wanted,
+                               std::string& selected) {
+  selected.clear();
+  if (!wanted.empty()) {
+    if (std::find(found.begin(), found.end(), wanted) == found.end()) {
+      std::cerr << "ERROR: --imu-topic: '" << wanted
+                << "' is not an IMU topic of this bag. IMU topics:";
+      for (const std::string& f : found) std::cerr << ' ' << f;
+      std::cerr << std::endl;
+      return false;
+    }
+    selected = wanted;
+    return true;
+  }
+  // WHY: a flight controller's IMU is not the one on the camera rig, so
+  // it is taken only when the bag has no other.
+  for (const std::string& topic : found) {
+    if (topic.rfind("/fcu", 0) != 0) {
+      selected = topic;
+      return true;
+    }
+  }
+  if (!found.empty()) selected = found.front();
+  return true;
+}
+
 rosbag2_storage::StorageOptions Rosbag2IO::createStorageOptions(
     const Rosbag2Info& bag_info) {
   rosbag2_storage::StorageOptions storage_options;
@@ -437,7 +476,7 @@ rosbag2_cpp::ConverterOptions Rosbag2IO::createConverterOptions() {
 
 void Rosbag2IO::discoverTopics(rosbag2_cpp::readers::SequentialReader& reader,
                                std::set<std::string>& cam_topics,
-                               std::string& imu_topic,
+                               std::vector<std::string>& imu_topics,
                                std::string& mocap_topic,
                                std::string& point_topic) {
   auto topics_and_types = reader.get_all_topics_and_types();
@@ -450,13 +489,8 @@ void Rosbag2IO::discoverTopics(rosbag2_cpp::readers::SequentialReader& reader,
     if (type == "sensor_msgs/msg/Image") {
       cam_topics.insert(topic);
     }
-    // IMU topic (exclude FCU topics)
     else if (type == "sensor_msgs/msg/Imu") {
-      if (topic.rfind("/fcu", 0) != 0) {
-        if (imu_topic.empty()) {
-          imu_topic = topic;
-        }
-      }
+      imu_topics.push_back(topic);
     }
     // Mocap/Ground truth topics
     else if (type == "geometry_msgs/msg/TransformStamped" ||

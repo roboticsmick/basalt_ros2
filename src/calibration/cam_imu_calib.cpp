@@ -49,6 +49,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/serialization/headers_serialization.h>
 
 #include <basalt/optimization/spline_optimize.h>
+#include <nlohmann/json.hpp>
 
 namespace basalt {
 
@@ -900,7 +901,8 @@ VioDatasetPtr CamImuCalib::readDataset() const {
     return nullptr;
   }
   basalt::DatasetIoInterfacePtr dataset_io =
-      basalt::DatasetIoFactory::getDatasetIo(dataset_type, false, cam_topics_);
+      basalt::DatasetIoFactory::getDatasetIo(dataset_type, false, cam_topics_,
+                                             imu_topic_);
   VioDatasetPtr dataset;
   if (dataset_io) {
     dataset_io->read(dataset_path);
@@ -1369,6 +1371,7 @@ std::string CamImuCalib::runStatusJson() const {
      << ",\n  \"mean_px\": " << number(last_step_.mean_px)
      << ",\n  \"gravity_m_s2\": " << number(calib_opt->getG().norm())
      << ",\n  \"cam_time_offset_ns\": " << calib_opt->getCamTimeOffsetNs()
+     << ",\n  \"imu_topic\": " << nlohmann::json(vio_dataset->imuTopic()).dump()
      << "\n}\n";
   return os.str();
 }

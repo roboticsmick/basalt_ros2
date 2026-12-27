@@ -5,6 +5,7 @@
 #include <basalt/calibration/calib_browse.h>
 
 #include <basalt/calibration/calibration_helper.h>
+#include <basalt/io/dataset_io_rosbag2.h>
 #include <basalt/io/rosbag2_storage_detector.h>
 #include <basalt/utils/filesystem.h>
 
@@ -130,16 +131,25 @@ nlohmann::json inspectBag(const std::string &path, std::string &error) {
   reader.open(storage, {"cdr", "cdr"});
   const auto &meta = reader.get_metadata();
   nlohmann::json topics = nlohmann::json::array();
-  std::string imu_topic;
-  uint64_t imu_count = 0;
+  nlohmann::json imu_topics = nlohmann::json::array();
+  std::vector<std::string> imu_names;
   for (const auto &t : meta.topics_with_message_count) {
     const std::string &type = t.topic_metadata.type;
     if (type == IMAGE_TYPE || type == COMPRESSED_TYPE) {
       topics.push_back(imageTopic(t.topic_metadata.name, type, t.message_count));
-    } else if (type == IMU_TYPE && t.message_count >= imu_count) {
-      imu_topic = t.topic_metadata.name;
-      imu_count = t.message_count;
+    } else if (type == IMU_TYPE) {
+      imu_names.push_back(t.topic_metadata.name);
+      imu_topics.push_back(
+          {{"name", t.topic_metadata.name}, {"count", t.message_count}});
     }
+  }
+  // WHY: the page must name the IMU the reader takes when none is chosen,
+  // so both ask the same rule.
+  std::string imu_topic;
+  (void)Rosbag2IO::selectImuTopic(imu_names, "", imu_topic);
+  uint64_t imu_count = 0;
+  for (const auto &t : imu_topics) {
+    if (t["name"] == imu_topic) imu_count = t["count"].get<uint64_t>();
   }
   std::sort(topics.begin(), topics.end(),
             [](const auto &a, const auto &b) { return a["name"] < b["name"]; });
@@ -150,6 +160,7 @@ nlohmann::json inspectBag(const std::string &path, std::string &error) {
           {"kind", type == "bag2" ? "bag" : type},
           {"image_topics", topics},
           {"imu_topic", imu_topic},
+          {"imu_topics", imu_topics},
           {"imu_count", imu_count},
           // A topic without a message count may still hold samples.
           {"has_imu", !imu_topic.empty()},

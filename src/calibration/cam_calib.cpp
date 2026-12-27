@@ -1322,7 +1322,8 @@ void CamCalib::loadDataset() {
     return;
   }
   basalt::DatasetIoInterfacePtr dataset_io =
-      basalt::DatasetIoFactory::getDatasetIo(dataset_type, false, cam_topics_);
+      basalt::DatasetIoFactory::getDatasetIo(dataset_type, false, cam_topics_,
+                                             imu_topic_);
   if (!dataset_io) return;
 
   dataset_io->read(dataset_path);

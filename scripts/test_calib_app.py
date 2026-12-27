@@ -19,7 +19,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 
-from test_mono_euroc_calibrate import (BAG_TOPICS, BASELINE, BINARY, H, IMU_BINARY, IMU_IN_CAMERA, K_TRUE, W, _aprilgrid, _board_texture, _camera_stage,
+from test_mono_euroc_calibrate import (BAG_IMU_TOPIC, BAG_STILL_IMU_TOPIC, BAG_TOPICS, BASELINE, BINARY, H, IMU_BINARY, IMU_IN_CAMERA, K_TRUE, W, _aprilgrid, _board_texture, _camera_stage,
                                        _corner_pixels, _imu_in_board, _imu_sample, _mono_dataset, _motion_pose, _outlier_frames,
                                        _pairs_with_a_wider_held_out_rig, _poses, _render, _render_set, _run, _run_bag,
                                        _run_gui, _shuffled_frames, _stereo_dataset, _true_corners, _write_bag,
@@ -413,6 +413,28 @@ def test_results_give_each_camera_its_error_lens_and_place(tmp_path: Path, optio
         assert cal['baseline_mm'] == pytest.approx(np.linalg.norm(place[1]), abs=1e-6)
     finally:
         _stop(app)
+
+
+def test_a_bag_with_two_imus_lists_both_and_names_the_one_the_reader_takes(tmp_path: Path, app: App) -> None:
+    """The page named the IMU topic with the most messages while the reader took the first in the bag."""
+    bag = _write_motion_bag(tmp_path / 'two_imus', still_imu=True)
+    info = app.request('GET', f'/api/inspect?path={bag}')[1]
+    assert sorted(t['name'] for t in info['imu_topics']) == sorted([BAG_IMU_TOPIC, BAG_STILL_IMU_TOPIC]), info
+    assert all(t['count'] > 0 for t in info['imu_topics']) and info['has_imu']
+    # The still IMU has half the messages, so the two are told apart by more than their order.
+    counts = {t['name']: t['count'] for t in info['imu_topics']}
+    assert counts[BAG_STILL_IMU_TOPIC] * 2 == counts[BAG_IMU_TOPIC] and info['imu_count'] == counts[info['imu_topic']], info
+    grid = _aprilgrid(tmp_path)
+    read = _run_bag(bag, tmp_path / 'read', grid, ['pinhole'])
+    assert f"imu_topic: {info['imu_topic']}\n" in read.stdout, read.stdout[:2000]
+    other = BAG_STILL_IMU_TOPIC if info['imu_topic'] == BAG_IMU_TOPIC else BAG_IMU_TOPIC
+    asked = _run_bag(bag, tmp_path / 'asked', grid, ['pinhole'], extra=('--imu-topic', other))
+    assert asked.returncode == 0 and f'imu_topic: {other}\n' in asked.stdout, asked.stdout[:2000]
+    assert not app.request('POST', '/api/config', {'imu_topic': '/imu data'})[1]['ok']
+    assert not app.request('POST', '/api/config', {'imu_topic': 5})[1]['ok']
+    assert not app.request('POST', '/api/config', {'imu_topic': 'x' * 300})[1]['ok']
+    assert app.request('POST', '/api/config', {'imu_topic': BAG_IMU_TOPIC})[1]['ok']
+    assert app.request('GET', '/api/state')[1]['config']['imu_topic'] == BAG_IMU_TOPIC
 
 
 def test_results_read_a_damaged_report_and_a_turned_first_camera(tmp_path: Path, app: App) -> None:

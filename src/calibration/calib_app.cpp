@@ -14,6 +14,7 @@
 #include <basalt/utils/filesystem.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -112,6 +113,7 @@ std::string sessionKey(const CalibAppConfig &c) {
   std::string key = c.dataset_path + '\n' + c.dataset_type + '\n' +
                     c.aprilgrid_path + '\n' + std::to_string(c.skip_images);
   for (const std::string &topic : c.cam_topics) key += '\n' + topic;
+  key += "\nimu " + c.imu_topic;
   return key;
 }
 
@@ -134,6 +136,7 @@ nlohmann::json configToJson(const CalibAppConfig &c) {
           {"result_path", c.result_path},
           {"cam_types", c.cam_types},
           {"cam_topics", c.cam_topics},
+          {"imu_topic", c.imu_topic},
           {"skip_images", c.skip_images},
           {"save_yaml", c.save_yaml},
           {"holdout_every", c.holdout_every},
@@ -355,6 +358,18 @@ bool configFromJson(const nlohmann::json &j, CalibAppConfig &config,
       !stringListFromJson(j, "cam_types", c.cam_types) ||
       !stringListFromJson(j, "cam_topics", c.cam_topics)) {
     return false;
+  }
+  if (j.contains("imu_topic")) {
+    constexpr size_t MAX_TOPIC = 256;
+    if (!j["imu_topic"].is_string()) return false;
+    c.imu_topic = j["imu_topic"].get<std::string>();
+    // WHY: the session key separates its parts with line ends, and a ROS 2
+    // topic name cannot hold whitespace.
+    if (c.imu_topic.size() > MAX_TOPIC ||
+        std::any_of(c.imu_topic.begin(), c.imu_topic.end(),
+                    [](unsigned char ch) { return std::isspace(ch) != 0; })) {
+      return false;
+    }
   }
   try {
     if (j.contains("save_yaml")) c.save_yaml = j.at("save_yaml").get<bool>();
@@ -1333,6 +1348,7 @@ void CalibApp::makeCameraCalibrator(const CalibAppConfig &c) {
   cam_->setRadtan8Terms(c.radtan8_terms);
   cam_->setRejectPx(c.reject_on ? c.reject_px : 0.0);
   cam_->setCamTopics(c.cam_topics);
+  cam_->setImuTopic(c.imu_topic);
   cam_->setRefuseLowRam(true);
   cam_->setCornersReadyObserver(
       [this]() { publishView(false, cam_->overlay(), cam_->dataset()); });
@@ -1428,6 +1444,7 @@ void CalibApp::makeImuCalibrator(const CalibAppConfig &c) {
       c.imu_cache_name, c.skip_images, c.imu_noise, /*show_gui=*/true,
       c.save_yaml);
   imu_->setCamTopics(c.cam_topics);
+  imu_->setImuTopic(c.imu_topic);
   // The guide's camera-IMU steps include the second solve that frees the
   // camera time offset; opt_intr stays off (runAll resets it).
   imu_->setOptCamTimeOffset(true);

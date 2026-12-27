@@ -74,6 +74,7 @@ struct StoredGreyImage {
 
 class Rosbag2VioDataset : public VioDataset {
   size_t num_cams = 0;
+  std::string imu_topic;  //!< the topic the IMU samples came from
 
   std::vector<int64_t> image_timestamps;
 
@@ -96,6 +97,8 @@ class Rosbag2VioDataset : public VioDataset {
   ~Rosbag2VioDataset() {}
 
   size_t get_num_cams() const { return num_cams; }
+
+  [[nodiscard]] std::string imuTopic() const override { return imu_topic; }
 
   std::vector<int64_t>& get_image_timestamps() { return image_timestamps; }
 
@@ -136,8 +139,20 @@ class Rosbag2IO : public DatasetIoInterface {
   /// @brief Reader for a ROS 2 bag.
   /// @param cam_topics image topics to read, camera ids in this order;
   /// empty reads every image topic in alphabetical order.
-  explicit Rosbag2IO(const std::vector<std::string>& cam_topics = {})
-      : wanted_cam_topics_(cam_topics) {}
+  /// @param imu_topic IMU topic to read; empty takes the one
+  /// selectImuTopic gives.
+  explicit Rosbag2IO(const std::vector<std::string>& cam_topics = {},
+                     const std::string& imu_topic = "")
+      : wanted_cam_topics_(cam_topics), wanted_imu_topic_(imu_topic) {}
+
+  /// @brief Choose the IMU topic to read from those found in a bag.
+  /// @param found sensor_msgs/msg/Imu topics of the bag, in the bag's order.
+  /// @param wanted topic asked for; empty takes the first of found that is
+  /// not under /fcu, or the first of found when all are.
+  /// @param[out] selected the topic to read, empty when the bag has none.
+  /// @return false, after an error message, when wanted is not in found.
+  static bool selectImuTopic(const std::vector<std::string>& found,
+                             const std::string& wanted, std::string& selected);
 
   /// @brief Choose the image topics to read from those found in a bag.
   /// @param found image topics in the bag.
@@ -168,6 +183,7 @@ class Rosbag2IO : public DatasetIoInterface {
  private:
   std::shared_ptr<Rosbag2VioDataset> data;
   std::vector<std::string> wanted_cam_topics_;  //!< empty = every image topic
+  std::string wanted_imu_topic_;  //!< empty = selectImuTopic's choice
 
   // Helper methods
   rosbag2_storage::StorageOptions createStorageOptions(
@@ -177,8 +193,8 @@ class Rosbag2IO : public DatasetIoInterface {
 
   void discoverTopics(rosbag2_cpp::readers::SequentialReader& reader,
                       std::set<std::string>& cam_topics,
-                      std::string& imu_topic, std::string& mocap_topic,
-                      std::string& point_topic);
+                      std::vector<std::string>& imu_topics,
+                      std::string& mocap_topic, std::string& point_topic);
 
   void indexMessages(rosbag2_cpp::readers::SequentialReader& reader,
                      const std::vector<std::string>& cam_topics,

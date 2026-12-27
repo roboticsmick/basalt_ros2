@@ -262,6 +262,16 @@ class CamCalib {
   }
 
   /**
+   * @brief ROS 2 bags only: the IMU topic to read. Call before
+   * load_dataset.
+   *
+   * @param topic a sensor_msgs/msg/Imu topic of the bag; empty takes the
+   * first that is not under /fcu. A topic the bag does not have, or one
+   * given for another dataset type, makes the load fail.
+   */
+  void setImuTopic(const std::string &topic) { imu_topic_ = topic; }
+
+  /**
    * @brief Run every calibration stage in order, without the GUI or from
    * runAll.
    *
@@ -516,6 +526,7 @@ class CamCalib {
   bool save_yaml_;
 
   std::vector<std::string> cam_topics_;  //!< empty = every image topic
+  std::string imu_topic_;  //!< empty = the reader's choice
   int holdout_every_ = 0;                        //!< 0 = no held-out frames
   int radtan8_terms_ = 8;  //!< distortion terms estimated, 8 or 4
   /// Timestamps held out. Ordered, so the held-out poses and measurements

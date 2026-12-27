@@ -107,13 +107,19 @@ ImageMemoryEstimate DatasetIoFactory::estimateImageMemory(
 
 DatasetIoInterfacePtr DatasetIoFactory::getDatasetIo(
     const std::string &dataset_type, bool load_mocap_as_gt,
-    const std::vector<std::string> &cam_topics) {
+    const std::vector<std::string> &cam_topics, const std::string &imu_topic) {
 #ifdef BASALT_USE_ROS2
   if (dataset_type == "bag2" || dataset_type == "rosbag2" ||
       dataset_type == "mcap" || dataset_type == "db3") {
-    return DatasetIoInterfacePtr(new Rosbag2IO(cam_topics));
+    return DatasetIoInterfacePtr(new Rosbag2IO(cam_topics, imu_topic));
   }
 #endif
+  if (!imu_topic.empty()) {
+    std::cerr << "ERROR: --imu-topic needs a ROS 2 bag (--dataset-type bag2, "
+                 "rosbag2, mcap or db3), not "
+              << dataset_type << std::endl;
+    return nullptr;
+  }
   // WHY: the other readers have no topics, and ignoring the list would
   // calibrate every camera while the caller believes it chose one.
   if (!cam_topics.empty()) {

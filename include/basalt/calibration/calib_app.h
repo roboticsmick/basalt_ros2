@@ -42,6 +42,7 @@ struct CalibAppConfig {
   std::string result_path;     ///< result folder, ends with '/'
   std::vector<std::string> cam_types;   ///< lens model per camera
   std::vector<std::string> cam_topics;  ///< ROS 2 image topics, may be empty
+  std::string imu_topic;  ///< ROS 2 IMU topic, empty = the reader's choice
   std::string cam_cache_name = "calib-cam";      ///< camera step caches
   std::string imu_cache_name = "calib-cam-imu";  ///< camera-IMU step caches
   int skip_images = 1;     ///< as --skip-images

@@ -183,7 +183,14 @@ function renderRecInfo() {
     const dur = rec.duration_s ? `, ${rec.duration_s.toFixed(0)} s` : '';
     const unit = rec.dataset_type === 'euroc' ? 'images' : 'frames';
     $('f-recinfo').textContent = `${frameCount()} ${unit}${dur}, ${gb(rec.size_bytes)}`;
-    if (rec.has_imu) imu.append(el('span', { class: 'cut' }, rec.imu_topic), el('span', { class: 'num dim' }, rec.imu_count));
+    const several = (rec.imu_topics || []).length > 1;
+    if (rec.has_imu && several) {
+      const pick = el('select', { id: 'f-imutopic', class: 'grow', 'aria-label': 'IMU topic' },
+        ...rec.imu_topics.map((t) => el('option', { value: t.name }, `${t.name} (${t.count})`)));
+      pick.value = c.imu_topic || rec.imu_topic;
+      pick.onchange = () => sendSide({ imu_topic: pick.value });
+      imu.append(pick);
+    } else if (rec.has_imu) imu.append(el('span', { class: 'cut' }, rec.imu_topic), el('span', { class: 'num dim' }, rec.imu_count));
     else imu.append(el('span', { class: 'dim' }, 'None in this recording. Only the camera step will run.'));
   }
   const noImu = !!rec && !rec.has_imu;
@@ -294,7 +301,7 @@ function renderGo() {
 async function chooseRecording(path) {
   const info = await api('/api/inspect?path=' + encodeURIComponent(path));
   if (info.ok === false) { toast(info.error); return; }
-  const r = await api('/api/config', { dataset_path: info.path, dataset_type: info.dataset_type, cam_topics: [],
+  const r = await api('/api/config', { dataset_path: info.path, dataset_type: info.dataset_type, cam_topics: [], imu_topic: '',
     cam_types: info.image_topics.filter((t) => t.usable).map(() => $('f-lens').value) });
   // WHY: kept from a refused request, rec described another recording than
   // the server's, and the tabs drew its cameras.

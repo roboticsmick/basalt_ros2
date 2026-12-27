@@ -131,6 +131,10 @@ class VioDataset {
 
   virtual size_t get_num_cams() const = 0;
 
+  /// @brief The topic the IMU samples were read from.
+  /// @return empty for a recording that has no topics or no IMU.
+  [[nodiscard]] virtual std::string imuTopic() const { return std::string(); }
+
   virtual std::vector<int64_t> &get_image_timestamps() = 0;
 
   virtual const Eigen::aligned_vector<AccelData> &get_accel_data() const = 0;
@@ -201,11 +205,15 @@ class DatasetIoFactory {
   /// @param load_mocap_as_gt EuRoC only: use the mocap poses as ground truth.
   /// @param cam_topics rosbag2 only: image topics to read, camera ids in
   /// this order; empty reads every image topic in alphabetical order.
-  /// @return the reader, or nullptr when cam_topics is given for a dataset
-  /// type that has no topics.
+  /// @param imu_topic rosbag2 only: IMU topic to read; empty takes the
+  /// first IMU topic of the bag that is not under /fcu, or the first when
+  /// all are.
+  /// @return the reader, or nullptr when cam_topics or imu_topic is given
+  /// for a dataset type that has no topics.
   static DatasetIoInterfacePtr getDatasetIo(
       const std::string &dataset_type, bool load_mocap_as_gt = false,
-      const std::vector<std::string> &cam_topics = {});
+      const std::vector<std::string> &cam_topics = {},
+      const std::string &imu_topic = "");
 };
 
 }  // namespace basalt

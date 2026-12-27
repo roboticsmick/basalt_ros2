@@ -229,6 +229,16 @@ class CamImuCalib {
     cam_topics_ = topics;
   }
 
+  /**
+   * @brief ROS 2 bags only: the IMU topic to read. Call before
+   * load_dataset.
+   *
+   * @param topic a sensor_msgs/msg/Imu topic of the bag; empty takes the
+   * first that is not under /fcu. A topic the bag does not have, or one
+   * given for another dataset type, makes the load fail.
+   */
+  void setImuTopic(const std::string &topic) { imu_topic_ = topic; }
+
  private:
   /// @brief Print the opt_intr decision when it differs from the last one.
   /// @param rule result of CamImuSolverOptions::applyIntrinsicsRule.
@@ -348,6 +358,7 @@ class CamImuCalib {
 
   int skip_images;
   std::vector<std::string> cam_topics_;  //!< empty = every image topic
+  std::string imu_topic_;  //!< empty = the reader's choice
 
   bool show_gui;
   bool save_yaml_;

@@ -1691,6 +1691,7 @@ def test_stamp_that_cannot_be_written_leaves_no_cache(tmp_path: Path, frames, pr
 IMU_BINARY = BINARY.parent / 'basalt_calibrate_imu'
 BAG_TOPICS = ('/cam_a/image_raw', '/cam_b/image_raw')
 BAG_IMU_TOPIC = '/imu/data'
+BAG_STILL_IMU_TOPIC = '/aaa/imu'   # a second IMU that reports no rotation
 BAG_MOCAP_TOPIC = '/mocap/pose'
 
 
@@ -2379,8 +2380,10 @@ IMU_AT_CAMERA = (np.eye(3), np.zeros(3))
 
 def _write_motion_bag(path: Path, imu_in_camera: tuple[np.ndarray, np.ndarray] = IMU_AT_CAMERA,
                       image_late_ns: int = 0, imu_skip: int = 0, frame_hz: int = MOTION_FRAME_HZ,
-                      imu_noise: float = 1.0, imu_gap: range = range(0)) -> Path:
+                      imu_noise: float = 1.0, imu_gap: range = range(0), still_imu: bool = False) -> Path:
     """One camera moving smoothly in front of the board, with the IMU readings that motion gives.
+
+    still_imu adds a second IMU topic whose gyro reads zero, with half the samples: the camera-IMU step cannot use it.
 
     The motion capture topic holds the camera's own pose in the board frame at every fifth IMU stamp, one of
     them with a quaternion of zeros. image_late_ns is added to every image stamp, so the time offset to find is
@@ -2394,9 +2397,11 @@ def _write_motion_bag(path: Path, imu_in_camera: tuple[np.ndarray, np.ndarray] =
 
     writer = rosbag2_py.SequentialWriter()
     writer.open(rosbag2_py.StorageOptions(uri=str(path), storage_id='mcap'), rosbag2_py.ConverterOptions('', ''))
-    for i, (name, msg_type) in enumerate(((BAG_TOPICS[0], 'sensor_msgs/msg/Image'),
-                                          (BAG_IMU_TOPIC, 'sensor_msgs/msg/Imu'),
-                                          (BAG_MOCAP_TOPIC, 'geometry_msgs/msg/TransformStamped'))):
+    topics = [(BAG_TOPICS[0], 'sensor_msgs/msg/Image'), (BAG_IMU_TOPIC, 'sensor_msgs/msg/Imu'),
+              (BAG_MOCAP_TOPIC, 'geometry_msgs/msg/TransformStamped')]
+    if still_imu:
+        topics.insert(0, (BAG_STILL_IMU_TOPIC, 'sensor_msgs/msg/Imu'))
+    for i, (name, msg_type) in enumerate(topics):
         writer.create_topic(rosbag2_py.TopicMetadata(id=i, name=name, type=msg_type, serialization_format='cdr'))
     tex = _board_texture()
     noise = np.random.default_rng(3)
@@ -2416,6 +2421,9 @@ def _write_motion_bag(path: Path, imu_in_camera: tuple[np.ndarray, np.ndarray] =
         imu.linear_acceleration.x, imu.linear_acceleration.y, imu.linear_acceleration.z = (float(v) for v in accel)
         if k >= imu_skip and k not in imu_gap:
             writer.write(BAG_IMU_TOPIC, serialize_message(imu), t_ns)
+        if still_imu and k % 2 == 0:
+            imu.angular_velocity.x = imu.angular_velocity.y = imu.angular_velocity.z = 0.0
+            writer.write(BAG_STILL_IMU_TOPIC, serialize_message(imu), t_ns)
         if k % 5 == 0:
             R, p = _camera_in_board(t)
             rvec = cv2.Rodrigues(R)[0].ravel()
@@ -2537,6 +2545,30 @@ def _camera_stage(bag_path: Path, tmp_path: Path, offset_ns: int) -> tuple[Path,
     calib['value0']['cam_time_offset_ns'] = offset_ns
     (result / 'calibration.json').write_text(json.dumps(calib))
     return grid, result
+
+
+def test_imu_topic_of_a_bag_with_two_imus_is_the_one_asked_for(tmp_path: Path) -> None:
+    """The reader took the first IMU topic of a bag and gave no way to choose another."""
+    bag = _write_motion_bag(tmp_path / 'two_imus', still_imu=True)
+    grid, result = _camera_stage(bag, tmp_path, 0)
+    press = ('load_dataset', 'detect_corners', 'init_cam_poses', 'init_cam_imu', 'init_opt', 'optimize', 'save_calib')
+    still = _run_imu_gui(bag, result, grid, press, extra=('--imu-topic', BAG_STILL_IMU_TOPIC))
+    assert still.returncode == 1 and f'imu_topic: {BAG_STILL_IMU_TOPIC}' in still.stdout, still.stdout[-2000:] + still.stderr[-2000:]
+    assert 'camera-IMU rotation not initialised' in still.stderr, still.stderr[-2000:]
+    assert not (result / 'run_status_imu.json').exists()
+    good = _run_imu_gui(bag, result, grid, press, extra=('--imu-topic', BAG_IMU_TOPIC))
+    assert good.returncode == 0 and f'imu_topic: {BAG_IMU_TOPIC}' in good.stdout, good.stdout[-2000:] + good.stderr[-2000:]
+    assert 'NOTE: this bag has' not in good.stdout
+    assert json.loads((result / 'run_status_imu.json').read_text())['imu_topic'] == BAG_IMU_TOPIC
+    wrong = _run_imu_gui(bag, result, grid, ('load_dataset',), extra=('--imu-topic', BAG_TOPICS[0]))
+    assert wrong.returncode == 1 and 'is not an IMU topic of this bag' in wrong.stderr, wrong.stderr[-2000:]
+    assert BAG_IMU_TOPIC in wrong.stderr and BAG_STILL_IMU_TOPIC in wrong.stderr
+    unasked = _run_imu_gui(bag, result, grid, ('load_dataset',))
+    assert 'NOTE: this bag has 2 IMU topics' in unasked.stdout and '--imu-topic' in unasked.stdout, unasked.stdout[-2000:]
+    # A dataset type without topics cannot take the option.
+    stills = _run(_mono_dataset(tmp_path, [f[0] for f in _render_set(3)]), tmp_path / 'stills', grid, ['pinhole'],
+                  extra=('--imu-topic', BAG_IMU_TOPIC))
+    assert stills.returncode == 1 and '--imu-topic needs a ROS 2 bag' in stills.stderr, stills.stderr[-2000:]
 
 
 def test_imu_stage_converges_when_images_start_before_the_imu(tmp_path: Path) -> None:

@@ -189,6 +189,7 @@ int main(int argc, char **argv) {
   std::vector<std::string> gui_press;
   bool gui_quit = false;
   std::vector<std::string> cam_topics;
+  std::string imu_topic;
   bool no_browser = false;
   std::vector<double> imu_noise = {0.02, 0.0005, 0.001, 0.0001};
   CLI::App app{"Calibrate cameras"};
@@ -209,6 +210,9 @@ int main(int argc, char **argv) {
   app.add_option("--cam-topics", cam_topics,
                  "ROS 2 bag only: image topics to calibrate, camera ids in "
                  "this order (default: every image topic, alphabetical).");
+  app.add_option("--imu-topic", imu_topic,
+                 "ROS 2 bag only: the IMU topic to use (default: the first "
+                 "IMU topic of the bag that is not under /fcu).");
   app.add_option("--output-format", output_format,
                  "Output format: json (default) or yaml. "
                  "yaml also writes calibration.yaml beside calibration.json, with "
@@ -265,6 +269,7 @@ int main(int argc, char **argv) {
       cv.setRadtan8Terms(radtan8_terms);
       cv.setRejectPx(reject_px);
       cv.setCamTopics(cam_topics);
+      cv.setImuTopic(imu_topic);
 
       if (no_gui) return cv.runHeadless(basalt::CamCalib::MAX_OPT_ITERATIONS);
       if (gui_quit) return pressButtons(cv, gui_press);
@@ -282,6 +287,7 @@ int main(int argc, char **argv) {
   config.result_path = result_path;
   config.cam_types = cam_types;
   config.cam_topics = cam_topics;
+  config.imu_topic = imu_topic;
   config.cam_cache_name = cache_dataset_name;
   config.skip_images = skip_images;
   config.save_yaml = (output_format == "yaml");
