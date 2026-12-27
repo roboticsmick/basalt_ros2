@@ -34,6 +34,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include <basalt/calibration/cam_calib.h>
+#include <basalt/calibration/cam_imu_calib.h>
 #include <basalt/calibration/calib_app.h>
 #include <basalt/calibration/calib_server.h>
 
@@ -173,6 +174,57 @@ static bool runOptionsGiven(const CLI::App &app,
   return false;
 }
 
+/// @brief The settings both steps of one recording share.
+struct RunSettings {
+  std::string dataset_path;
+  std::string dataset_type;
+  std::string aprilgrid_path;
+  std::string result_path;
+  std::vector<std::string> cam_topics;
+  std::string imu_topic;
+  int skip_images = 1;
+  bool save_yaml = false;
+};
+
+/// @brief --with-imu: the camera-IMU step after a camera step that
+/// converged, as basalt_calibrate_imu --gui-press run_all --gui-quit runs it.
+/// @param run the recording, grid and result folder of the camera step.
+/// @param noise accelerometer noise, gyroscope noise, accelerometer bias
+/// and gyroscope bias std, each finite and above 0.
+/// @return 0 saved, 1 a step failed, 2 not converged.
+static int runImuStep(const RunSettings &run, const std::vector<double> &noise) {
+  BASALT_ASSERT(noise.size() == 4);
+  std::cout << "\n=== Camera-IMU step (--with-imu) ===" << std::endl;
+  basalt::CamImuCalib cv(run.dataset_path, run.dataset_type,
+                         run.aprilgrid_path, run.result_path, "calib-cam-imu",
+                         run.skip_images, noise, /*show_gui=*/true,
+                         run.save_yaml);
+  cv.setCamTopics(run.cam_topics);
+  cv.setImuTopic(run.imu_topic);
+  // WHY: off by default in the calibrator; without it run_all saves a
+  // result whose camera time offset was never solved.
+  cv.setOptCamTimeOffset(true);
+  const int code = cv.pressButton("run_all");
+  if (code != 0) {
+    std::cerr << "The camera step is saved in " << run.result_path
+              << "; the camera-IMU step ended with exit code " << code
+              << " and saved nothing." << std::endl;
+  }
+  return code;
+}
+
+/// @brief The run options of the command line, set on a camera calibrator.
+/// @param run its cam_topics and imu_topic are used.
+static void applyCameraOptions(basalt::CamCalib &cv, int holdout_every,
+                               int radtan8_terms, double reject_px,
+                               const RunSettings &run) {
+  cv.setHoldoutEvery(holdout_every);
+  cv.setRadtan8Terms(radtan8_terms);
+  cv.setRejectPx(reject_px);
+  cv.setCamTopics(run.cam_topics);
+  cv.setImuTopic(run.imu_topic);
+}
+
 int main(int argc, char **argv) {
   std::string dataset_path;
   std::string dataset_type;
@@ -191,6 +243,7 @@ int main(int argc, char **argv) {
   std::vector<std::string> cam_topics;
   std::string imu_topic;
   bool no_browser = false;
+  bool with_imu = false;
   std::vector<double> imu_noise = {0.02, 0.0005, 0.001, 0.0001};
   CLI::App app{"Calibrate cameras"};
 
@@ -229,14 +282,19 @@ int main(int argc, char **argv) {
   app.add_flag("--no-browser", no_browser,
                "Start the browser app without opening a browser; open the "
                "printed address yourself, for example over SSH.");
+  app.add_flag("--with-imu", with_imu,
+               "With --no-gui: after a camera step that converged, run the "
+               "camera-IMU step into the same result folder. Exit code of "
+               "the camera step when it is not 0, else of the camera-IMU "
+               "step: 0 saved, 1 a step failed, 2 not converged.");
   app.add_option("--accel-noise-std", imu_noise[0],
-                 "Browser app, camera-IMU step: accelerometer noise std");
+                 "Camera-IMU step of the browser app and --with-imu: accelerometer noise std");
   app.add_option("--gyro-noise-std", imu_noise[1],
-                 "Browser app, camera-IMU step: gyroscope noise std");
+                 "Camera-IMU step of the browser app and --with-imu: gyroscope noise std");
   app.add_option("--accel-bias-std", imu_noise[2],
-                 "Browser app, camera-IMU step: accelerometer bias random walk std");
+                 "Camera-IMU step of the browser app and --with-imu: accelerometer bias random walk std");
   app.add_option("--gyro-bias-std", imu_noise[3],
-                 "Browser app, camera-IMU step: gyroscope bias random walk std");
+                 "Camera-IMU step of the browser app and --with-imu: gyroscope bias random walk std");
 
   try {
     app.parse(argc, argv);
@@ -253,6 +311,23 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  if (with_imu) {
+    if (!no_gui) {
+      std::cerr << "ERROR: --with-imu needs --no-gui" << std::endl;
+      return 1;
+    }
+    // WHY: zero, inf or NaN noise switches IMU terms off and gives a
+    // result that looks finished; refused before the camera step is run.
+    for (const double v : imu_noise) {
+      if (!std::isfinite(v) || v <= 0) {
+        std::cerr << "ERROR: the IMU noise and bias std values must be "
+                     "finite and above 0"
+                  << std::endl;
+        return 1;
+      }
+    }
+  }
+
   // Without presses the app starts at once, so a second start finds the
   // running one before reading anything.
   const bool app_mode = !no_gui && !gui_quit;
@@ -261,15 +336,32 @@ int main(int argc, char **argv) {
     // the program with an abort instead of exit 1.
     try {
       const bool save_yaml = (output_format == "yaml");
+      const RunSettings run = {dataset_path, dataset_type, aprilgrid_path,
+                               result_path,  cam_topics,   imu_topic,
+                               skip_images,  save_yaml};
+      if (no_gui && with_imu) {
+        int code = 0;
+        {
+          // WHY: its own scope, so the camera step's images are freed
+          // before the camera-IMU step reads the recording.
+          basalt::CamCalib cam(dataset_path, dataset_type, aprilgrid_path,
+                               result_path, cache_dataset_name, skip_images,
+                               cam_types, /*show_gui=*/false, save_yaml);
+          applyCameraOptions(cam, holdout_every, radtan8_terms, reject_px, run);
+          code = cam.runHeadless(basalt::CamCalib::MAX_OPT_ITERATIONS);
+        }
+        if (code != 0) {
+          std::cerr << "The camera step ended with exit code " << code
+                    << "; the camera-IMU step was not run." << std::endl;
+          return code;
+        }
+        return runImuStep(run, imu_noise);
+      }
       basalt::CamCalib cv(dataset_path, dataset_type, aprilgrid_path, result_path,
                           cache_dataset_name, skip_images, cam_types, !no_gui,
                           save_yaml);
 
-      cv.setHoldoutEvery(holdout_every);
-      cv.setRadtan8Terms(radtan8_terms);
-      cv.setRejectPx(reject_px);
-      cv.setCamTopics(cam_topics);
-      cv.setImuTopic(imu_topic);
+      applyCameraOptions(cv, holdout_every, radtan8_terms, reject_px, run);
 
       if (no_gui) return cv.runHeadless(basalt::CamCalib::MAX_OPT_ITERATIONS);
       if (gui_quit) return pressButtons(cv, gui_press);

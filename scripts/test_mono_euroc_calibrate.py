@@ -2547,6 +2547,26 @@ def _camera_stage(bag_path: Path, tmp_path: Path, offset_ns: int) -> tuple[Path,
     return grid, result
 
 
+def test_with_imu_runs_both_steps_as_the_two_commands_do(tmp_path: Path) -> None:
+    """--with-imu saved a camera-IMU result whose camera time offset was never solved."""
+    late = _late_image_bag(tmp_path / 'late', imu_noise=1.0)
+    grid = _aprilgrid(tmp_path)
+    one, two = tmp_path / 'one', tmp_path / 'two'
+    proc = _run_bag(late, one, grid, ['pinhole'], extra=('--with-imu',))
+    assert proc.returncode == 0 and 'Camera-IMU step (--with-imu)' in proc.stdout, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert _run_bag(late, two, grid, ['pinhole']).returncode == 0
+    assert _run_imu_gui(late, two, grid, ('run_all',)).returncode == 0
+    a, b = (json.loads((r / 'calibration.json').read_text())['value0'] for r in (one, two))
+    assert abs(a['cam_time_offset_ns'] + IMAGE_LATE_NS) < 0.5e6, a['cam_time_offset_ns']
+    assert abs(a['cam_time_offset_ns'] - b['cam_time_offset_ns']) < 1000
+    for key in ('px', 'py', 'pz', 'qx', 'qy', 'qz', 'qw'):
+        assert a['T_imu_cam'][0][key] == pytest.approx(b['T_imu_cam'][0][key], abs=1e-6), key
+    assert json.loads((one / 'run_status_imu.json').read_text())['converged']
+    # Refused before anything is read.
+    bad = _run_bag(late, tmp_path / 'bad', grid, ['pinhole'], extra=('--with-imu', '--gyro-noise-std', '0'))
+    assert bad.returncode == 1 and 'must be finite and above 0' in bad.stderr and not (tmp_path / 'bad').exists(), bad.stderr[-2000:]
+
+
 def test_imu_topic_of_a_bag_with_two_imus_is_the_one_asked_for(tmp_path: Path) -> None:
     """The reader took the first IMU topic of a bag and gave no way to choose another."""
     bag = _write_motion_bag(tmp_path / 'two_imus', still_imu=True)

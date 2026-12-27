@@ -350,6 +350,7 @@ python3 scripts/export_mono_intrinsics.py --result <result folder> --dataset <da
 | --- | --- | --- | --- |
 | `stills_to_euroc.py --downscale` | Integer that divides both image dimensions | 1 | Shrinks the images before detection. The export scales the intrinsics back to the source resolution. For images longer than 4000 px on one side, use the smallest factor that brings the long side to 4000 px or less, 2 for 5568 x 4872: the tag detector may miss tags above that size. |
 | `basalt_calibrate --no-gui` | Flag | Off | Runs detect, init, optimise (up to 200 iterations per solve) and save, then writes `per_image_reprojection.csv` and `run_status.json`. Exit 0 converged, 1 a stage failed or a camera has fewer than 3 usable frames, 2 not converged or `--reject-px` did not settle. |
+| `basalt_calibrate --with-imu` | Flag | Off | With `--no-gui`: after a camera step that converged (exit 0), runs the camera-IMU step into the same result folder, as `basalt_calibrate_imu --gui-press run_all --gui-quit` does. One command for both steps, with no screen. The camera-IMU step takes `--gyro-noise-std`, `--accel-noise-std`, `--gyro-bias-std`, `--accel-bias-std` and `--imu-topic`, and the same `--cam-topics`, `--skip-images` and `--output-format` as the camera step; `--cache-name` names the camera step's caches only. A recording without IMU data ends with exit 1 after the camera step is saved. Exit code of the camera step when it is not 0, and then the camera-IMU step is not run; else of the camera-IMU step: 0 saved, 1 a step failed, 2 not converged. Refused without `--no-gui`. |
 | `basalt_calibrate --holdout-every` | 0, or an integer of 2 or more | 0 | With `--no-gui` or `run_all`, keeps every N-th frame out of the solve and reports its error separately, as the `holdout` block in `run_status.json` and the `holdout` column in the CSV. Compare camera models on this figure. |
 | `basalt_calibrate --radtan8-terms` | 8 or 4 | 8 | With `--no-gui` or `run_all`, and `pinhole-radtan8` on every camera. 8 estimates k1, k2, p1, p2, k3, k4, k5, k6. 4 estimates k1, k2, p1, p2 and holds k3 to k6 at exactly 0, and `run_status.json` records `"radtan8_terms": 4`. Compare the two with `--holdout-every` before choosing 4. |
 | `basalt_calibrate --reject-px` | 0, or a number from 1e-6 to 1000 | 0 | With `--no-gui` or `run_all`. After the solve, leaves out corners whose reprojection error is above this many pixels at 800 px image height (scaled by image height / 800), drops a frame that loses more than half its corners or keeps fewer than 15, and refits, for up to 6 passes or until the rejected set stops changing. Held-out frames are never rejected. Each refit can take up to 200 iterations. Exit 2 if the rejected set is still changing after the last pass. Adds `num_rejected` and `frame_dropped` columns to the CSV and a `reject` block to `run_status.json`; with the option on, the `train` block covers kept corners only. 0 is off. |
@@ -458,6 +459,28 @@ python3 scripts/compare_calib.py <result folder>/calibration.json <other result 
 **Or use the app.** Leave out `--gui-press` with its button names, and `--gui-quit`, then tick "This is the board I filmed" and press RUN IMU STEP on the "Camera + IMU calibration" tab. It does the same steps in order, the second solve for the camera time offset included.
 
 In the app's plots, the fitted accelerometer, gyroscope and position lines should follow the measured points.
+
+#### Both steps in one command, with no screen
+
+For a robot reached over SSH. Runs step 1, then step 2 when step 1 converged. It reads the recording twice, once for each step, and holds one copy in memory at a time.
+
+```bash
+cd $DEV_HOME/ros2_ws/build/basalt_ros2
+./basalt_calibrate --no-gui --with-imu \
+  --dataset-path  $DEV_HOME/basalt_calibration/stereo_imu_calibration_record_cb1_01/stereo_imu_calibration_record_cb1_01_0.mcap \
+  --dataset-type  mcap \
+  --aprilgrid     $DEV_HOME/basalt_calibration/aprilgrid.json \
+  --result-path   $DEV_HOME/basalt_calibration/stereo_imu_calibration_results_cb1_01 \
+  --cam-types     pinhole-radtan8 pinhole-radtan8 \
+  --gyro-noise-std  0.0005 \
+  --accel-noise-std 0.02 \
+  --gyro-bias-std   0.0001 \
+  --accel-bias-std  0.001 \
+  --output-format yaml
+echo "exit code $?"
+```
+
+Check `run_status.json` and `run_status_imu.json` as in sections 2.4 and 2.5.
 
 ### 2.6 Step 3: Merge Calibrations and Generate Deployment Files
 
