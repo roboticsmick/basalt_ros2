@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=ORCA Calibration
+Name=ORCA Basalt Calibration
 Comment=Calibrate cameras and camera + IMU in the browser
 # Install: copy to ~/.local/share/applications/ and set Exec to this
 # workspace's scripts/calibration_app.sh.
