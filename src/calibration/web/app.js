@@ -26,7 +26,6 @@ const stepPlots = { camera: { data: null, id: -1, wait: null }, imu: { data: nul
 // The camera + IMU step's motion plots: name and unit.
 const MOTION_PLOTS = { accel: ['Accel', 'm/s²'], gyro: ['Gyro', 'rad/s'], pos: ['Position', 'm'], rot: ['Rotation error', 'degrees'] };
 let plotDrawn = null;  // { step, kind, id } of the step plot on screen
-let plotLegendRoom = 30;  // px kept under the plot for uPlot's own legend
 const histories = { camera: [], imu: [] };
 const logLines = [];
 let lastEvent = Date.now();
@@ -557,7 +556,6 @@ function renderSide(step) {
   $('side-note').classList.toggle('warn', !S.running && !!why);
   $('opt-cam').hidden = step !== 'camera';
   $('opt-imu').hidden = step !== 'imu';
-  $('d-noise').hidden = step !== 'imu';
   for (const id of ['o-reject', 'o-reject-on', 'o-holdout', 'o-holdout-on', 'o-terms', 's0', 's1', 's2', 's3']) $(id).disabled = S.running;
   // Without a camera list there is nothing to give the lens model to.
   $('o-lens').disabled = S.running || !S.config.cam_types.length;
@@ -1108,24 +1106,24 @@ async function drawPlot() {
   if (isStepPlot(step, kind)) plotDrawn = { step, kind, id: stepPlots[step].id };
   $('plot-empty').hidden = !!d;
   updateVignetteButton(step);
-  // WHY: uPlot's own legend takes a line for each series and does not fit
-  // the box with six of them; these plots name their colours in one line.
+  // WHY: uPlot's own legend takes a line for each series and runs out of
+  // the box; the colours are named in one line. One series needs no name.
+  const names = !d ? null : d.legend || (d.series.length > 2 ? d.series.slice(1).map((s) => [s.stroke, s.label]) : null);
   const legend = $('plot-legend');
-  legend.hidden = !d || !d.legend;
-  legend.replaceChildren(...(d && d.legend ? d.legend.map(([colour, text]) => {
+  legend.hidden = !names && !(d && d.note);
+  legend.replaceChildren(...(names ? names.map(([colour, text]) => {
     const dot = el('i');
     dot.style.background = colour;
     return el('span', {}, dot, text);
   }) : []), ...(d && d.note ? [el('span', {}, d.note)] : []));
   if (!d) return;
   if (plot) { plot.destroy(); plot = null; }
-  plotLegendRoom = d.legend ? 0 : 30;
   const rect = $('plot').getBoundingClientRect();
   plot = new uPlot({
-    width: Math.max(200, rect.width), height: Math.max(120, rect.height - plotLegendRoom),
+    width: Math.max(200, rect.width), height: Math.max(120, rect.height),
     series: d.series, axes: [{ stroke: '#a9adc4', grid: { stroke: '#333344' }, label: d.xLabel }, { stroke: '#a9adc4', grid: { stroke: '#333344' }, label: d.yLabel || 'px' }],
     // Auto range: the axes always hold every point (checklist 12a).
-    scales: { x: { time: false }, y: { auto: true } }, legend: { show: d.series.length > 2 && !d.legend },
+    scales: { x: { time: false }, y: { auto: true } }, legend: { show: false },
   }, d.data, $('plot'));
 }
 
@@ -1140,7 +1138,7 @@ function refreshPlot() {
   drawPlot();
 }
 
-new ResizeObserver(() => { if (plot) { const r = $('plot').getBoundingClientRect(); plot.setSize({ width: Math.max(200, r.width), height: Math.max(120, r.height - plotLegendRoom) }); } }).observe($('plot'));
+new ResizeObserver(() => { if (plot) { const r = $('plot').getBoundingClientRect(); plot.setSize({ width: Math.max(200, r.width), height: Math.max(120, r.height) }); } }).observe($('plot'));
 
 // ---------- folder browser ----------
 

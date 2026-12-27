@@ -74,19 +74,12 @@
         <label class="field"><span>Lens terms</span><select id="o-terms"><option value="4">4</option><option value="8">8</option></select></label>
       </div>
       <div id="opt-imu">
-        <div class="note">This step has no options. It solves where each camera sits from the IMU, gravity, the IMU biases and, in a second pass, the camera-IMU time offset. It keeps the camera step's lens and does not solve an IMU scale.</div>
-      </div>
-      <div>
-        <label class="field off"><span>Robust limit, px</span><input type="text" value="4.0" disabled></label>
-        <label class="field off"><span>Stop below</span><input type="text" value="1e-8" disabled></label>
-        <div class="note">RUN ALL uses the standard robust limit and stop value.</div>
+        <label class="field"><span>Gyro noise</span><input type="number" step="any" id="s1"></label>
+        <label class="field"><span>Accel noise</span><input type="number" step="any" id="s0"></label>
+        <label class="field"><span>Gyro bias</span><input type="number" step="any" id="s3"></label>
+        <label class="field"><span>Accel bias</span><input type="number" step="any" id="s2"></label>
       </div>
     </details>
-    <details id="d-noise"><summary>IMU noise</summary><div>
-      <label class="field"><span>Gyro</span><input type="number" step="any" id="s1"></label>
-      <label class="field"><span>Accel</span><input type="number" step="any" id="s0"></label>
-      <label class="field"><span>Gyro bias</span><input type="number" step="any" id="s3"></label>
-      <label class="field"><span>Accel bias</span><input type="number" step="any" id="s2"></label></div></details>
     <details id="d-view" open><summary>View</summary><div>
       <label><input type="checkbox" id="v-corners" checked><span>Corners</span></label>
       <label><input type="checkbox" id="v-solve" checked><span>Where the solve puts them</span></label>

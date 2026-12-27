@@ -521,6 +521,10 @@ def check_angle_plots(page: Page, problems: list[str], shots: Path | None, size:
             problems.append(f'plots: "{name}" has {drawn["points"]} points for {cams} camera(s)')
         if drawn['label'] != label:
             problems.append(f'plots: "{name}" has the x axis text "{drawn["label"]}"')
+        # The plot library's own legend ran out of the box; cameras are named in the line above, one camera not at all.
+        named = drawn['legend'] or ''
+        if drawn['overflow'] > 1 or page.locator('#plot .u-legend').count() or (f'cam {cams - 1}' in named) != (cams > 1):
+            problems.append(f'plots: "{name}" runs {drawn["overflow"]} px out of its box, or its legend reads "{named}" for {cams} camera(s)')
         shot(page, shots, f'{size}_plot_{kind}')
         if not (low <= drawn['x'][0] <= drawn['first'] < drawn['last'] <= drawn['x'][1] <= high):
             problems.append(f'plots: "{name}" has points from {drawn["first"]} to {drawn["last"]} on the x axis {drawn["x"]}')
