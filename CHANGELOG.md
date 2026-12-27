@@ -8,6 +8,10 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Added
 
+- Camera step: `run_status.json` gains `frames_usable`, the frames per camera with at least 15 corners that were not held out, beside `frames_used`. When a camera solves on under 80 percent of them the run prints a warning, and the app's results table shows a "Frames used" row, amber under 80 percent. It is not a gate and no result changes. A frame enters the solve only when the first-guess pose explains 15 of its corners, so a poor first guess could drop most of a recording with exit 0 and nothing said.
+- Camera-IMU step: a note in the log and the README that rolling shutter is not modelled.
+- Camera step: a warning when the first guess for a `ds`, `kb4`, `eucm` or other curved-lens model falls back to a pinhole fit. Upstream Basalt warned here; the port had replaced the warning with a reassurance.
+- Bag reader: prints the largest difference between the stamps of images grouped into one frame, warns above 1 ms, and warns with a count when an image was replaced by a later image of the same camera in the same frame. Images within 5 ms are still grouped as before, so no result changes; cameras that are not triggered together, and a camera faster than the grouping, are now reported.
 - `run_status.json` and `run_status_imu.json` name the test that ended the solve: `stop_rule` is `increment`, `relative_cost`, `settled_answer`, or `none` when the iteration limit was reached, and `stop_lambda` is the damping of the last increment solved. A solve that stopped on `relative_cost` at a high `stop_lambda` may be stalled, not finished. No result changes.
 
 ## 2026-12-27

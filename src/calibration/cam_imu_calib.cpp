@@ -729,6 +729,10 @@ void CamImuCalib::initOptimization() {
   // was read past the end of the list.
   const double imu_rate_hz = usableImuRateHz(*vio_dataset, "init_opt");
   if (imu_rate_hz <= 0) return;
+  std::cout << "Note: every corner of an image is taken at the image's one "
+               "time stamp. A rolling-shutter camera breaks that, and its row "
+               "delay goes into the time offset and the camera-IMU transform."
+            << std::endl;
 
   // WHY: the measurements were replaced before the poses, gravity and the time
   // span were checked. A refused second init_opt left the spline of the first

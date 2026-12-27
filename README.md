@@ -132,9 +132,11 @@ Run step 1 and then step 2 with the same recording and the same `--result-path`.
 | In the result folder | Written by | What it holds |
 | --- | --- | --- |
 | `calibration.json`, `calibration.yaml` | Both steps | The newest result. |
-| `run_status.json` | Step 1 | Exit code, frames used, reprojection errors and the stop rule of the camera step. |
+| `run_status.json` | Step 1 | Exit code, frames used and usable, reprojection errors and the stop rule of the camera step. |
 | `per_image_reprojection.csv` | Step 1 | Reprojection error of every image. |
 | `run_status_imu.json` | Step 2 | Convergence and its stop rule, mean error, gravity, time offset, and the camera calibration it started from. |
+
+`frames_usable` counts, per camera, the frames with at least 15 corners that were not held out. A frame is used only when the first-guess pose explains 15 of its corners, so `frames_used` can be lower; under 80 percent of `frames_usable` the run warns and the app shows "Frames used" in amber.
 
 `stop_rule` in both status files is `increment` (the step fell under the limit), `relative_cost` (the cost stopped falling), `settled_answer` (IMU step: offset and camera positions stopped moving) or `none` (iteration limit reached). `stop_lambda` is the damping of the last step solved; `relative_cost` at a `stop_lambda` near 100 can mean a stalled solve, not a finished one.
 | `runs/<yyyymmddhhmmss>_camera/`, `runs/<yyyymmddhhmmss>_imu/` | Both steps | One folder for each finished step, never overwritten. The files above are copies of the newest. |
@@ -412,6 +414,8 @@ cd $DEV_HOME/ros2_ws/build/basalt_ros2
 - Image encodings read from a bag: `mono8`, `mono16`, `bgr8`, `rgb8`, `bgra8`, `rgba8`. Frames in another encoding are reported and skipped.
 
 ### 2.5 Step 2: IMU Stereo Calibration
+
+This step assumes a global-shutter camera: every corner of an image is taken at the image's one time stamp. With a rolling-shutter camera, such as the IMX577 RGB camera, the row delay goes into the camera time offset and the camera-IMU transform, and nothing in the result shows it. The OAK-FFC-OV9282 mono cameras are global shutter.
 
 Use the **same recording** and **same `--result-path`** as Step 1. This presses the buttons for you, in order, without opening the app:
 

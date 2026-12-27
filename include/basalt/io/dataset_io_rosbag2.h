@@ -36,6 +36,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #ifndef DATASET_IO_ROSBAG2_H
 #define DATASET_IO_ROSBAG2_H
 
+#include <algorithm>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -132,6 +134,37 @@ class Rosbag2VioDataset : public VioDataset {
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
   friend class Rosbag2IO;
+};
+
+/// @brief What grouping images by stamp did to a bag's images.
+class ImageSyncStats {
+ public:
+  /// Stamp difference inside a frame above which the reader warns.
+  static constexpr int64_t WARN_SPREAD_NS = 1000000;
+
+  /// @brief Record one image.
+  /// @param raw_ns its own header stamp.
+  /// @param group_ns stamp of the frame it joined.
+  /// @param slot_taken its camera already had an image in that frame.
+  void add(int64_t raw_ns, int64_t group_ns, bool slot_taken) {
+    if (slot_taken) replaced_++;
+    auto range = ranges_.try_emplace(group_ns, raw_ns, raw_ns).first;
+    range->second.first = std::min(range->second.first, raw_ns);
+    range->second.second = std::max(range->second.second, raw_ns);
+    max_spread_ns_ = std::max(max_spread_ns_,
+                              range->second.second - range->second.first);
+  }
+
+  /// @brief Images lost to a later image of their camera in the same frame.
+  size_t replaced() const { return replaced_; }
+
+  /// @brief Largest difference between two image stamps of one frame.
+  int64_t maxSpreadNs() const { return max_spread_ns_; }
+
+ private:
+  size_t replaced_ = 0;
+  int64_t max_spread_ns_ = 0;
+  std::map<int64_t, std::pair<int64_t, int64_t>> ranges_;  //!< per frame
 };
 
 class Rosbag2IO : public DatasetIoInterface {
