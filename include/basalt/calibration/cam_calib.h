@@ -211,6 +211,19 @@ class CamCalib {
   }
 
   /**
+   * @brief Add frames the first guess left out, after the first solve.
+   *
+   * A frame enters the solve only when a first-guess pose explains
+   * MIN_CORNERS of its corners, and the first guess has no distortion. With
+   * this on, runHeadless and runAll compute those poses again with the
+   * solved lens, add the frames that now qualify and solve again. A camera
+   * still needs MIN_USED_FRAMES_PER_CAM frames for the first solve.
+   *
+   * @param on true to turn it on; off by default.
+   */
+  void setReadmitFrames(bool on) { readmit_frames_ = on; }
+
+  /**
    * @brief Choose how many pinhole-radtan8 distortion terms are estimated.
    *
    * 8 estimates k1, k2, p1, p2, k3, k4, k5, k6 (the default). 4 estimates
@@ -359,6 +372,28 @@ class CamCalib {
   /// @brief Frames of cam_id with MIN_CORNERS corners that are not held out,
   /// whether or not they got a first-guess pose.
   size_t countUsableFrames(size_t cam_id) const;
+
+  /// @brief Compute first-guess poses with the current calibration and add
+  /// the training frames that have none in the solve but now qualify.
+  /// calib_init_poses is replaced in memory; the cache file is left alone.
+  /// @return timestamps added; init() has been called when above 0.
+  [[nodiscard]] size_t readmitFrames();
+
+  /// @brief The readmit step of runStages: nothing when the option is off.
+  /// @param max_iterations as for runHeadless.
+  /// @param[in,out] converged result of the second solve when one ran.
+  /// @param[in,out] used_frames recounted when frames were added.
+  /// @return false when cancelled or the second solve failed.
+  [[nodiscard]] bool readmitAndResolve(int max_iterations, bool &converged,
+                                       std::vector<size_t> &used_frames);
+
+  /// @brief Add one timestamp to the solve: its pose from the camera with
+  /// the most first-guess inliers, and the corners of every camera with
+  /// MIN_CORNERS.
+  /// @param poses first-guess poses to choose from.
+  /// @return false, with nothing added, when no camera has MIN_CORNERS
+  /// inliers.
+  bool addFrameFromPoses(int64_t t_ns, const CalibInitPoseMap &poses);
 
   /// @brief Fill frames_usable_, see countUsableFrames.
   /// @param num_cams cameras in the solve.
@@ -550,6 +585,8 @@ class CamCalib {
   int reject_passes_ = 0;       //!< refits done by rejectAndRefit
   bool reject_stable_ = false;  //!< rejected set stopped changing
   std::vector<size_t> frames_usable_;  //!< per camera, see countUsableFrames
+  bool readmit_frames_ = false;  //!< see setReadmitFrames
+  size_t frames_readmitted_ = 0;  //!< timestamps readmitFrames added
   /// Test that ended the last training solve, NONE at the iteration cap.
   LmStopRule stop_rule_ = LmStopRule::NONE;
   double stop_lambda_ = 0;  //!< damping of that solve's last increment
