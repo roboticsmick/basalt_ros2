@@ -322,17 +322,72 @@ static void reportSkippedSizes(
   }
 }
 
+namespace {
+// WHY: fitted to measured peaks so the acceptance runs are not refused.
+// stereo_imu_air_02 (4.08 GB of grey images stored, 1.02 MP, 8 threads)
+// peaked at 5141140 kB; the GoPro set at downscale 2 (6.78 MP, nothing
+// stored, 4 threads) at 2.69 GB; the full-size GoPro set (27.13 MP, nothing
+// stored) at 5243340 kB on 2 threads and 10297612 kB on 4, which is 95
+// bytes a pixel for each thread.
+constexpr uint64_t DETECT_BYTES_PER_PIXEL = 100;
+constexpr uint64_t FIXED_BYTES = 512ULL << 20;
+
+bool takeLargeRunLock(std::string& error);
+std::string gigabytes(uint64_t bytes);
+
+/// @brief RAM left unused out of what the system reports free.
+// WHY: MemAvailable is an estimate and the per-pixel figure is 5% over the
+// measured one; a run fitted to all of it has frozen the machine.
+uint64_t ramReserve(uint64_t available) {
+  return std::max<uint64_t>(1ULL << 30, available / 100 * 15);
+}
+
+/// @brief Choose the detection threads for images of this size and take
+/// the one-large-run lock when the detector alone makes a large run.
+/// @param largest_pixels pixels of the largest image.
+/// @param[out] threads threads to detect on, at least 1.
+/// @return false, after an error, when another large run holds the lock.
+// WHY: detection also starts with no estimate behind it: a corner cache
+// that turns out unusable, or detect_corners pressed again.
+bool reserveMemoryForDetection(uint64_t largest_pixels, unsigned& threads) {
+  const unsigned max_threads = detectionThreads();
+  const uint64_t available = availableRamBytes();
+  const uint64_t each = saturatingMul(largest_pixels, DETECT_BYTES_PER_PIXEL);
+  threads = max_threads;
+  if (available != 0) {
+    const uint64_t reserve = ramReserve(available);
+    threads = detectionThreadsThatFit(
+        largest_pixels, available > reserve ? available - reserve : 0,
+        max_threads);
+    if (each > available) {
+      std::cerr << "WARNING: corner detection needs about " << gigabytes(each)
+                << " GB of RAM on one thread and " << gigabytes(available)
+                << " GB is free. Close other programs, or the machine may "
+                   "freeze."
+                << std::endl;
+    }
+  }
+  std::string error;
+  if (saturatingMul(each, threads) > largeRunBytes() &&
+      !takeLargeRunLock(error)) {
+    std::cerr << "ERROR: " << error << "." << std::endl;
+    return false;
+  }
+  std::cout << "Detecting corners using " << threads << " threads";
+  if (threads < max_threads) {
+    std::cout << " of " << max_threads << ", to fit the free RAM";
+  }
+  std::cout << "..." << std::endl;
+  return true;
+}
+}  // namespace
+
 void CalibHelper::detectCorners(const VioDatasetPtr &vio_data,
                                 const AprilGrid &april_grid,
                                 CalibCornerMap &calib_corners,
                                 CalibCornerMap &calib_corners_rejected) {
   calib_corners.clear();
   calib_corners_rejected.clear();
-
-  // Limit TBB to use half the available cores to prevent system overload
-  const unsigned int num_threads = detectionThreads();
-  tbb::global_control gc(tbb::global_control::max_allowed_parallelism, num_threads);
-  std::cout << "Detecting corners using " << num_threads << " threads..." << std::endl;
 
   size_t total_frames = vio_data->get_image_timestamps().size();
   std::atomic<size_t> processed_frames{0};
@@ -349,6 +404,20 @@ void CalibHelper::detectCorners(const VioDatasetPtr &vio_data,
   Eigen::aligned_vector<Eigen::Vector2i> sizes;
   (void)cameraImageSizes(*vio_data, sizes);  // false still gives each size
   std::vector<std::atomic<size_t>> skipped(sizes.size());
+
+  // WHY: each thread's detector buffers grow with the image, and eight
+  // threads on 27 MP photos take more RAM than most machines have. The
+  // stored images are in memory by now, so what is free is the detector's.
+  uint64_t largest_pixels = 0;
+  for (const Eigen::Vector2i &size : sizes) {
+    largest_pixels = std::max<uint64_t>(
+        largest_pixels, static_cast<uint64_t>(std::max(0, size[0])) *
+                            static_cast<uint64_t>(std::max(0, size[1])));
+  }
+  unsigned num_threads = 1;
+  if (!reserveMemoryForDetection(largest_pixels, num_threads)) return;
+  tbb::global_control gc(tbb::global_control::max_allowed_parallelism,
+                         num_threads);
 
   tbb::parallel_for(
       tbb::blocked_range<size_t>(0, vio_data->get_image_timestamps().size()),
@@ -1243,27 +1312,62 @@ bool resultFolderIsWritable(const std::string &result_folder) {
 }
 
 unsigned detectionThreads() {
-  return std::max(1u, std::thread::hardware_concurrency() / 2);
+  const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+  const unsigned usual = std::max(1u, cores / 2);
+  const char* text = std::getenv("BASALT_CALIB_DETECT_THREADS");
+  if (text == nullptr || *text == '\0') return usual;
+  char* end = nullptr;
+  errno = 0;
+  const bool digit_first = std::isdigit(static_cast<unsigned char>(*text));
+  const unsigned long asked = std::strtoul(text, &end, 10);
+  if (!digit_first || errno != 0 || *end != '\0' || asked < 1 ||
+      asked > cores) {
+    // WHY: said once; this is asked for every recording looked at.
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true)) {
+      std::cerr << "WARNING: BASALT_CALIB_DETECT_THREADS='" << text
+                << "' is not a whole number from 1 to " << cores << "; using "
+                << usual << std::endl;
+    }
+    return usual;
+  }
+  return static_cast<unsigned>(asked);
+}
+
+unsigned detectionThreadsThatFit(uint64_t largest_frame_pixels, uint64_t budget,
+                                 unsigned max_threads) {
+  BASALT_ASSERT(max_threads >= 1);
+  const uint64_t each =
+      saturatingMul(largest_frame_pixels, DETECT_BYTES_PER_PIXEL);
+  if (each == 0) return max_threads;
+  const uint64_t fit = budget / each;
+  if (fit >= max_threads) return max_threads;
+  return std::max<unsigned>(1u, static_cast<unsigned>(fit));
 }
 
 uint64_t runMemoryBytes(const ImageMemoryEstimate& images,
                         unsigned detect_threads) {
-  // WHY: fitted to measured peaks so the acceptance runs are not refused.
-  // stereo_imu_air_02 (4.08 GB of grey images stored, 1.02 MP, 8 threads)
-  // peaked at 5141140 kB; the GoPro set at downscale 2 (6.78 MP, nothing
-  // stored, 4 threads) at 2.69 GB. The detector, not the stored images, is
-  // what took a full-size GoPro run to about 15 GB on 8 threads. It is charged
-  // even when cached corners mean no detection, so a full-size GoPro run is
-  // estimated at 22.24 GB: a refused window run can still be run with
-  // --no-gui, which only warns.
-  constexpr uint64_t DETECT_BYTES_PER_PIXEL = 100;
-  constexpr uint64_t FIXED_BYTES = 512ULL << 20;
-  BASALT_ASSERT(detect_threads >= 1);
   const uint64_t detect = saturatingMul(
       saturatingMul(detect_threads, images.largest_frame_pixels),
       DETECT_BYTES_PER_PIXEL);
   return saturatingAdd(saturatingAdd(images.stored_bytes, detect),
                        FIXED_BYTES);
+}
+
+uint64_t fittedRunMemoryBytes(const ImageMemoryEstimate& images,
+                              uint64_t available, bool corners_cached,
+                              unsigned& threads) {
+  BASALT_ASSERT(images.known);
+  const unsigned max_threads = detectionThreads();
+  threads = corners_cached ? 0 : max_threads;
+  const uint64_t kept =
+      saturatingAdd(runMemoryBytes(images, 0), ramReserve(available));
+  if (threads > 1 && available != 0) {
+    threads = detectionThreadsThatFit(images.largest_frame_pixels,
+                                      available > kept ? available - kept : 0,
+                                      max_threads);
+  }
+  return runMemoryBytes(images, threads);
 }
 
 uint64_t largeRunBytes() {
@@ -1475,20 +1579,31 @@ void releaseLargeRunLock() {
 bool reserveMemoryForRun(const std::string& dataset_type,
                          const std::string& path,
                          const std::vector<std::string>& cam_topics,
-                         bool refuse_low_ram) {
+                         bool refuse_low_ram, bool corners_cached) {
   const ImageMemoryEstimate images =
       DatasetIoFactory::estimateImageMemory(dataset_type, path, cam_topics);
+  const uint64_t available = availableRamBytes();
+  const unsigned max_threads = detectionThreads();
+  unsigned threads = 0;
   const uint64_t needed =
-      images.known ? runMemoryBytes(images, detectionThreads()) : 0;
+      images.known
+          ? fittedRunMemoryBytes(images, available, corners_cached, threads)
+          : 0;
   if (images.known) {
     std::cout << "RAM: this run needs about " << gigabytes(needed)
-              << " GB for " << images.frames << " images" << std::endl;
+              << " GB for " << images.frames << " images";
+    if (corners_cached) {
+      std::cout << ", with saved corners";
+    } else if (threads < max_threads) {
+      std::cout << ", detecting corners on " << threads << " of "
+                << max_threads << " threads to fit the free RAM";
+    }
+    std::cout << std::endl;
   } else {
     std::cout << "RAM: cannot estimate this recording; it is treated as a "
                  "large run"
               << std::endl;
   }
-  const uint64_t available = availableRamBytes();
   const RamDecision decision =
       decideRam(needed, available, largeRunBytes(), refuse_low_ram);
   if (decision.refuse) {

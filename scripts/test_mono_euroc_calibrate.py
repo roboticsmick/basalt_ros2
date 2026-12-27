@@ -2547,6 +2547,35 @@ def _camera_stage(bag_path: Path, tmp_path: Path, offset_ns: int) -> tuple[Path,
     return grid, result
 
 
+def test_ram_estimate_follows_saved_corners_and_the_thread_count(tmp_path: Path, frames) -> None:
+    """A run on saved corners was charged for detection; the thread count must not change the result; and a corner
+    cache that cannot be read is detected again."""
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    env = dict(os.environ, BASALT_CALIB_DETECT_THREADS='1')
+    cmd = lambda result: [str(BINARY), '--no-gui', '--dataset-path', str(dataset), '--dataset-type', 'euroc',  # noqa: E731
+                          '--aprilgrid', str(grid), '--result-path', str(result), '--cam-types', 'pinhole']
+    one = subprocess.run(cmd(tmp_path / 'one'), capture_output=True, text=True, timeout=600, env=env)
+    assert one.returncode == 0 and 'Detecting corners using 1 threads' in one.stdout, one.stdout[-2000:] + one.stderr[-2000:]
+    assert 'with saved corners' not in one.stdout
+    two = dict(os.environ, BASALT_CALIB_DETECT_THREADS='2')
+    usual = subprocess.run(cmd(tmp_path / 'usual'), capture_output=True, text=True, timeout=600, env=two)
+    assert usual.returncode == 0 and 'Detecting corners using 2 threads' in usual.stdout, usual.stdout[-2000:]
+    assert (tmp_path / 'one' / 'calibration.json').read_bytes() == (tmp_path / 'usual' / 'calibration.json').read_bytes()
+    again = subprocess.run(cmd(tmp_path / 'one'), capture_output=True, text=True, timeout=600, env=env)
+    assert again.returncode == 0 and 'with saved corners' in again.stdout and 'Detecting corners' not in again.stdout, again.stdout[:2000]
+    need = lambda out: float(re.search(r'RAM: this run needs about ([0-9.]+) GB', out).group(1))  # noqa: E731
+    assert need(again.stdout) <= need(one.stdout)
+    # The cache file is there but cannot be read: the corners are detected again, on the threads asked for.
+    cache = tmp_path / 'one' / 'calib-cam_detected_corners.cereal'
+    cache.write_bytes(cache.read_bytes()[:100])
+    cut = subprocess.run(cmd(tmp_path / 'one'), capture_output=True, text=True, timeout=600, env=env)
+    assert cut.returncode == 0 and 'Detecting corners using 1 threads' in cut.stdout, cut.stdout[-2000:] + cut.stderr[-2000:]
+    bad = subprocess.run(cmd(tmp_path / 'bad'), capture_output=True, text=True, timeout=600,
+                         env=dict(os.environ, BASALT_CALIB_DETECT_THREADS='3x'))
+    assert bad.returncode == 0 and "BASALT_CALIB_DETECT_THREADS='3x' is not a whole number" in bad.stderr, bad.stderr[-2000:]
+
+
 def test_with_imu_runs_both_steps_as_the_two_commands_do(tmp_path: Path) -> None:
     """--with-imu saved a camera-IMU result whose camera time offset was never solved."""
     late = _late_image_bag(tmp_path / 'late', imu_noise=1.0)

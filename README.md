@@ -141,7 +141,7 @@ Run step 1 and then step 2 with the same recording and the same `--result-path`.
 - A folder in `runs/` that ends in `.tmp` was left by a program that was stopped. Delete it.
 - Names in `runs/` sort in the order the steps finished. When two finish in one second, or the clock was set back, the later one takes the next free number.
 - Both programs hold every image of the recording in memory, as 8-bit grey (`mono16` as 16-bit). The 12.2 GB `bgr8` recording `stereo_imu_air_02` (3980 images of 1280 x 800) needs 5.1 GB of free RAM. Run one at a time.
-- Each program prints `RAM: this run needs about ... GB` before it reads the recording. A run above 2 GB, or one whose size cannot be estimated, refuses to start while another one is running, in either program; the lock is `/run/user/<uid>/basalt_calib.lock`. The app refuses to load a recording that needs more RAM than is free; `--no-gui` only warns.
+- Each program prints `RAM: this run needs about ... GB` before it reads the recording. A run above 2 GB, or one whose size cannot be estimated, refuses to start while another one is running, in either program; the lock is `/run/user/<uid>/basalt_calib.lock`. The estimate leaves corner detection out when the result folder holds saved corners, and counts only the detection threads that fit the free RAM, of which 15 %, at least 1 GB, is kept unused. The app refuses to load a recording that still needs more RAM than is free; `--no-gui` only warns. Detection that starts later, after saved corners turn out unusable or `detect_corners` is pressed again, chooses its threads the same way, takes the lock when it needs it, and warns when one thread does not fit.
 
 #### The calibration app
 
@@ -366,7 +366,7 @@ python3 scripts/export_mono_intrinsics.py --result <result folder> --dataset <da
 | `--cam-types` | `pinhole`, `pinhole-radtan8`, `kb4`, `ds`, `eucm`, `ucm` | Required | One model per camera. For in-camera dewarped images (GoPro Linear) use `pinhole-radtan8` or `pinhole`; `kb4` starts as a fisheye and drops most frames. |
 
 - Images longer than 4000 px on one side may lose tags in detection with no error. On 5568 x 4872 GoPro stills, 17 of 152 frames got no pose and a quarter of the corners were missed; at `--downscale 2` every frame was used, and on the frames where both sizes found all 144 corners the error was the same. `basalt_calibrate` and `basalt_calibrate_imu` print one warning when detection meets such an image, on any camera and frame. It is not printed when a corner cache is loaded, and it goes to the terminal and the app's log. The 4000 px limit sits between the two sizes measured and is an estimate.
-- Peak memory is about 15 GB when detecting corners on 27 MP images with 8 threads, and 2.7 GB at `--downscale 2` with 8 threads pinned to 4 cores.
+- Corner detection takes about 95 bytes of RAM for each pixel of a photo on each thread: 27 MP GoPro photos peaked at 5.2 GB on 2 threads and 10.3 GB on 4, and at `--downscale 2` at 2.7 GB on 4 threads. Detection uses half the cores, and fewer when the free RAM is short, and says so. `BASALT_CALIB_DETECT_THREADS=<n>` sets the most threads it may use, from 1 to the number of cores.
 - `--no-gui` also works for the stereo and multi-camera runs above.
 
 #### Single camera, then single camera plus IMU, from a ROS 2 bag

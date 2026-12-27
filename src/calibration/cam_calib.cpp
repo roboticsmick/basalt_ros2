@@ -1317,8 +1317,11 @@ void CamCalib::loadDataset() {
 
   // Releases the one-large-run lock on every refusal below.
   LargeRunLockGuard lock_guard;
+  std::error_code cache_error;
+  const bool corners_cached = fs::exists(
+      cache_path + cache_dataset_name + "_detected_corners.cereal", cache_error);
   if (!reserveMemoryForRun(dataset_type, dataset_path, cam_topics_,
-                           refuse_low_ram_)) {
+                           refuse_low_ram_, corners_cached)) {
     return;
   }
   basalt::DatasetIoInterfacePtr dataset_io =

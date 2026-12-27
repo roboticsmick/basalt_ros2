@@ -612,7 +612,8 @@ bool CalibApp::updateConfig(const nlohmann::json &j, std::string &error) {
   }
   // Outside the lock: reading the folder or the recording may print.
   if (new_folder) refreshResults(changed);
-  if (new_recording) refreshRam(changed);
+  // The figure leaves detection out when the folder holds saved corners.
+  if (new_recording || new_folder) refreshRam(changed);
   return true;
 }
 
@@ -1508,8 +1509,15 @@ void CalibApp::refreshRam(const CalibAppConfig &c) {
       const ImageMemoryEstimate images = DatasetIoFactory::estimateImageMemory(
           c.dataset_type, c.dataset_path, c.cam_topics);
       if (images.known) {
+        std::error_code cache_error;
+        const bool corners_cached =
+            fs::exists(c.result_path + c.cam_cache_name +
+                           "_detected_corners.cereal",
+                       cache_error);
+        unsigned threads = 0;
         ram["known"] = true;
-        ram["needed"] = runMemoryBytes(images, detectionThreads());
+        ram["needed"] = fittedRunMemoryBytes(images, availableRamBytes(),
+                                             corners_cached, threads);
       }
     } catch (const std::exception &) {
       // Unknown: the row says it cannot estimate.
@@ -1520,7 +1528,8 @@ void CalibApp::refreshRam(const CalibAppConfig &c) {
   // recording that ends last would show that recording's figure.
   if (config_.dataset_path != c.dataset_path ||
       config_.dataset_type != c.dataset_type ||
-      config_.cam_topics != c.cam_topics) {
+      config_.cam_topics != c.cam_topics ||
+      config_.result_path != c.result_path) {
     return;
   }
   ram_ = ram;

@@ -232,17 +232,42 @@ inline constexpr const char* IMU_STATUS_FILE = "run_status_imu.json";
 /// it, or the folder or a result file that is already there cannot be written.
 [[nodiscard]] bool resultFolderIsWritable(const std::string& result_folder);
 
-/// @brief Threads corner detection uses: half the cores, at least one.
+/// @brief Most threads corner detection uses: half the cores, at least one,
+/// or BASALT_CALIB_DETECT_THREADS when that is a number from 1 to the cores.
 [[nodiscard]] unsigned detectionThreads();
+
+/// @brief Threads corner detection may use within a RAM budget.
+/// @param largest_frame_pixels pixels of the largest image.
+/// @param budget bytes the detector may take.
+/// @param max_threads from detectionThreads(), at least 1.
+/// @return the most threads, up to max_threads, whose detector buffers fit
+/// the budget; 1 when not even one fits.
+[[nodiscard]] unsigned detectionThreadsThatFit(uint64_t largest_frame_pixels,
+                                               uint64_t budget,
+                                               unsigned max_threads);
 
 /// @brief Peak RAM a calibration run is expected to need.
 /// @param images the reader's image memory, from
 /// DatasetIoFactory::estimateImageMemory.
-/// @param detect_threads threads detecting corners at the same time.
+/// @param detect_threads threads detecting corners at the same time; 0 for
+/// a run that detects nothing.
 /// @return bytes: stored images, plus detector buffers for the largest image
 /// on each thread, plus a fixed part for corners, poses and the solver.
 [[nodiscard]] uint64_t runMemoryBytes(const ImageMemoryEstimate& images,
                                       unsigned detect_threads);
+
+/// @brief Peak RAM of a run as it will be made: without detection when the
+/// corners are saved, and with detection on as many threads as fit.
+/// @param images as for runMemoryBytes.
+/// @param available bytes free, 0 when unknown.
+/// @param corners_cached true when the run reuses saved corners.
+/// @param[out] threads detection threads the figure counts, 0 for none.
+/// @return bytes; above available only when one detection thread does not
+/// fit, or the stored images alone do not.
+[[nodiscard]] uint64_t fittedRunMemoryBytes(const ImageMemoryEstimate& images,
+                                            uint64_t available,
+                                            bool corners_cached,
+                                            unsigned& threads);
 
 /// @brief Runs estimated above this many bytes take the one-large-run lock.
 /// @return 2000000000, or BASALT_CALIB_LARGE_RUN_BYTES when it is set to a
@@ -284,13 +309,16 @@ struct RamDecision {
 /// @param refuse_low_ram true when a person started the load and can close
 /// other programs: a run that needs more than the free RAM is refused. False
 /// only warns; the run continues.
+/// @param corners_cached true when the run reuses saved corners: detection
+/// is then left out of the estimate.
 /// @return false, after printing an error, when another large run holds the
 /// lock, the lock file cannot be used, or refuse_low_ram and the free RAM is
 /// too small. The lock is not held after false.
 [[nodiscard]] bool reserveMemoryForRun(const std::string& dataset_type,
                                        const std::string& path,
                                        const std::vector<std::string>& cam_topics,
-                                       bool refuse_low_ram);
+                                       bool refuse_low_ram,
+                                       bool corners_cached = false);
 
 /// @brief Ask the running calibration step to stop between frames or solver
 /// iterations. It then saves nothing. Cleared by clearCancel.

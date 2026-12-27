@@ -1213,6 +1213,35 @@ bool largeImageRule() {
   return check(ok, "large_image_rule");
 }
 
+/// A run on saved corners is charged no detection, and one short of RAM is
+/// given the threads that fit instead of a figure above what is free.
+bool memoryFitsTheRun() {
+  constexpr uint64_t GB = 1000000000ULL;
+  basalt::ImageMemoryEstimate stills;  // the GoPro set at downscale 2
+  stills.known = true;
+  stills.largest_frame_pixels = 2784ULL * 2436ULL;
+  const unsigned most = basalt::detectionThreads();
+  const uint64_t each = basalt::runMemoryBytes(stills, 1) - basalt::runMemoryBytes(stills, 0);
+  unsigned cached = 9;
+  unsigned roomy = 0;
+  unsigned tight = 0;
+  unsigned none = 0;
+  const uint64_t kept = basalt::runMemoryBytes(stills, 0);
+  const bool ok =
+      basalt::fittedRunMemoryBytes(stills, 1 * GB, true, cached) == kept && cached == 0 &&
+      basalt::fittedRunMemoryBytes(stills, 1000 * GB, false, roomy) == basalt::runMemoryBytes(stills, most) &&
+      roomy == most &&
+      // Some of what is free is kept back: 10 GB free does not hold 10 GB of detection.
+      basalt::fittedRunMemoryBytes(stills, 10 * GB, false, tight) <= 10 * GB * 85 / 100 &&
+      basalt::fittedRunMemoryBytes(stills, kept + each + each / 2, false, tight) == kept + each &&
+      (tight == 1 || most == 1) &&
+      // Not even one thread fits: the figure is above what is free, so the run is refused or warned.
+      basalt::fittedRunMemoryBytes(stills, kept, false, none) > kept && none == 1 &&
+      basalt::detectionThreadsThatFit(1000, 0, 4) == 1 && basalt::detectionThreadsThatFit(0, 0, 4) == 4 &&
+      basalt::detectionThreadsThatFit(1000, UINT64_MAX, 4) == 4;
+  return check(ok, "memory_fits_the_run");
+}
+
 /// The RAM estimate covers the measured peaks and leaves small sets unlocked.
 bool runMemoryCoversMeasuredPeaks() {
   constexpr uint64_t OAK_PX = 1280ULL * 800ULL;
@@ -1227,7 +1256,14 @@ bool runMemoryCoversMeasuredPeaks() {
   basalt::ImageMemoryEstimate gopro_ds2;  // 152 stills, read from disk
   gopro_ds2.known = true;
   gopro_ds2.largest_frame_pixels = 2784ULL * 2436ULL;
+  basalt::ImageMemoryEstimate gopro_full;  // the same stills at full size
+  gopro_full.known = true;
+  gopro_full.largest_frame_pixels = 5568ULL * 4872ULL;
   const bool ok = basalt::runMemoryBytes(air02, 8) >= 5141140ULL * 1024ULL &&
+                  basalt::runMemoryBytes(gopro_full, 2) >= 5243340ULL * 1024ULL &&
+                  basalt::runMemoryBytes(gopro_full, 4) >= 10297612ULL * 1024ULL &&
+                  // Not more than a fifth over what was measured.
+                  basalt::runMemoryBytes(gopro_full, 4) < 10297612ULL * 1024ULL * 6 / 5 &&
                   basalt::runMemoryBytes(gate, 8) >= 399536ULL * 1024ULL &&
                   basalt::runMemoryBytes(gate, 8) < 2000000000ULL &&
                   basalt::runMemoryBytes(gopro_ds2, 4) >= 2690000000ULL &&
@@ -2308,6 +2344,7 @@ int main() {
   if (!yamlReaderLimits()) return 1;
   if (!bagImagesKeepTheirPixels()) return 1;
   if (!runMemoryCoversMeasuredPeaks()) return 1;
+  if (!memoryFitsTheRun()) return 1;
   if (!ramDecisions()) return 1;
   if (!largeRunLockIsReleased()) return 1;
   return 0;

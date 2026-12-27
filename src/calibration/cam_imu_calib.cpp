@@ -896,8 +896,11 @@ void CamImuCalib::initMocap() {
 
 VioDatasetPtr CamImuCalib::readDataset() const {
   // The refusal has printed its own reason.
+  std::error_code cache_error;
+  const bool corners_cached = fs::exists(
+      cache_path + cache_dataset_name + "_detected_corners.cereal", cache_error);
   if (!reserveMemoryForRun(dataset_type, dataset_path, cam_topics_,
-                           refuse_low_ram_)) {
+                           refuse_low_ram_, corners_cached)) {
     return nullptr;
   }
   basalt::DatasetIoInterfacePtr dataset_io =
