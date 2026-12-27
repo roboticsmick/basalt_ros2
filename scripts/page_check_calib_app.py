@@ -532,6 +532,19 @@ def check_angle_plots(page: Page, problems: list[str], shots: Path | None, size:
             problems.append(f'plots: "{name}" has an end of its x axis with no point')
         if not (drawn['y'][0] <= drawn['lowest'] and drawn['highest'] <= drawn['y'][1]) or drawn['lowest'] < 0:
             problems.append(f'plots: "{name}" has points from {drawn["lowest"]} to {drawn["highest"]} px on the y axis {drawn["y"]}')
+    # Checklist 12a: the two plots of every run also hold all their points and stay in their box.
+    for kind, name in (('solver', 'Solver error'), ('image', 'Error per image')):
+        # NOTE: the solver error of the camera step is kept by the open page only, so a page loaded after
+        # RUN ALL went on to the IMU step has none to draw. An empty plot is not checked.
+        page.locator(f'#plottabs button[data-kind="{kind}"]').click()
+        page.wait_for_timeout(500)
+        if page.is_visible('#plot-empty'):
+            continue
+        drawn = _draw_plot(page, kind, name, problems)
+        if drawn and (not (drawn['y'][0] <= drawn['lowest'] and drawn['highest'] <= drawn['y'][1]) or min(drawn['points']) == 0
+                      or drawn['overflow'] > 1):
+            problems.append(f'plots: "{name}" has points from {drawn["lowest"]} to {drawn["highest"]} on the y axis {drawn["y"]}, '
+                            f'{drawn["points"]} points, {drawn["overflow"]} px out of its box')
     return seen
 
 

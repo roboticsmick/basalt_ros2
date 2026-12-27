@@ -1034,6 +1034,32 @@ def test_recording_without_imu_disables_the_imu_step(app: App) -> None:
     assert [t['usable'] for t in info['image_topics']] == [True]
 
 
+def test_inspect_describes_each_kind_of_recording(tmp_path: Path, app: App, app_frames) -> None:
+    """Checklists 9b and 13a: what Open recording is told about a bag folder, its .mcap file, a bag folder without
+    metadata.yaml, a stereo photo set and a bag of compressed images."""
+    rosbag2_py = pytest.importorskip('rosbag2_py')
+    inspect = lambda path: app.request('GET', f'/api/inspect?path={path}')[1]  # noqa: E731
+    bag = _write_bag(tmp_path / 'bag', app_frames[:3])
+    folder = inspect(bag)
+    assert folder['dataset_type'] == 'bag2' and folder['has_imu'] and folder['imu_count'] == 3, folder
+    assert [(t['name'], t['usable'], t['count']) for t in folder['image_topics']] == [(BAG_TOPICS[0], True, 3), (BAG_TOPICS[1], True, 3)]
+    file = inspect(next(bag.glob('*.mcap')))
+    assert file['dataset_type'] == 'mcap' and file['image_topics'] == folder['image_topics'] and file['has_imu'], file
+    (bag / 'metadata.yaml').unlink()
+    bare = inspect(bag)
+    assert bare.get('ok') is False or bare['image_topics'] == folder['image_topics'], bare
+    (tmp_path / 'pair').mkdir()
+    stereo = inspect(_stereo_dataset(tmp_path / 'pair', app_frames[:3]))
+    assert stereo['dataset_type'] == 'euroc' and not stereo['has_imu'] and [t['usable'] for t in stereo['image_topics']] == [True, True]
+    writer = rosbag2_py.SequentialWriter()
+    writer.open(rosbag2_py.StorageOptions(uri=str(tmp_path / 'packed'), storage_id='mcap'), rosbag2_py.ConverterOptions('', ''))
+    writer.create_topic(rosbag2_py.TopicMetadata(id=0, name='/cam/compressed', type='sensor_msgs/msg/CompressedImage',
+                                                 serialization_format='cdr'))
+    del writer
+    packed = inspect(tmp_path / 'packed')
+    assert [(t['name'], t['usable']) for t in packed['image_topics']] == [('/cam/compressed', False)], packed
+
+
 def test_bad_settings_are_refused(app: App) -> None:
     for body in ({'cam_types': ['fisheye']}, {'radtan8_terms': 5}, {'imu_noise': [0, 1, 1, 1]},
                  {'imu_noise': [1, 1, 1]}, {'reject_px': -1}, {'dataset_path': 3},
