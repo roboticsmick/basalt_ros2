@@ -91,8 +91,8 @@ class CamCalib {
    *
    * Does what runHeadless does, with the same checks, options and output
    * files, and leaves the result in the solver. The solver options are set back
-   * to their defaults first. Blocks until the run ends. Afterwards optimize and
-   * opt_until_converge are refused until init_opt is pressed.
+   * to their defaults first. Blocks until the run ends. Afterwards optimize is
+   * refused until init_opt is pressed.
    * After exit code 1 no calibration is left to save. A result path whose
    * cache has no dataset stamp is refused.
    *
@@ -470,9 +470,8 @@ class CamCalib {
   /// @return true when written.
   bool writeDatasetStamp(bool report) const;
 
-  /// @brief True, after printing why and unticking opt_until_converge, when
-  /// init_opt has not been pressed since the calibration was last loaded,
-  /// reset, or saved by run_all.
+  /// @brief True, after printing why, when init_opt has not been pressed
+  /// since the calibration was last loaded, reset, or saved by run_all.
   bool manualSolveIsLocked();
 
   static constexpr size_t RANSAC_THRESHOLD = 10;

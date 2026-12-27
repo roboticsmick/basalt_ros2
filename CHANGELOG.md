@@ -12,6 +12,9 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Changed
 
+- Calibration app, results: "Camera N to IMU" reads "x: -29.5 y: 4.0 z: 75.4 mm" with the target "Verify payload dimensions" and a yellow CHECK in place of "? MEASURE"; the camera table's distance from cam 0 names its axes the same way. Column headings are all capitals. The "Saved" line gives the result folder's path, so a copied table says where the result is.
+- Calibration app, motion plots: the solved fit is a thin white line over the coloured dots of the readings. Drawn in the dots' colour the two ran together.
+- Calibration app: "Single steps" lists its buttons one under another, numbered in the order to press them. Every View tick box is on when the page opens.
 - README section 2 describes the finished calibration app: the two tabs by name, the pictures with their key and zoom, the plots, "Fit vignette", "Single steps" and the per-camera results. Lines about the removed Pangolin window and `--pangolin` are gone.
 
 ### Removed
@@ -20,6 +23,8 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Fixed
 
+- Calibration app: a picture wider than 1600 px is scaled to an exact size, not by a factor, so marks near its bottom edge sit on their corners.
+- Calibration app: `/api/report` leaves out a report file over 32 MB, which it would have read a whole line at a time.
 - Calibration app, image view key: the "first guess" mark had no entry in the key, and it was a small ring that differed from a used corner only by size and colour; it is now a filled dot with its own entry. The key drew "solved" larger than the picture does. The key now names only the marks whose View tick boxes are on.
 - Calibration app, image view: marks were drawn half a pixel of the recording up and left of their corners, since a corner at (0, 0) is the middle of the first pixel. It is under one screen pixel on a whole picture and shows once zoomed in.
 

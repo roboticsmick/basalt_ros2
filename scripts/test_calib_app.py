@@ -444,6 +444,11 @@ def test_results_read_a_damaged_report_and_a_turned_first_camera(tmp_path: Path,
     assert camera['per_camera'] == [{'frames': 2, 'corners': 200, 'mean_px': pytest.approx(0.2)},
                                     {'frames': 1, 'corners': 100, 'mean_px': pytest.approx(0.2)}], camera['per_camera']
     assert camera['topics'] == ['/left/image_raw', '/right/image_raw']
+    assert camera['folder'].rstrip('/') == str(result)
+    assert {'0', '1'} <= set(app.request('GET', '/api/report')[1]['cams'])
+    # One over-long line gives no rows. This holds with or without the 32 MB limit, which only bounds memory.
+    (result / 'per_image_reprojection.csv').write_text('x' * (33 * 1024 * 1024))
+    assert app.request('GET', '/api/report')[1]['cams'] == {}
     place = np.array(camera['calibration']['from_cam0_mm'])
     assert place[0] == pytest.approx([0, 0, 0], abs=1e-9) and place[1] == pytest.approx([0, -100, 0], abs=1e-6), place
 

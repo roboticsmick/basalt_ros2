@@ -398,6 +398,11 @@ void addBrowseRoutes(httplib::Server &svr, CalibApp &app) {
     const std::string report = app.config().result_path + REPORT_FILE;
     std::error_code report_ec;
     if (!fs::is_regular_file(report, report_ec)) return sendJson(res, {{"cams", nlohmann::json::object()}});
+    // WHY: getline holds a whole line in memory, and a file put under the
+    // report's name may be one line of any length.
+    constexpr std::uintmax_t MAX_BYTES = 32u * 1024u * 1024u;
+    const std::uintmax_t bytes = fs::file_size(report, report_ec);
+    if (report_ec || bytes > MAX_BYTES) return sendJson(res, {{"cams", nlohmann::json::object()}});
     std::ifstream is(report);
     std::string line;
     nlohmann::json cams = nlohmann::json::object();

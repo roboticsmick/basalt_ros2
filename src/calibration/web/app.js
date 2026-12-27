@@ -23,7 +23,7 @@ let reportTime = null;
 // the camera step, readings against the fitted motion for the IMU step.
 // id is the plotsId() data was fetched for, wait the request under way.
 const stepPlots = { camera: { data: null, id: -1, wait: null }, imu: { data: null, id: -1, wait: null } };
-// Tab 2's motion plots: name and unit.
+// The camera + IMU step's motion plots: name and unit.
 const MOTION_PLOTS = { accel: ['Accel', 'm/s²'], gyro: ['Gyro', 'rad/s'], pos: ['Position', 'm'], rot: ['Rotation error', 'degrees'] };
 let plotDrawn = null;  // { step, kind, id } of the step plot on screen
 let plotLegendRoom = 30;  // px kept under the plot for uPlot's own legend
@@ -423,13 +423,16 @@ function resultRows(step) {
   const cal = r.calibration;
   if (cal) {
     if (step !== 'camera') {
-      cal.T_imu_cam_mm.forEach((t, i) => rows.push([`Camera ${i} to IMU`, t.map((v) => v.toFixed(1)).join(' ') + ' mm', 'check on the rig', 'measure']));
+      cal.T_imu_cam_mm.forEach((t, i) => rows.push([`Camera ${i} to IMU`, xyzText(t) + ' mm', 'Verify payload dimensions', 'measure']));
       rows.push(['Time offset', fmt(cal.cam_time_offset_ns / 1e6, 3) + ' ms', '', 'info']);
     }
   }
-  rows.push(['Saved', new Date(r.time * 1000).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }), 'result folder', 'info']);
+  rows.push(['Saved', new Date(r.time * 1000).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }), r.folder, 'folder']);
   return rows;
 }
+
+/** Three distances with the axis each lies along, as "x: 1.0 y: 2.0 z: 3.0". */
+function xyzText(v) { return ['x', 'y', 'z'].map((axis, i) => `${axis}: ${v[i].toFixed(1)}`).join(' '); }
 
 /** One line for each camera of the camera result: its error, its lens and where it sits from cam 0. */
 function cameraRows() {
@@ -447,12 +450,12 @@ function cameraRows() {
       el('td', { class: 'num' }, ...(per && per.mean_px !== null ? two(fmt(per.mean_px, 3) + ' px', `${per.frames} ${S.config.dataset_type === 'euroc' ? 'images' : 'frames'}`) : ['-'])),
       el('td', { class: 'num' }, ...two(`fx ${fmt(k.fx, 1)} fy ${fmt(k.fy, 1)}`, `${c.resolution.join(' x ')}, ${c.type.replace('pinhole-', '')}`)),
       // The distance to check on the rig; a wrong grid size shows up here.
-      el('td', { class: i ? 'num' : 'dim' }, ...(i ? two(fmt(Math.hypot(...at), 2) + ' mm', at.map((v) => v.toFixed(1)).join(' ')) : ['-'])),
-      el('td', { class: i ? 's-off verdict' : 'dim verdict' }, i ? VERDICT.measure[0] : ''));
+      el('td', { class: i ? 'num' : 'dim' }, ...(i ? two(fmt(Math.hypot(...at), 2) + ' mm', xyzText(at)) : ['-'])),
+      el('td', { class: i ? VERDICT.measure[1] + ' verdict' : 'dim verdict' }, i ? VERDICT.measure[0] : ''));
   });
 }
 
-const VERDICT = { pass: ['\u2713 PASS', 's-ok'], amber: ['! CHECK', 's-warn'], fail: ['\u2715 FAIL', 's-err'], measure: ['? MEASURE', 's-off'], info: ['', 'dim'] };
+const VERDICT = { pass: ['\u2713 PASS', 's-ok'], amber: ['! CHECK', 's-warn'], fail: ['\u2715 FAIL', 's-err'], measure: ['CHECK', 's-warn'], info: ['', 'dim'] };
 
 function renderResults(step) {
   const body = $('results');
@@ -470,7 +473,9 @@ function renderResults(step) {
     const [w, cls] = VERDICT[grade] || ['', ''];
     // A value may carry a second, smaller line.
     const cell = Array.isArray(value) ? [value[0], el('span', { class: 'why' }, value[1])] : [value];
-    body.append(el('tr', {}, el('td', {}, name), el('td', { class: 'num' }, ...cell), el('td', { class: 'dim' }, target), el('td', { class: cls + ' verdict' }, w)));
+    const last = grade === 'folder' ? [el('td', { class: 'dim path', colspan: 2 }, target)]
+      : [el('td', { class: 'dim' }, target), el('td', { class: cls + ' verdict' }, w)];
+    body.append(el('tr', {}, el('td', {}, name), el('td', { class: 'num' }, ...cell), ...last));
   }
 }
 
@@ -485,7 +490,7 @@ function renderBanner(step) {
     title = 'Saved, but a limit was missed';
     text = missed.length ? 'Missed: ' + missed.join('; ') + '.' : 'Check the results.';
     // NOTE: has_imu and imu_step_skipped describe the last camera run, so
-    // they count only for the recording chosen now and until tab 2 has run.
+    // they count only for the recording chosen now and until the camera + IMU step has run.
     const imuOpen = !imuTabBlock() && p.imu_state === 'not_run';
     if (imuOpen && p.imu_step_skipped) text += ' RUN ALL stopped before the IMU step; you can still run it on the Camera + IMU calibration tab.';
     else if (imuOpen && p.has_imu) text += ' You can still run the IMU step on the Camera + IMU calibration tab.';
@@ -571,12 +576,12 @@ function renderSingle(step) {
   const box = $('single-btns');
   if (box.dataset.step !== step) {
     box.dataset.step = step;
-    box.replaceChildren(...S.single[step].map((name) => el('button', { 'data-single': name, onclick: async () => {
+    box.replaceChildren(...S.single[step].map((name, i) => el('button', { 'data-single': name, onclick: async () => {
       const r = await api('/api/run', { step: `press:${step}:${name}` });
       if (!r.ok) toast(r.error || 'The step could not be started');
-    } }, name)));
+    } }, `${i + 1}. ${name}`)));
   }
-  // Blocked by what blocks RUN: no recording or unconfirmed grid on tab 1, no IMU data on tab 2.
+  // Blocked by what blocks RUN: no recording or unconfirmed grid for the camera step, no IMU data for the camera + IMU step.
   const blocked = step === 'camera' ? goBlock() : imuTabBlock();
   for (const b of box.children) { b.disabled = S.running || !!blocked; b.title = blocked || ''; }
   const p = S.progress;
@@ -931,13 +936,13 @@ function renderPlotTabs(step) {
     onclick: () => { plotKind[tab] = k; tabs.dataset.step = ''; render(); drawPlot(); } }, name)));
 }
 
-/** State of the views a step's plots are made from: tab 1's also change with the vignette. */
+/** State of the views a step's plots are made from: the camera step's also change with the vignette. */
 function plotsId(step) {
   if (!S.view) return '';
   return step === 'camera' ? `${S.view.id}:${S.view.vignette_id}` : `${S.view.id}`;
 }
 
-/** "Fit vignette" belongs to the Vignette plot of tab 1 and needs the camera step of this session. */
+/** "Fit vignette" belongs to the Vignette plot of the camera step and needs the camera step of this session. */
 function updateVignetteButton(step) {
   const fit = $('b-vignette');
   const solved = !!(S.view && S.view.camera && S.view.camera.solved);
@@ -1011,7 +1016,7 @@ function vignettePlotData(cams, colours) {
     legend: cams.map((_, i) => [colours[i % 4], 'cam ' + i]), xLabel: 'distance from the optical centre, px', yLabel: 'brightness' };
 }
 
-/** Data and series of one of tab 2's motion plots, or null when there is none. */
+/** Data and series of one of the camera + IMU step's motion plots, or null when there is none. */
 function motionPlotData(m, kind, colours) {
   const xyz = ['x', 'y', 'z'].map((axis, i) => [colours[i], axis]);
   const base = { xLabel: 'time, s', yLabel: MOTION_PLOTS[kind][1], legend: xyz };
@@ -1027,16 +1032,18 @@ function motionPlotData(m, kind, colours) {
   const data = [t];
   ['x', 'y', 'z'].forEach((axis, i) => {
     data.push(dots[i]);
-    series.push({ label: `${axis} ${dotName}`, stroke: colours[i], width: 0, points: { show: true, size: 2, fill: colours[i] + '99', stroke: colours[i] + '99' } });
+    series.push({ label: `${axis} ${dotName}`, stroke: colours[i], width: 0, points: { show: true, size: 3, fill: colours[i], stroke: colours[i] } });
   });
   // A line is listed only when the motion has a value, so the readings alone show before a solve.
+  // WHY: the fit keeps a colour of its own. In the dots' colour the two
+  // run together and the plot cannot show a bad fit.
   ['x', 'y', 'z'].forEach((axis, i) => {
     if (!lines[i].some((v) => v !== null)) return;
     data.push(lines[i]);
-    series.push({ label: `${axis} fitted`, stroke: colours[i], width: 2, spanGaps: false, points: { show: false } });
+    series.push({ label: `${axis} fitted`, stroke: '#ffffff', width: 1, spanGaps: false, points: { show: false } });
   });
-  const dotsAre = kind === 'pos' ? 'from the grid in camera 0' : 'readings';
-  return { ...base, data, series, note: data.length > 4 ? `dots: ${dotsAre}, lines: solved motion` : `dots: ${dotsAre}` };
+  const dotsAre = kind === 'pos' ? 'camera 0 from the grid' : 'IMU readings';
+  return { ...base, data, series, note: data.length > 4 ? `dots: ${dotsAre}, white: solved fit` : `dots: ${dotsAre}` };
 }
 
 // A bin with fewer corners than this is not drawn: its mean is noise.

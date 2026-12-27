@@ -763,7 +763,11 @@ bool encodeJpeg(const ManagedImage<uint16_t> &img, int max_width,
   full.convertTo(grey, CV_8UC1, 1.0 / 256.0);
   if (grey.cols > max_width) {
     const double scale = static_cast<double>(max_width) / grey.cols;
-    cv::resize(grey, grey, cv::Size(), scale, scale, cv::INTER_AREA);
+    // WHY: the page stretches the picture over the recording's full size.
+    // A size, not a factor, makes the resize use that same stretch; a
+    // factor leaves a part row at the bottom and marks there sit off.
+    const int height = std::max(1, static_cast<int>(std::lround(grey.rows * scale)));
+    cv::resize(grey, grey, cv::Size(max_width, height), 0, 0, cv::INTER_AREA);
   }
   std::vector<uchar> bytes;
   if (!cv::imencode(".jpg", grey, bytes, {cv::IMWRITE_JPEG_QUALITY, 85})) {
@@ -1522,6 +1526,7 @@ void CalibApp::refreshResults(const CalibAppConfig &c) {
                 {"calibration", summarizeCalibration(folder + "calibration.json")},
                 {"per_camera", summarizeReport(c.result_path + REPORT_FILE)},
                 {"topics", summarizeTopics(folder + CALIB_TOPICS_FILE)},
+                {"folder", c.result_path},
                 {"time", fileTime(c.result_path + CAMERA_STATUS_FILE)}};
     }
     const nlohmann::json imu_status = readJsonFile(c.result_path + IMU_STATUS_FILE);
@@ -1529,6 +1534,7 @@ void CalibApp::refreshResults(const CalibAppConfig &c) {
       imu = {{"status", imu_status},
              {"grade", gradeResult(imu_status, true)},
              {"calibration", summarizeCalibration(c.result_path + "calibration.json")},
+             {"folder", c.result_path},
              {"time", fileTime(c.result_path + IMU_STATUS_FILE)}};
     }
   }
@@ -1537,6 +1543,9 @@ void CalibApp::refreshResults(const CalibAppConfig &c) {
     imu = nullptr;
   }
   const std::lock_guard<std::mutex> lock(mutex_);
+  // WHY: as in refreshRam, a slow read of an earlier result folder that
+  // ends last would show that folder's result for the one chosen since.
+  if (config_.result_path != c.result_path) return;
   results_["camera"] = camera;
   results_["imu"] = imu;
   ++version_;

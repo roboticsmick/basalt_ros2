@@ -243,7 +243,7 @@ def check_camera_table(page: Page, size: str, problems: list[str]) -> None:
     for i, (row, cam) in enumerate(zip(table['rows'], cams, strict=True)):
         size_text = ' x '.join(str(v) for v in cam['resolution'])
         ok = (row[0].startswith(f'cam {i}') and 'px' in row[1] and ('frames' in row[1] or 'images' in row[1]) and 'fx' in row[2] and size_text in row[2]
-              and (('mm' in row[3] and 'MEASURE' in row[4]) if i else (row[3] == '-' and row[4] == '')))
+              and (('mm' in row[3] and 'x: ' in row[3] and 'CHECK' in row[4]) if i else (row[3] == '-' and row[4] == '')))
         if not ok:
             problems.append(f'{size} camera table: the line of cam {i} reads {row}')
     names = [r.inner_text() for r in page.locator('#results tr td:first-child').all()]
@@ -429,7 +429,8 @@ async ([frame, step]) => {
     const s = shown[cam], cv = canvases[cam], at = `frame ${frame} cam ${cam}: `;
     if (!s.loaded || s.frame !== frame) { bad.push(at + 'picture not loaded'); continue; }
     const m = await (await fetch(`/api/overlay?step=${step}&i=${frame}&cam=${cam}`, { headers: { 'X-Calib-Token': token } })).json();
-    const want = m.corners.length + m.detector_rejected.length + (m.solved && m.has_pose ? m.solved_points.length : 0);
+    // Every View tick box is on when the page opens.
+    const want = m.corners.length + m.detector_rejected.length + m.first_guess.length + (m.solved && m.has_pose ? m.solved_points.length : 0);
     if (s.marks.length !== want) bad.push(at + `${s.marks.length} marks drawn, ${want} expected`);
     const W = cv.clientWidth, H = cv.clientHeight, scale = Math.min(W / s.fullW, H / s.fullH);
     const x0 = (W - s.fullW * scale) / 2, y0 = (H - s.fullH * scale) / 2;
@@ -645,7 +646,7 @@ def check_single_steps(page: Page, problems: list[str]) -> None:
         problems.append('single steps: the panel is open before anyone opened it')
     page.evaluate("document.getElementById('d-single').open = true")
     names = page.locator('#single-btns button').all_inner_texts()
-    if names != state(page)['single']['camera']:
+    if names != [f'{i + 1}. {n}' for i, n in enumerate(state(page)['single']['camera'])]:
         problems.append(f'single steps: tab 1 has the buttons {names}')
     for button in SINGLE_PRESSES:
         page.click(f'#single-btns button[data-single="{button}"]')
@@ -676,7 +677,7 @@ def check_single_steps(page: Page, problems: list[str]) -> None:
     if imu_tab:
         go(page, 'imu')
         names = page.locator('#single-btns button').all_inner_texts()
-        if names != s['single']['imu']:
+        if names != [f'{i + 1}. {n}' for i, n in enumerate(s['single']['imu'])]:
             problems.append(f'single steps: tab 2 has the buttons {names}')
         go(page, 'cam')
 
@@ -687,7 +688,7 @@ def check_key(page: Page, problems: list[str], step: str) -> None:
     legend_js = "() => [...document.querySelectorAll('#legend span')].filter((e) => e.checkVisibility()).map((e) => e.dataset.kind)"
     legend = page.evaluate(legend_js)
     # The camera + IMU step holds no frame out and rejects no corner.
-    wanted = ['used', 'solve', 'detector', 'nopose'] if step == 'imu' else ['used', 'solve', 'held', 'rej', 'detector', 'nopose']
+    wanted = ['used', 'solve', 'detector', 'nopose', 'init'] if step == 'imu' else ['used', 'solve', 'held', 'rej', 'detector', 'nopose', 'init']
     if legend != wanted:
         problems.append(f'image view: the legend shows {legend}, not {wanted}')
     page.check('#v-init')
@@ -700,6 +701,7 @@ def check_key(page: Page, problems: list[str], step: str) -> None:
     if {'init', 'solve'} & set(page.evaluate(legend_js)):
         problems.append('image view: the key names marks whose tick boxes are off')
     page.check('#v-solve')
+    page.check('#v-init')
 
 
 def check_zoom(page: Page, problems: list[str]) -> None:
@@ -796,13 +798,14 @@ def check_image_view(page: Page, problems: list[str], limit_ms: float, step: str
         page.check(box)
         if count(kinds) != before:
             problems.append(f'image view: {box} on again does not draw its marks')
-    before = count(['init'])
-    page.check('#v-init')
+    if not page.is_checked('#v-init') or not page.is_checked('#v-ids'):
+        problems.append('image view: a View tick box is off when the page opens')
     if view['solved'] and count(['init']) == 0:
         problems.append('image view: First guess draws nothing')
     page.uncheck('#v-init')
-    if count(['init']) != before:
+    if count(['init']) != 0:
         problems.append('image view: First guess off still draws')
+    page.check('#v-init')
     check_key(page, problems, step)
     check_zoom(page, problems)
     all_problems.extend(p.replace('image view:', f'image view, {step} step:', 1) for p in problems)
