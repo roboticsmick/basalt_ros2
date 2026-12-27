@@ -648,7 +648,7 @@ def test_holdout_and_cache_reuse_repeat_byte_identical(tmp_path: Path, many_fram
 
 
 def _pairs_with_a_wider_held_out_rig(n: int, every: int) -> list[tuple[np.ndarray, np.ndarray]]:
-    """_render_set(n), but in every held-out pair cam1 sits 15 % further out, so the held-out fit has to move the rig."""
+    """_render_set(n), but in every held-out pair cam1 sits 15 % further out, so the held-out pairs do not fit the saved rig."""
     tex = _board_texture()
     pairs = []
     for i, (img0, img1, R, t) in enumerate(_render_set_with_poses(n)):
@@ -661,7 +661,8 @@ def _pairs_with_a_wider_held_out_rig(n: int, every: int) -> list[tuple[np.ndarra
 
 def test_holdout_fit_does_not_change_the_training_errors_of_two_cameras(tmp_path: Path) -> None:
     """Regression: with two cameras the held-out fit moved the transform between them and the training poses,
-    and the report gave the training frames the error of that refitted model (1.0 px for a 0.11 px result)."""
+    and the report gave the training frames the error of that refitted model (1.0 px for a 0.11 px result).
+    The held-out error itself read low for the same reason: the fit must hold the transform fixed."""
     pairs = _pairs_with_a_wider_held_out_rig(12, 4)
     kept = [pair for i, pair in enumerate(pairs) if i % 4 != 3]
     grid = _aprilgrid(tmp_path)
@@ -677,7 +678,9 @@ def test_holdout_fit_does_not_change_the_training_errors_of_two_cameras(tmp_path
         runs[name] = (status, rows)
     (with_fit, rows_a), (without, rows_b) = runs['a'], runs['b']
     # Guard: the held-out pairs must not fit the saved rig, or this test proves nothing.
-    assert with_fit['holdout']['mean_px'] > 2.0
+    # WHY: with the rig held fixed the wider held-out cam1 costs about 4.1 px; a fit that refits the baseline
+    # reads about 2.9 px.
+    assert with_fit['holdout']['mean_px'] > 3.5
     # The same training frames solved without any held-out fit give the same errors, frame by frame.
     # The two solves visit their frames in another order, so the last printed digit may differ.
     assert with_fit['train']['corners'] == without['train']['corners']

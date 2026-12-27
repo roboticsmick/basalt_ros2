@@ -162,7 +162,9 @@ struct LinearizePosesOpt : public LinearizeBase<Scalar> {
             accum.template addB<POSE_SIZE>(po,
                                            Adj.transpose() * cph.b_pose_accum);
 
-            if (acd.cam_id > 0) {
+            const bool free_extrinsics =
+                acd.cam_id > 0 && !this->common_data.fix_extrinsics;
+            if (free_extrinsics) {
               accum.template addH<POSE_SIZE, POSE_SIZE>(
                   co, po, -cph.H_pose_accum * Adj);
               accum.template addH<POSE_SIZE, POSE_SIZE>(co, co,
@@ -183,7 +185,7 @@ struct LinearizePosesOpt : public LinearizeBase<Scalar> {
               accum.template addH<INTRINSICS_SIZE, POSE_SIZE>(
                   io, po, cph.H_intr_pose_accum * Adj);
 
-              if (acd.cam_id > 0)
+              if (free_extrinsics)
                 accum.template addH<INTRINSICS_SIZE, POSE_SIZE>(
                     io, co, -cph.H_intr_pose_accum);
 

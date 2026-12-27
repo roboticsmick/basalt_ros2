@@ -121,6 +121,10 @@ struct LinearizeBase {
     /// the camera-only solve; the camera-IMU solve ignores it.
     const std::vector<std::vector<int>>* fixed_intrinsics = nullptr;
 
+    /// Hold the transforms between the cameras fixed. Read by the camera-only
+    /// solve; the camera-IMU solve ignores it.
+    bool fix_extrinsics = false;
+
     // Cam-IMU options
     bool opt_cam_time_offset;
     bool opt_g;
