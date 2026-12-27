@@ -1174,6 +1174,35 @@ int settledAt(basalt::SettledAnswer &rule, int steps, bool accepted,
   return 0;
 }
 
+// Two lens models solved on under half of a recording's usable frames and
+// exited 0 with nothing said.
+bool usedFrameShareWarns() {
+  const bool ok = basalt::usedFrameShareIsLow(696, 1935) &&
+                  basalt::usedFrameShareIsLow(1456, 1935) &&
+                  basalt::usedFrameShareIsLow(79, 100) &&
+                  !basalt::usedFrameShareIsLow(80, 100) &&
+                  !basalt::usedFrameShareIsLow(6, 6) &&
+                  !basalt::usedFrameShareIsLow(0, 0);
+  return check(ok, "used_frame_share_warns");
+}
+
+// Images within 5 ms became one frame and a second image of a camera
+// replaced the first, with nothing printed.
+bool imageSyncStatsCount() {
+  basalt::ImageSyncStats stats;
+  stats.add(1000, 1000, false);
+  stats.add(1000, 1000, false);
+  const bool in_step = stats.maxSpreadNs() == 0 && stats.replaced() == 0;
+  // Three cameras at 0, +4 and -4 ms of the first are 8 ms apart, not 4.
+  stats.add(50000000, 50000000, false);
+  stats.add(54000000, 50000000, false);
+  stats.add(46000000, 50000000, true);
+  const bool ok = in_step && stats.maxSpreadNs() == 8000000 &&
+                  stats.maxSpreadNs() > basalt::ImageSyncStats::WARN_SPREAD_NS &&
+                  stats.replaced() == 1;
+  return check(ok, "image_sync_stats_count");
+}
+
 // A real recording with the offset free ended "not converged" although its
 // answer had settled. A stall does not move either, and must not count.
 bool settledAnswerRule() {
@@ -2312,6 +2341,8 @@ int main() {
   if (!lmStepRejectsLostCorners()) return 1;
   if (!incrementTestRemovesDamping()) return 1;
   if (!stopRuleNamesAreFixed()) return 1;
+  if (!usedFrameShareWarns()) return 1;
+  if (!imageSyncStatsCount()) return 1;
   if (!rejectedCornerLookupIsChecked()) return 1;
   if (!frameOverlayStateCase()) return 1;
   if (!frameOverlayMarks()) return 1;

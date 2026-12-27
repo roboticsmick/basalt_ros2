@@ -447,6 +447,7 @@ def test_holdout_frames_are_scored_but_not_solved(tmp_path, frames):
 
     status = json.loads((tmp_path / 'a' / 'result' / 'run_status.json').read_text())
     assert status['frames_used'] == [len(images) - len(held)]
+    assert status['frames_usable'] == status['frames_used'], status   # held-out frames are not usable frames
     assert status['holdout_every'] == 4 and status['holdout_converged'] is True
     assert status['stop_rule'] in ('increment', 'relative_cost') and 0 <= status['stop_lambda'] < 1, status
     assert status['holdout']['corners'] == len(held) * ALL_CORNERS
@@ -1323,6 +1324,17 @@ def _damage_euroc(dataset: Path, images: list[np.ndarray]) -> None:
     (cam / 'data.csv').write_text('\n'.join([*lines, '', '123', '']) + '\n')
 
 
+def test_curved_lens_model_from_a_pinhole_start_is_reported(tmp_path: Path, frames) -> None:
+    """ds and kb4 started from a pinhole fit lost most frames of a recording with exit 0 and nothing said."""
+    dataset = _mono_dataset(tmp_path, [f[0] for f in frames])
+    grid = _aprilgrid(tmp_path)
+    proc = _run(dataset, tmp_path / 'ds', grid, ['ds'])
+    assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
+    assert 'the first guess for camera 0 is a pinhole fit' in proc.stderr, proc.stderr[-3000:]
+    proc = _run(dataset, tmp_path / 'pinhole', grid, ['pinhole'])
+    assert proc.returncode == 0 and 'is a pinhole fit' not in proc.stderr, proc.stderr[-3000:]
+
+
 def test_euroc_files_that_cannot_be_used_are_skipped(tmp_path: Path, frames) -> None:
     """An undecodable image became 0 x 0, a four-channel one aborted, and a blank csv line was read as a frame."""
     images = [f[0] for f in frames]
@@ -1333,7 +1345,8 @@ def test_euroc_files_that_cannot_be_used_are_skipped(tmp_path: Path, frames) -> 
     assert proc.stderr.count('frame skipped') == 2, proc.stderr[-2000:]
     assert 'ignored 1 line(s)' in proc.stderr, proc.stderr[-2000:]
     status = json.loads((tmp_path / 'out' / 'run_status.json').read_text())
-    assert status['frames_used'] == [len(frames) - 3]
+    assert status['frames_used'] == [len(frames) - 3] and status['frames_usable'] == status['frames_used']
+    assert 'frames with enough corners' not in proc.stderr
     assert _intrinsics(tmp_path / 'out')[0]['fx'] == pytest.approx(K_TRUE[0, 0], rel=0.005)
 
 
@@ -1489,7 +1502,8 @@ def test_images_of_another_size_are_left_out(tmp_path: Path, frames) -> None:
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
     assert f'skipped 3 image(s) of camera 0 that are not {W} x {H} px' in proc.stderr, proc.stderr[-2000:]
     status = json.loads((tmp_path / 'out' / 'run_status.json').read_text())
-    assert status['frames_used'] == [len(frames) - 3]
+    assert status['frames_used'] == [len(frames) - 3] and status['frames_usable'] == status['frames_used']
+    assert 'frames with enough corners' not in proc.stderr
     assert _intrinsics(tmp_path / 'out')[0]['fx'] == pytest.approx(K_TRUE[0, 0], rel=0.005)
 
 
@@ -1886,6 +1900,31 @@ def test_bag_rows_with_padding_are_read(tmp_path: Path, frames, encoding: str, c
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
     assert 'skipped' not in proc.stderr, proc.stderr[-2000:]
     assert _intrinsics(result)[0]['fx'] == pytest.approx(K_TRUE[0, 0], rel=0.005)
+
+
+def test_bag_reports_cameras_out_of_step_and_replaced_images(tmp_path: Path, frames) -> None:
+    """Images within 5 ms became one frame, and a second image of a camera replaced the first, with nothing said."""
+    def late_right(frame: int, topic: str, msg: Any) -> None:
+        if topic == BAG_TOPICS[1]:
+            msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(
+                s2e.FIRST_TIMESTAMP_NS + frame * s2e.TIMESTAMP_STEP_NS + 3_000_000, 10**9)
+
+    def repeated_stamp(frame: int, topic: str, msg: Any) -> None:
+        if frame == 1 and topic in BAG_TOPICS:
+            msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(s2e.FIRST_TIMESTAMP_NS + 1_000_000, 10**9)
+
+    grid = _aprilgrid(tmp_path)
+    proc = _run_bag(_write_bag(tmp_path / 'late', frames, tamper=late_right), tmp_path / 'r1', grid, ['pinhole'] * 2)
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert 'Largest stamp difference inside a frame: 3 ms' in proc.stdout, proc.stdout[-3000:]
+    assert 'images up to 3 ms apart are treated as taken at the same time' in proc.stderr, proc.stderr[-3000:]
+    assert 'were replaced' not in proc.stderr
+
+    proc = _run_bag(_write_bag(tmp_path / 'twice', frames, tamper=repeated_stamp), tmp_path / 'r2', grid,
+                    ['pinhole'] * 2)
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert '2 image(s) were replaced by a later image of the same camera' in proc.stderr, proc.stderr[-3000:]
+    assert 'treated as taken at the same time' not in proc.stderr
 
 
 def test_bag_with_an_unsupported_encoding_is_an_error(tmp_path: Path, frames) -> None:

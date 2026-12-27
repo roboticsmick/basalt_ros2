@@ -356,6 +356,15 @@ class CamCalib {
   /// @brief Frames of cam_id that take part in the optimisation.
   size_t countUsedFrames(size_t cam_id) const;
 
+  /// @brief Frames of cam_id with MIN_CORNERS corners that are not held out,
+  /// whether or not they got a first-guess pose.
+  size_t countUsableFrames(size_t cam_id) const;
+
+  /// @brief Fill frames_usable_ and warn for each camera that solved on
+  /// under MIN_USED_FRAME_SHARE of its usable frames.
+  /// @param used frames in the solve, per camera.
+  void countUsableFramesAndWarn(const std::vector<size_t> &used);
+
   /// @brief Whether cam_id has MIN_USED_FRAMES_PER_CAM frames in the
   /// optimisation; prints an error when not.
   bool hasEnoughFrames(size_t cam_id) const;
@@ -541,6 +550,7 @@ class CamCalib {
   Eigen::aligned_map<int64_t, Sophus::SE3d> dropped_poses_;
   int reject_passes_ = 0;       //!< refits done by rejectAndRefit
   bool reject_stable_ = false;  //!< rejected set stopped changing
+  std::vector<size_t> frames_usable_;  //!< per camera, see countUsableFrames
   /// Test that ended the last training solve, NONE at the iteration cap.
   LmStopRule stop_rule_ = LmStopRule::NONE;
   double stop_lambda_ = 0;  //!< damping of that solve's last increment

@@ -402,14 +402,46 @@ bool configFromJson(const nlohmann::json &j, CalibAppConfig &config,
 
 namespace {
 
-/// @brief The "Rejected corners" and "Held-out error" rows of a camera
-/// result, for the options that were on in the run.
+/// @brief Row for the lowest share of usable frames a camera solved on.
+/// Not a gate: amber under MIN_USED_FRAME_SHARE. No row for a report without
+/// well-formed counts.
+/// @param status run_status.json, parsed.
+/// @param[out] rows gets the row.
+void addFramesUsedRow(const nlohmann::json &status, nlohmann::json &rows) {
+  if (!status.contains("frames_used") || !status.contains("frames_usable")) {
+    return;
+  }
+  const nlohmann::json &used = status["frames_used"];
+  const nlohmann::json &usable = status["frames_usable"];
+  if (!used.is_array() || !usable.is_array() || used.size() != usable.size()) {
+    return;
+  }
+  double lowest = 100;
+  bool low = false;
+  for (size_t c = 0; c < used.size(); c++) {
+    if (!used[c].is_number_unsigned() || !usable[c].is_number_unsigned()) {
+      return;
+    }
+    const size_t n_used = used[c].get<size_t>();
+    const size_t n_usable = usable[c].get<size_t>();
+    if (n_usable == 0 || n_used > n_usable) return;
+    lowest = std::min(lowest, 100.0 * n_used / n_usable);
+    low = low || usedFrameShareIsLow(n_used, n_usable);
+  }
+  if (used.empty()) return;
+  rows.push_back(row("Frames used", lowest, "%", "not a gate",
+                     low ? "amber" : "info"));
+}
+
+/// @brief The "Frames used", "Rejected corners" and "Held-out error" rows
+/// of a camera result, the last two for the options that were on in the run.
 /// @param status run_status.json, parsed.
 /// @param[out] rows gets the rows.
 /// @param[out] missed gets the reason when the rejected set did not settle.
 /// @return false when the rejected set did not settle.
 bool gradeCameraOptions(const nlohmann::json &status, nlohmann::json &rows,
                         nlohmann::json &missed) {
+  addFramesUsedRow(status, rows);
   bool settled = true;
   if (status.contains("reject") && status["reject"].is_object()) {
     const nlohmann::json &r = status["reject"];

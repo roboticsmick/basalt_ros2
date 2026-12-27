@@ -906,6 +906,16 @@ void CamCalib::initCamIntrinsics() {
                   << ", cy=" << init_intr[3] << std::endl;
         std::cout << "    (Distortion params initialized to 0, will be optimized for "
                   << cam_types[j] << " model)" << std::endl;
+        // WHY: this start ignores distortion. From it, ds and kb4 solved on
+        // under half of a recording's frames and nothing said so.
+        if (cam_types[j] != "pinhole" && cam_types[j] != "pinhole-radtan8") {
+          std::cerr << "WARNING: the first guess for camera " << j
+                    << " is a pinhole fit, because the method for curved "
+                       "lenses found no start. For a " << cam_types[j]
+                    << " lens that start can leave frames out of the solve; "
+                       "check frames_used against frames_usable."
+                    << std::endl;
+        }
         calib_opt->calib->intrinsics[j].setFromInit(init_intr);
       } else {
         std::cerr << "  ✗ Failed to estimate initial parameters for camera " << j << std::endl;
@@ -1596,6 +1606,37 @@ size_t CamCalib::countUsedFrames(size_t cam_id) const {
   return used;
 }
 
+size_t CamCalib::countUsableFrames(size_t cam_id) const {
+  BASALT_ASSERT(vio_dataset);
+
+  size_t usable = 0;
+  for (const int64_t t_ns : vio_dataset->get_image_timestamps()) {
+    const auto it = calib_corners.find(TimeCamId(t_ns, cam_id));
+    if (it != calib_corners.end() &&
+        it->second.corner_ids.size() >= MIN_CORNERS &&
+        holdout_frames_.count(t_ns) == 0) {
+      usable++;
+    }
+  }
+  return usable;
+}
+
+void CamCalib::countUsableFramesAndWarn(const std::vector<size_t> &used) {
+  frames_usable_.assign(used.size(), 0);
+  for (size_t c = 0; c < used.size(); c++) {
+    frames_usable_[c] = countUsableFrames(c);
+    // WHY: a frame enters the solve only if the first-guess pose explains
+    // MIN_CORNERS of its corners. With a poor first guess two lens models
+    // solved on under half of a recording's frames and still exited 0.
+    if (!usedFrameShareIsLow(used[c], frames_usable_[c])) continue;
+    std::cerr << "WARNING: camera " << c << " solved on " << used[c] << " of "
+              << frames_usable_[c]
+              << " frames with enough corners; the rest had no usable first "
+                 "pose or were rejected. The result rests on part of the "
+                 "recording." << std::endl;
+  }
+}
+
 namespace {
 
 /// @brief Mean, RMS, median and 90th percentile of per-corner errors, as a
@@ -2055,6 +2096,7 @@ int CamCalib::runStages(int max_iterations, bool &saved) {
     }
   }
   if (stoppedByCancel()) return 1;
+  countUsableFramesAndWarn(used_frames);
   if (!converged) {
     std::cerr << "WARNING: optimiser did not converge in " << max_iterations
               << " iterations; results saved anyway" << std::endl;
@@ -2139,9 +2181,12 @@ std::string CamCalib::runStatusJson(
   for (size_t c = 0; c < used_frames.size(); c++) {
     os << (c ? ", " : "") << used_frames[c];
   }
+  os << "],\n  \"frames_usable\": [";
+  for (size_t c = 0; c < frames_usable_.size(); c++) {
+    os << (c ? ", " : "") << frames_usable_[c];
+  }
   os << "],\n  \"train\": " << errorStatsJson(train_errors_px_);
-  // WHY: scripts compare the status of default runs with stored ones field
-  // by field, so this field appears only for the four-term preset.
+  // Options that are off leave no field in the status of a default run.
   if (radtan8_terms_ == 4) os << ",\n  \"radtan8_terms\": 4";
   if (reject_px_at_800_ > 0) os << rejectStatusJson();
   if (holdout_every_ > 0) {

@@ -554,6 +554,7 @@ void Rosbag2IO::indexMessages(rosbag2_cpp::readers::SequentialReader& reader,
   };
 
   uint64_t num_msgs = 0;
+  ImageSyncStats sync_stats;
 
   // Iterate through all messages
   while (reader.has_next()) {
@@ -579,6 +580,8 @@ void Rosbag2IO::indexMessages(rosbag2_cpp::readers::SequentialReader& reader,
         }
 
         const size_t cam = static_cast<size_t>(topic_to_id.at(topic));
+        sync_stats.add(raw_timestamp_ns, sync_timestamp_ns,
+                       img_vec[cam].has_value());
         img_vec[cam] = keepImage(*img_msg, cam, sync_timestamp_ns,
                                  reported_encoding, reported_frames);
 
@@ -688,6 +691,25 @@ void Rosbag2IO::indexMessages(rosbag2_cpp::readers::SequentialReader& reader,
   std::cout << "Synchronized frames (all " << data->num_cams << " cameras): "
             << fully_synced_frames << "/" << data->image_timestamps.size()
             << " (tolerance: " << SYNC_TOLERANCE_NS / 1000000.0 << "ms)" << std::endl;
+  std::cout << "Largest stamp difference inside a frame: "
+            << sync_stats.maxSpreadNs() / 1e6 << " ms" << std::endl;
+  // WHY: images within the tolerance become one frame with one stamp, and a
+  // second image of a camera in a frame replaced the first. Neither was
+  // reported, so cameras out of step were solved as simultaneous and a fast
+  // camera lost frames in silence.
+  if (sync_stats.maxSpreadNs() > ImageSyncStats::WARN_SPREAD_NS) {
+    std::cerr << "WARNING: images up to " << sync_stats.maxSpreadNs() / 1e6
+              << " ms apart are treated as taken at the same time. Cameras "
+                 "that are not triggered together give a wrong transform "
+                 "between them." << std::endl;
+  }
+  if (sync_stats.replaced() > 0) {
+    std::cerr << "WARNING: " << sync_stats.replaced()
+              << " image(s) were replaced by a later image of the same camera "
+                 "within " << SYNC_TOLERANCE_NS / 1e6
+              << " ms. The camera is faster than the reader can group, or its "
+                 "stamps repeat." << std::endl;
+  }
 
   // Calculate mocap-to-IMU offset (median)
   if (!system_to_mocap_offset_vec.empty() &&
