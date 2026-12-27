@@ -14,6 +14,10 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 - Bag reader: prints the largest difference between the stamps of images grouped into one frame, warns above 1 ms, and warns with a count when an image was replaced by a later image of the same camera in the same frame. Images within 5 ms are still grouped as before, so no result changes; cameras that are not triggered together, and a camera faster than the grouping, are now reported.
 - `run_status.json` and `run_status_imu.json` name the test that ended the solve: `stop_rule` is `increment`, `relative_cost`, `settled_answer`, or `none` when the iteration limit was reached, and `stop_lambda` is the damping of the last increment solved. A solve that stopped on `relative_cost` at a high `stop_lambda` may be stalled, not finished. No result changes.
 
+### Fixed
+
+- `--holdout-every` with more than one camera: the held-out pose fit now holds the transform between the cameras fixed, as it already held the intrinsics. It used to refit that transform to the held-out frames, so the held-out error read better than the saved rig deserved (on the two-camera test rig it read 2.9 px where the saved rig gives 4.1 px). The saved calibration does not change; only the held-out numbers do.
+
 ## 2026-12-27
 
 ### Added

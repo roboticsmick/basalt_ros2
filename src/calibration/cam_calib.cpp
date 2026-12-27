@@ -344,15 +344,14 @@ int CamCalib::finishRunAll(int exit_code) {
     reprojected_vignette.clear();
     return exit_code;
   }
-  // WHY: the held-out pose fit runs after the result is written and, with
-  // more than one camera, also moves the extrinsics. save_calib then replaced
-  // the saved result with extrinsics fitted on the held-out frames.
+  // WHY: the held-out pose fit runs after the result is written. It holds
+  // the calibration fixed, but applying its zero step still renormalises the
+  // rotations, so save_calib must write the saved object to stay bit-exact.
   if (holdout_every_ > 0) {
     BASALT_ASSERT(calib_opt && saved_calib_);
     calib_opt->calib = saved_calib_;
-    // WHY: the fit is one joint solve, so it also moved the training poses.
-    // Left as they were, the image view and the plots showed the saved
-    // calibration with poses that had been fitted to another one.
+    // WHY: the fit is one solve over all frames, so the training poses still
+    // move a little. The image view and the plots show the saved poses.
     for (const auto &kv : saved_poses_) {
       calib_opt->addPoseMeasurement(kv.first, kv.second);
     }
@@ -1721,12 +1720,13 @@ bool CamCalib::fitHoldoutPoses(int max_iterations) {
 
   calib_opt->init();
 
-  // Intrinsics stay fixed, so the error a held-out frame reports was not
-  // available to the intrinsics solve. NOTE: it is still one joint solve;
-  // with more than one camera it moves the transform between the cameras
-  // and the training poses, which saveRun and finishRunAll undo.
+  // WHY: intrinsics and the transforms between the cameras stay fixed, so
+  // the error of a held-out frame was not available to the solve. With the
+  // transforms free a stereo pair refitted its baseline to the held-out
+  // frames and their error read better than the saved rig gives.
   const bool opt_intr_before = solver_opts_.opt_intr;
   solver_opts_.opt_intr = false;
+  calib_opt->setFixExtrinsics(true);
   bool converged = false;
   bool finite_cost = true;
   for (int it = 0; it < max_iterations && !converged && finite_cost; it++) {
@@ -1736,6 +1736,7 @@ bool CamCalib::fitHoldoutPoses(int max_iterations) {
     finite_cost = cost != stats.end() && std::isfinite(cost->second);
   }
   solver_opts_.opt_intr = opt_intr_before;
+  calib_opt->setFixExtrinsics(false);
   // WHY: with a non-finite cost the solver changes nothing, so the loop ran
   // to the iteration cap for no result. Stop at once and report it.
   if (!finite_cost) {
@@ -2135,10 +2136,9 @@ int CamCalib::saveRun(int max_iterations, bool converged,
     keepTrainPoses();
     holdout_converged = fitHoldoutPoses(max_iterations);
     computeProjections();
-    // WHY: with more than one camera the held-out fit moves the transform
-    // between the cameras and, with it, every training pose. The report then
-    // gave the training frames the error of that refitted model, not of the
-    // calibration that was saved.
+    // WHY: the held-out fit is one solve over all frames, so the training
+    // poses still move a little. The training frames are reported with the
+    // poses that were saved.
     for (const auto &kv : train_projections) {
       if (holdout_frames_.count(kv.first.frame_id) == 0) {
         reprojected_corners[kv.first] = kv.second;

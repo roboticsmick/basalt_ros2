@@ -508,6 +508,59 @@ bool costDropDecision() {
   return check(ok, "cost_drop_decision");
 }
 
+/// The held-out fit of a stereo pair refitted the transform between the
+/// cameras: fixed, it must not move in a solve that would otherwise move it.
+bool fixedExtrinsicsStayFixed() {
+  bool ok = true;
+  double moved[2] = {0, 0};
+  for (const bool fix : {true, false}) {
+    basalt::PosesOptimization po;
+    po.resetCalib(2, {"pinhole", "pinhole"});
+    const Sophus::SE3d T_c0_c1(Sophus::SO3d(), Eigen::Vector3d(0.1, 0, 0));
+    for (size_t c = 0; c < 2; c++) {
+      po.calib->intrinsics[c].setFromInit(Eigen::Vector4d(600, 600, 400, 300));
+    }
+    po.calib->T_i_c[0] = Sophus::SE3d();
+    po.calib->T_i_c[1] = T_c0_c1;
+    const auto grid = makeGrid();
+    po.setAprilgridCorners3d(grid);
+    for (int f = 0; f < NUM_FRAMES; f++) {
+      const Sophus::SE3d T_w_c0 = makePose(f);
+      for (int c = 0; c < 2; c++) {
+        Eigen::aligned_vector<Eigen::Vector2d> corners;
+        std::vector<int> ids;
+        const Sophus::SE3d T_w_c = T_w_c0 * po.calib->T_i_c[c];
+        for (size_t i = 0; i < grid.size(); i++) {
+          Eigen::Vector2d px;
+          const Eigen::Vector4d p_c = T_w_c.inverse() * grid[i];
+          if (!po.calib->intrinsics[c].project(p_c, px)) continue;
+          corners.emplace_back(px);
+          ids.emplace_back(static_cast<int>(i));
+        }
+        po.addAprilgridMeasurement(1000 + f, c, corners, ids);
+      }
+      po.addPoseMeasurement(1000 + f, T_w_c0);
+    }
+    // A wrong baseline, so the data pulls on the transform.
+    const Sophus::SE3d start(Sophus::SO3d(), Eigen::Vector3d(0.11, 0, 0));
+    po.calib->T_i_c[1] = start;
+    po.setFixExtrinsics(fix);
+    po.init();
+    for (int it = 0; it < 5 && ok; it++) {
+      double error = 0;
+      double reprojection_error = 0;
+      int num_points = 0;
+      (void)po.optimize(false, 1.0, 1e-8, error, num_points,
+                        reprojection_error);
+      ok = std::isfinite(error) && num_points > 0;
+    }
+    moved[fix ? 0 : 1] =
+        (po.calib->T_i_c[1].translation() - start.translation()).norm();
+  }
+  ok = ok && moved[0] < 1e-12 && moved[1] > 1e-3;
+  return check(ok, "fixed_extrinsics_stay_fixed");
+}
+
 /// H-G2: fixed intrinsic parameters keep their exact value through a solve
 /// while the free ones move, and a bad index or camera is refused.
 bool fixedIntrinsicsStayFixed() {
@@ -2341,6 +2394,7 @@ int main() {
   if (!lmStepRejectsLostCorners()) return 1;
   if (!incrementTestRemovesDamping()) return 1;
   if (!stopRuleNamesAreFixed()) return 1;
+  if (!fixedExtrinsicsStayFixed()) return 1;
   if (!usedFrameShareWarns()) return 1;
   if (!imageSyncStatsCount()) return 1;
   if (!rejectedCornerLookupIsChecked()) return 1;

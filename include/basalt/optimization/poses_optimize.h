@@ -138,6 +138,13 @@ class PosesOptimization {
     return true;
   }
 
+  /// @brief Hold the transforms between the cameras fixed in optimize().
+  /// Their rows of the system are then empty and their increment is zero.
+  /// The setting stays until it is changed; init(), resetCalib() and
+  /// loadCalib() keep it.
+  /// @param fix true to hold them fixed.
+  void setFixExtrinsics(bool fix) { ccd.fix_extrinsics = fix; }
+
   /// @brief Per camera, the intrinsic indices held fixed; empty when no
   /// camera has a list.
   const std::vector<std::vector<int>> &fixedIntrinsics() const {
