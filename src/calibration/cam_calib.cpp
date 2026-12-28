@@ -1759,13 +1759,20 @@ size_t CamCalib::addHoldoutFrames() {
   }
   if (missed.empty()) return added;
 
-  // WHY: a held-out frame the first guess gave no pose was left out of the
-  // held-out error, so a kb4 run that lost half its frames read 0.53 px over
-  // 2104 corners where all 3991 gave 0.97 px. The lens is solved and stays
-  // fixed in this fit, so its poses are tried before a frame is given up.
+  // WHY: a held-out frame without a first pose drops out of the held-out
+  // error, which then reads low for a run that lost frames. The lens is
+  // solved and stays fixed in this fit, so its poses are tried first.
+  CalibCornerMap missed_corners;
+  for (const int64_t t_ns : missed) {
+    for (size_t c = 0; c < num_cams; c++) {
+      const auto it = calib_corners.find(TimeCamId(t_ns, c));
+      if (it == calib_corners.end()) continue;
+      missed_corners.emplace(it->first, it->second);
+    }
+  }
   CalibInitPoseMap poses;
   CalibHelper::initCamPoses(calib_opt->calib,
-                            april_grid.aprilgrid_corner_pos_3d, calib_corners,
+                            april_grid.aprilgrid_corner_pos_3d, missed_corners,
                             poses);
   for (const int64_t t_ns : missed) {
     if (addFrameFromPoses(t_ns, poses)) added++;
