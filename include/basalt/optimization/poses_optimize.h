@@ -65,6 +65,17 @@ class PosesOptimization {
   PosesOptimization()
       : lambda(1e-6), min_lambda(1e-12), max_lambda(100), lambda_vee(2) {}
 
+  /// @brief The damping and its growth factor, as the next optimize() uses
+  /// them. init() keeps both.
+  std::pair<Scalar, Scalar> damping() const { return {lambda, lambda_vee}; }
+
+  /// @brief Set the damping and its growth factor, for a solve that starts
+  /// again from other values. @param state a value damping() returned.
+  void setDamping(const std::pair<Scalar, Scalar> &state) {
+    lambda = state.first;
+    lambda_vee = state.second;
+  }
+
   Vector2 getOpticalCenter(size_t i) {
     return calib->intrinsics[i].getParam().template segment<2>(2);
   }

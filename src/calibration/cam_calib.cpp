@@ -1891,8 +1891,105 @@ bool CamCalib::solveToConvergence(int max_iterations, bool &converged) {
                 << std::endl;
       return false;
     }
+    last_cost_ = cost->second;
+    last_cost_corners_ = stats.at("num_points");
   }
   return true;
+}
+
+CamCalib::SolveState CamCalib::solveState() const {
+  BASALT_ASSERT(hasCalib() && vio_dataset);
+  SolveState state{*calib_opt->calib, {},         stop_rule_,
+                   stop_lambda_,      last_cost_, last_cost_corners_,
+                   calib_opt->damping()};
+  for (const int64_t t_ns : vio_dataset->get_image_timestamps()) {
+    if (calib_opt->hasPose(t_ns)) state.poses[t_ns] = calib_opt->getT_w_i(t_ns);
+  }
+  BASALT_ASSERT(!state.poses.empty());
+  return state;
+}
+
+void CamCalib::restoreSolveState(const SolveState &state) {
+  BASALT_ASSERT(hasCalib());
+  BASALT_ASSERT(state.calib.intrinsics.size() ==
+                calib_opt->calib->intrinsics.size());
+  *calib_opt->calib = state.calib;
+  for (const auto &kv : state.poses) {
+    BASALT_ASSERT(calib_opt->hasPose(kv.first));
+    calib_opt->addPoseMeasurement(kv.first, kv.second);
+  }
+  stop_rule_ = state.stop_rule;
+  stop_lambda_ = state.stop_lambda;
+  last_cost_ = state.cost;
+  last_cost_corners_ = state.corners;
+  calib_opt->setDamping(state.damping);
+  calib_opt->init();
+}
+
+bool CamCalib::solvesEightRadtanTerms() const {
+  BASALT_ASSERT(hasCalib());
+  if (radtan8_terms_ != 8) return false;
+  for (const auto &cam : calib_opt->calib->intrinsics) {
+    if (cam.getName() != "pinhole-radtan8") return false;
+  }
+  return true;
+}
+
+bool CamCalib::retryRadtan8InTwoStages(int max_iterations,
+                                       const SolveState &start,
+                                       bool &converged) {
+  BASALT_ASSERT(solvesEightRadtanTerms());
+  BASALT_ASSERT(!converged);
+  const SolveState plain = solveState();
+  const size_t num_cams = calib_opt->calib->intrinsics.size();
+  std::cout << "Eight-term solve did not converge: solving again with k3 to "
+               "k6 held at their start values, then free"
+            << std::endl;
+  // WHY: the damping goes back to its start value with the rest. The solve
+  // that failed leaves it at its cap, where no step of the retry can move.
+  restoreSolveState(start);
+  for (size_t i = 0; i < num_cams; i++) {
+    // Cannot fail: i is a camera and the model has these four terms.
+    (void)calib_opt->setFixedIntrinsics(i, radtan8HighTerms());
+  }
+  bool stage_converged = false;
+  bool finite = solveToConvergence(max_iterations, stage_converged);
+  for (size_t i = 0; i < num_cams; i++) {
+    // Cannot fail: i is a camera and the list is empty.
+    (void)calib_opt->setFixedIntrinsics(i, {});
+  }
+  calib_opt->setDamping(start.damping);
+  stage_converged = false;
+  finite = finite && solveToConvergence(max_iterations, stage_converged);
+  // solveToConvergence has reported the cancel.
+  if (cancelRequested()) return false;
+
+  // WHY: the cost sums only corners that project, so a lower cost over
+  // fewer corners is not a better fit.
+  const bool keep = finite && last_cost_corners_ >= plain.corners &&
+                    last_cost_ < plain.cost;
+  radtan8_two_stage_ = keep ? TwoStage::KEPT : TwoStage::NOT_KEPT;
+  if (keep) {
+    converged = stage_converged;
+  } else {
+    restoreSolveState(plain);
+  }
+  std::cout << "Two-stage solve " << (keep ? "kept" : "not kept")
+            << (!finite ? ": its cost was not finite, first result stays"
+                        : stage_converged ? ": converged" : ": not converged")
+            << std::endl;
+  return true;
+}
+
+bool CamCalib::solveWithRadtan8Retry(int max_iterations, bool &converged) {
+  BASALT_ASSERT(hasCalib());
+  BASALT_ASSERT(max_iterations > 0);
+  radtan8_two_stage_ = TwoStage::NOT_TRIED;
+  const bool may_retry = solvesEightRadtanTerms();
+  const SolveState start = may_retry ? solveState() : SolveState();
+  if (!solveToConvergence(max_iterations, converged)) return false;
+  if (!may_retry || converged) return true;
+  return retryRadtan8InTwoStages(max_iterations, start, converged);
 }
 
 std::map<TimeCamId, std::vector<double>> CamCalib::scoreTrainingCorners() {
@@ -2159,8 +2256,12 @@ int CamCalib::runStages(int max_iterations, bool &saved) {
     if (!hasEnoughFrames(c)) return 1;
   }
 
+  // WHY: from a start with no distortion the eight-term solve cannot tell k1
+  // from k4, k2 from k5 or k3 from k6, their columns being opposite, and on
+  // some sets it stalls at the damping cap with a poor fit. Holding k3 to k6
+  // for a first solve gives the second one a start that tells them apart.
   bool converged = false;
-  if (!solveToConvergence(max_iterations, converged)) return 1;
+  if (!solveWithRadtan8Retry(max_iterations, converged)) return 1;
   if (!readmitAndResolve(max_iterations, converged, used_frames)) return 1;
   if (reject_px_at_800_ > 0) {
     if (!rejectAndRefit(max_iterations, converged)) return 1;
@@ -2260,6 +2361,10 @@ std::string CamCalib::runStatusJson(
   os << "],\n  \"train\": " << errorStatsJson(train_errors_px_);
   // Options that are off leave no field in the status of a default run.
   if (radtan8_terms_ == 4) os << ",\n  \"radtan8_terms\": 4";
+  if (radtan8_two_stage_ != TwoStage::NOT_TRIED) {
+    os << ",\n  \"radtan8_two_stage\": \""
+       << (radtan8_two_stage_ == TwoStage::KEPT ? "kept" : "not_kept") << "\"";
+  }
   if (readmit_frames_) {
     os << ",\n  \"frames_readmitted\": " << frames_readmitted_;
   }
