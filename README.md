@@ -136,7 +136,7 @@ Run step 1 and then step 2 with the same recording and the same `--result-path`.
 | `per_image_reprojection.csv` | Step 1 | Reprojection error of every image. |
 | `run_status_imu.json` | Step 2 | Convergence and its stop rule, mean error, gravity, time offset, and the camera calibration it started from. |
 
-`frames_usable` counts, per camera, the frames with at least 15 corners that were not held out. A frame is used only when the first-guess pose explains 15 of its corners, so `frames_used` can be lower; under 80 percent of `frames_usable` the run warns and the app shows "Frames used" in amber.
+`frames_usable` counts, per camera, the frames with at least 15 corners that were not held out. A frame is used only when the first-guess pose explains 15 of its corners, so `frames_used` can be lower; the app's results table shows the lowest share as "Frames used", which is not a gate.
 
 `stop_rule` in both status files is `increment` (the step fell under the limit), `relative_cost` (the cost stopped falling), `settled_answer` (IMU step: offset and camera positions stopped moving) or `none` (iteration limit reached). `stop_lambda` is the damping of the last step solved; `relative_cost` at a `stop_lambda` near 100 can mean a stalled solve, not a finished one.
 | `runs/<yyyymmddhhmmss>_camera/`, `runs/<yyyymmddhhmmss>_imu/` | Both steps | One folder for each finished step, never overwritten. The files above are copies of the newest. |

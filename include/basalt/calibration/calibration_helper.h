@@ -1008,18 +1008,6 @@ inline CornerRejection selectRejectedCorners(
   return out;
 }
 
-/// Share of a camera's usable frames below which the camera step warns.
-constexpr double MIN_USED_FRAME_SHARE = 0.8;
-
-/// @brief Whether a camera solved on too few of the frames it could have.
-/// @param used frames in the solve.
-/// @param usable frames with enough corners that were not held out.
-/// @return true when used is under MIN_USED_FRAME_SHARE of usable.
-[[nodiscard]] inline bool usedFrameShareIsLow(size_t used, size_t usable) {
-  return static_cast<double>(used) <
-         MIN_USED_FRAME_SHARE * static_cast<double>(usable);
-}
-
 /// @brief Stop rule for a camera-IMU solve with the time offset free: the
 /// time offset and the camera positions have stopped moving, and the cost has
 /// almost stopped falling.

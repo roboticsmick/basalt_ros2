@@ -1620,19 +1620,10 @@ size_t CamCalib::countUsableFrames(size_t cam_id) const {
   return usable;
 }
 
-void CamCalib::countUsableFramesAndWarn(const std::vector<size_t> &used) {
-  frames_usable_.assign(used.size(), 0);
-  for (size_t c = 0; c < used.size(); c++) {
+void CamCalib::countUsableFramesPerCamera(size_t num_cams) {
+  frames_usable_.assign(num_cams, 0);
+  for (size_t c = 0; c < num_cams; c++) {
     frames_usable_[c] = countUsableFrames(c);
-    // WHY: a frame enters the solve only if the first-guess pose explains
-    // MIN_CORNERS of its corners. With a poor first guess two lens models
-    // solved on under half of a recording's frames and still exited 0.
-    if (!usedFrameShareIsLow(used[c], frames_usable_[c])) continue;
-    std::cerr << "WARNING: camera " << c << " solved on " << used[c] << " of "
-              << frames_usable_[c]
-              << " frames with enough corners; the rest had no usable first "
-                 "pose or were rejected. The result rests on part of the "
-                 "recording." << std::endl;
   }
 }
 
@@ -2097,7 +2088,7 @@ int CamCalib::runStages(int max_iterations, bool &saved) {
     }
   }
   if (stoppedByCancel()) return 1;
-  countUsableFramesAndWarn(used_frames);
+  countUsableFramesPerCamera(used_frames.size());
   if (!converged) {
     std::cerr << "WARNING: optimiser did not converge in " << max_iterations
               << " iterations; results saved anyway" << std::endl;

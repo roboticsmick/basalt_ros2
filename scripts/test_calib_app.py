@@ -466,9 +466,9 @@ def test_results_read_a_damaged_report_and_a_turned_first_camera(tmp_path: Path,
     assert camera['per_camera'] == [{'frames': 2, 'corners': 200, 'mean_px': pytest.approx(0.2)},
                                     {'frames': 1, 'corners': 100, 'mean_px': pytest.approx(0.2)}], camera['per_camera']
     assert camera['topics'] == ['/left/image_raw', '/right/image_raw']
-    # The lowest share of usable frames a camera solved on is shown, amber under 80 percent, and is not a gate.
+    # The lowest share of usable frames a camera solved on is shown and is not a gate.
     (used,) = [r for r in camera['grade']['rows'] if r['name'] == 'Frames used']
-    assert used['value'] == pytest.approx(25.0) and used['grade'] == 'amber' and camera['grade']['pass'], camera['grade']
+    assert used['value'] == pytest.approx(25.0) and used['grade'] == 'info' and camera['grade']['pass'], camera['grade']
     assert camera['folder'].rstrip('/') == str(result)
     assert {'0', '1'} <= set(app.request('GET', '/api/report')[1]['cams'])
     # One over-long line gives no rows. This holds with or without the 32 MB limit, which only bounds memory.
@@ -1317,12 +1317,13 @@ _SETTLE = 'the rejected corners did not settle in 6 refit(s)'
     ({'reject': {'stable': True, 'refits': -3, 'frames_dropped': 1e20, 'corners_rejected': 5}},
      {'Rejected corners': ('pass', 5)}, {'Rejected corners': '0 frame(s) dropped, settled after 0 refit(s)'}, []),
     ({'reject': 3, 'holdout': [1]}, {}, {}, []),
-    ({'frames_used': [3, 8], 'frames_usable': [4, 8]}, {'Frames used': ('amber', 75.0)}, {}, []),
+    ({'frames_used': [3, 8], 'frames_usable': [4, 8]}, {'Frames used': ('info', 75.0)}, {}, []),
     ({'frames_used': [8], 'frames_usable': [8]}, {'Frames used': ('info', 100.0)}, {}, []),
     ({'frames_used': [3], 'frames_usable': [2]}, {}, {}, []),
     ({'frames_used': [3, 1], 'frames_usable': [4]}, {}, {}, []),
     ({'frames_used': [-1], 'frames_usable': [4]}, {}, {}, []),
     ({'frames_used': 'x', 'frames_usable': [0]}, {}, {}, []),
+    ({'frames_used': [0], 'frames_usable': [0]}, {}, {}, []),
 ])
 def test_results_say_which_limit_was_missed(tmp_path: Path, extra, grades, notes, missed) -> None:
     """Checklist 15j: a rejected set that did not settle saved with exit 2 while every results row read PASS."""

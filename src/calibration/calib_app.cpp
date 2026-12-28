@@ -403,8 +403,7 @@ bool configFromJson(const nlohmann::json &j, CalibAppConfig &config,
 namespace {
 
 /// @brief Row for the lowest share of usable frames a camera solved on.
-/// Not a gate: amber under MIN_USED_FRAME_SHARE. No row for a report without
-/// well-formed counts.
+/// Not a gate. No row for a report without well-formed counts.
 /// @param status run_status.json, parsed.
 /// @param[out] rows gets the row.
 void addFramesUsedRow(const nlohmann::json &status, nlohmann::json &rows) {
@@ -417,7 +416,6 @@ void addFramesUsedRow(const nlohmann::json &status, nlohmann::json &rows) {
     return;
   }
   double lowest = 100;
-  bool low = false;
   for (size_t c = 0; c < used.size(); c++) {
     if (!used[c].is_number_unsigned() || !usable[c].is_number_unsigned()) {
       return;
@@ -426,11 +424,9 @@ void addFramesUsedRow(const nlohmann::json &status, nlohmann::json &rows) {
     const size_t n_usable = usable[c].get<size_t>();
     if (n_usable == 0 || n_used > n_usable) return;
     lowest = std::min(lowest, 100.0 * n_used / n_usable);
-    low = low || usedFrameShareIsLow(n_used, n_usable);
   }
   if (used.empty()) return;
-  rows.push_back(row("Frames used", lowest, "%", "not a gate",
-                     low ? "amber" : "info"));
+  rows.push_back(row("Frames used", lowest, "%", "not a gate", "info"));
 }
 
 /// @brief The "Frames used", "Rejected corners" and "Held-out error" rows
