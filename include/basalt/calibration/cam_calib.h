@@ -410,6 +410,12 @@ class CamCalib {
                static_cast<size_t>(holdout_every_ - 1);
   }
 
+  /// @brief Add the held-out frames to the solver and fill
+  /// holdout_frames_usable_. A frame without a first-guess pose is tried
+  /// with the solved calibration.
+  /// @return frames added.
+  [[nodiscard]] size_t addHoldoutFrames();
+
   /// @brief Add the held-out frames and fit their poses with the
   /// calibration fixed. @return true when the pose fit converged.
   bool fitHoldoutPoses(int max_iterations);
@@ -576,6 +582,8 @@ class CamCalib {
   /// Timestamps held out. Ordered, so the held-out poses and measurements
   /// are added in the same order on every run.
   std::set<int64_t> holdout_frames_;
+  size_t holdout_frames_usable_ = 0;  //!< held out, with MIN_CORNERS corners
+  size_t holdout_frames_fitted_ = 0;  //!< of those, in the held-out error
   double reject_px_at_800_ = 0.0;  //!< 0 = no rejection
   /// Training frames the rejection scores, in solver order.
   std::vector<TimeCamId> reject_frames_;

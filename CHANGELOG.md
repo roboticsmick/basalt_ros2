@@ -18,6 +18,7 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Fixed
 
+- Camera step: the held-out error left out every held-out frame the first guess gave no pose, so a run that lost frames reported it over the frames that survived (0.53 px over 2104 corners on a `kb4` run where all 3991 give 0.97 px). Such a frame is now tried with the solved lens, which stays fixed in that fit. `run_status.json` gains `holdout_frames` and `holdout_frames_fitted`, and the app's "Held-out error" row notes when they differ. The saved calibration is unchanged.
 - `--holdout-every` with more than one camera: the held-out pose fit now holds the transform between the cameras fixed, as it already held the intrinsics. It used to refit that transform to the held-out frames, so the held-out error read better than the saved rig deserved (on the two-camera test rig it read 2.9 px where the saved rig gives 4.1 px). The saved calibration does not change; only the held-out numbers do.
 
 ## 2026-12-27

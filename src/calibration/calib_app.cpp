@@ -461,7 +461,15 @@ bool gradeCameraOptions(const nlohmann::json &status, nlohmann::json &rows,
     nlohmann::json line =
         row("Held-out error", num(status["holdout"], "mean_px"), "px",
             "not a gate", fitted ? "info" : "amber");
-    if (!fitted) line["note"] = "the held-out fit did not converge";
+    const double held = num(status, "holdout_frames");
+    const double in_fit = num(status, "holdout_frames_fitted");
+    if (!fitted) {
+      line["note"] = "the held-out fit did not converge";
+    } else if (in_fit >= 0 && in_fit < held) {
+      line["note"] = "from " + countText(status, "holdout_frames_fitted") +
+                     " of " + countText(status, "holdout_frames") +
+                     " held-out frame(s)";
+    }
     rows.push_back(line);
   }
   return settled;

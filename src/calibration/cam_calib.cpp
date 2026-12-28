@@ -1736,18 +1736,51 @@ void CamCalib::keepTrainPoses() {
   }
 }
 
+size_t CamCalib::addHoldoutFrames() {
+  BASALT_ASSERT(calib_opt);
+  const size_t num_cams = calib_opt->calib->T_i_c.size();
+  holdout_frames_usable_ = 0;
+  size_t added = 0;
+  std::vector<int64_t> missed;
+  for (const int64_t t_ns : holdout_frames_) {
+    bool enough = false;
+    for (size_t c = 0; c < num_cams && !enough; c++) {
+      const auto it = calib_corners.find(TimeCamId(t_ns, c));
+      enough = it != calib_corners.end() &&
+               it->second.corner_ids.size() >= MIN_CORNERS;
+    }
+    if (!enough) continue;
+    holdout_frames_usable_++;
+    if (addFrameFromPoses(t_ns, calib_init_poses)) {
+      added++;
+    } else {
+      missed.push_back(t_ns);
+    }
+  }
+  if (missed.empty()) return added;
+
+  // WHY: a held-out frame the first guess gave no pose was left out of the
+  // held-out error, so a kb4 run that lost half its frames read 0.53 px over
+  // 2104 corners where all 3991 gave 0.97 px. The lens is solved and stays
+  // fixed in this fit, so its poses are tried before a frame is given up.
+  CalibInitPoseMap poses;
+  CalibHelper::initCamPoses(calib_opt->calib,
+                            april_grid.aprilgrid_corner_pos_3d, calib_corners,
+                            poses);
+  for (const int64_t t_ns : missed) {
+    if (addFrameFromPoses(t_ns, poses)) added++;
+  }
+  return added;
+}
+
 bool CamCalib::fitHoldoutPoses(int max_iterations) {
   BASALT_ASSERT(max_iterations > 0);
   BASALT_ASSERT(calib_opt && vio_dataset);
 
-  size_t added = 0;
-  for (const int64_t t_ns : holdout_frames_) {
-    if (!addFrameFromPoses(t_ns, calib_init_poses)) continue;
-    added++;
-  }
-  std::cout << "Held-out frames: " << added << " of " << holdout_frames_.size()
-            << " usable" << std::endl;
-  if (added == 0) return true;
+  holdout_frames_fitted_ = addHoldoutFrames();
+  std::cout << "Held-out frames: " << holdout_frames_fitted_ << " of "
+            << holdout_frames_usable_ << " usable" << std::endl;
+  if (holdout_frames_fitted_ == 0) return true;
 
   calib_opt->init();
 
@@ -2228,6 +2261,8 @@ std::string CamCalib::runStatusJson(
     os << ",\n  \"holdout_every\": " << holdout_every_
        << ",\n  \"holdout_converged\": "
        << (holdout_converged ? "true" : "false")
+       << ",\n  \"holdout_frames\": " << holdout_frames_usable_
+       << ",\n  \"holdout_frames_fitted\": " << holdout_frames_fitted_
        << ",\n  \"holdout\": " << errorStatsJson(holdout_errors_px_);
   }
   os << "\n}\n";
