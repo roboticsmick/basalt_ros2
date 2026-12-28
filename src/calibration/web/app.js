@@ -151,6 +151,7 @@ function fillForm() {
     $(id).classList.toggle('unused', !on);
   }
   $('o-terms').value = String(c.radtan8_terms);
+  $('o-readmit').checked = c.readmit_frames;
 }
 
 function renderTopics() {
@@ -563,7 +564,7 @@ function renderSide(step) {
   $('side-note').classList.toggle('warn', !S.running && !!why);
   $('opt-cam').hidden = step !== 'camera';
   $('opt-imu').hidden = step !== 'imu';
-  for (const id of ['o-reject', 'o-reject-on', 'o-holdout', 'o-holdout-on', 'o-terms', 's0', 's1', 's2', 's3']) $(id).disabled = S.running;
+  for (const id of ['o-reject', 'o-reject-on', 'o-holdout', 'o-holdout-on', 'o-readmit', 'o-terms', 's0', 's1', 's2', 's3']) $(id).disabled = S.running;
   // Without a camera list there is nothing to give the lens model to.
   $('o-lens').disabled = S.running || !S.config.cam_types.length;
   renderSingle(step);
@@ -1242,6 +1243,7 @@ for (const [id, numberKey, onKey] of [['o-reject', 'reject_px', 'reject_on'], ['
 // One lens model for every camera of the run, as on Open recording.
 $('o-lens').addEventListener('change', () => sendSide({ cam_types: S.config.cam_types.map(() => $('o-lens').value) }));
 $('o-terms').addEventListener('change', () => sendSide({ radtan8_terms: Number($('o-terms').value) }));
+$('o-readmit').addEventListener('change', () => sendSide({ readmit_frames: $('o-readmit').checked }));
 for (const i of [0, 1, 2, 3]) $('s' + i).addEventListener('change', () => sendSide({ imu_noise: [0, 1, 2, 3].map((k) => Number($('s' + k).value)) }));
 for (const b of document.querySelectorAll('[data-tab]')) b.addEventListener('click', () => setTab(b.dataset.tab));
 $('frame').addEventListener('input', () => setFrame(Number($('frame').value)));

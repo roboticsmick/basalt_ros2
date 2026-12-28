@@ -144,6 +144,7 @@ nlohmann::json configToJson(const CalibAppConfig &c) {
           {"radtan8_terms", c.radtan8_terms},
           {"reject_px", c.reject_px},
           {"reject_on", c.reject_on},
+          {"readmit_frames", c.readmit_frames},
           {"imu_noise", c.imu_noise},
           {"continue_to_imu", c.continue_to_imu},
           {"grid_confirmed", c.grid_confirmed},
@@ -287,7 +288,8 @@ std::string cameraKey(const CalibAppConfig &c) {
                     (c.save_yaml ? "yaml" : "json") + '\n' +
                     std::to_string(c.radtan8_terms) + '\n' +
                     std::to_string(c.reject_on ? c.reject_px : 0.0) + '\n' +
-                    std::to_string(c.holdout_on ? c.holdout_every : 0);
+                    std::to_string(c.holdout_on ? c.holdout_every : 0) + '\n' +
+                    (c.readmit_frames ? "readmit" : "");
   for (const std::string &type : c.cam_types) key += '\n' + type;
   return key;
 }
@@ -377,6 +379,8 @@ bool configFromJson(const nlohmann::json &j, CalibAppConfig &config,
       c.continue_to_imu = j.at("continue_to_imu").get<bool>();
     if (j.contains("grid_confirmed"))
       c.grid_confirmed = j.at("grid_confirmed").get<bool>();
+    if (j.contains("readmit_frames"))
+      c.readmit_frames = j.at("readmit_frames").get<bool>();
     if (!intFromJson(j, "radtan8_terms", c.radtan8_terms) ||
         !intFromJson(j, "holdout_every", c.holdout_every)) {
       return false;
@@ -426,7 +430,12 @@ void addFramesUsedRow(const nlohmann::json &status, nlohmann::json &rows) {
     lowest = std::min(lowest, 100.0 * n_used / n_usable);
   }
   if (used.empty()) return;
-  rows.push_back(row("Frames used", lowest, "%", "not a gate", "info"));
+  nlohmann::json line = row("Frames used", lowest, "%", "not a gate", "info");
+  if (num(status, "frames_readmitted") > 0) {
+    line["note"] = countText(status, "frames_readmitted") +
+                   " frame(s) added on the retry";
+  }
+  rows.push_back(line);
 }
 
 /// @brief The "Frames used", "Rejected corners" and "Held-out error" rows
@@ -1384,6 +1393,7 @@ void CalibApp::makeCameraCalibrator(const CalibAppConfig &c) {
   cam_->setHoldoutEvery(c.holdout_on ? c.holdout_every : 0);
   cam_->setRadtan8Terms(c.radtan8_terms);
   cam_->setRejectPx(c.reject_on ? c.reject_px : 0.0);
+  cam_->setReadmitFrames(c.readmit_frames);
   cam_->setCamTopics(c.cam_topics);
   cam_->setImuTopic(c.imu_topic);
   cam_->setRefuseLowRam(true);

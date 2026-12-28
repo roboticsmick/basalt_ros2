@@ -1071,6 +1071,7 @@ def test_bad_settings_are_refused(app: App) -> None:
                  # Checklist 15j3: a ticked box needs a number the run can use.
                  {'reject_on': True}, {'holdout_on': True}, {'reject_on': True, 'reject_px': 0},
                  {'holdout_on': True, 'holdout_every': 0}, {'reject_on': 1}, {'holdout_on': 'yes'},
+                 {'readmit_frames': 1},
                  # Below the smallest --reject-px. The last one scales to 0 on a small image, which the
                  # camera step asserts against.
                  {'reject_px': 1e-7}, {'reject_px': 1e-7, 'reject_on': False}, {'reject_px': 1001},
@@ -1127,6 +1128,13 @@ def test_option_with_its_box_off_keeps_its_number_and_is_left_out_of_the_run(app
         status = json.loads((result / 'run_status.json').read_text())
         assert (status.get('holdout_every') == 4, 'holdout' in status) == (holdout_on, holdout_on), status
         assert ('reject' in status and status['reject']['px_at_800'] == 2.0, 'reject' in status) == (reject_on, reject_on), status
+    # "Retry frames left out" reaches the run only while its box is ticked.
+    assert 'frames_readmitted' not in status and cfg['readmit_frames'] is False, (status, cfg)
+    assert app.request('POST', '/api/config', {'readmit_frames': True})[1]['ok']
+    assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+    assert app.wait_idle()['progress']['camera_state'] == 'saved'
+    assert json.loads((result / 'run_status.json').read_text())['frames_readmitted'] == 0
+    assert app.request('POST', '/api/config', {'readmit_frames': False})[1]['ok']
     # A number typed while the box is off is kept and still not used.
     assert app.request('POST', '/api/config', {'reject_px': 3.0, 'reject_on': False})[1]['ok']
     cfg = app.request('GET', '/api/state')[1]['config']
@@ -1168,15 +1176,17 @@ def test_options_given_on_the_command_line_start_with_their_boxes_on(tmp_path: P
     """Checklist 15j3: --holdout-every and --reject-px each tick their own box; without them the boxes are off."""
     args = ['--dataset-path', str(_mono_dataset(tmp_path, [f[0] for f in app_frames])), '--dataset-type', 'euroc',
             '--aprilgrid', str(_aprilgrid(tmp_path)), '--result-path', str(tmp_path / 'result'), '--cam-types', 'pinhole']
-    for n, (extra, want) in enumerate(((['--holdout-every', '4'], (4, True, 0.0, False)),
-                                       (['--reject-px', '2.0'], (0, False, 2.0, True)),
-                                       ([], (0, False, 0.0, False)))):
+    for n, (extra, want) in enumerate(((['--holdout-every', '4'], (4, True, 0.0, False, False)),
+                                       (['--reject-px', '2.0'], (0, False, 2.0, True, False)),
+                                       (['--readmit-frames'], (0, False, 0.0, False, True)),
+                                       ([], (0, False, 0.0, False, False)))):
         log = tmp_path / f'app_{n}.log'
         proc = _start_app(args + extra, log)
         app = App(proc, *_address(proc, log), log)
         try:
             cfg = app.request('GET', '/api/state')[1]['config']
-            assert (cfg['holdout_every'], cfg['holdout_on'], cfg['reject_px'], cfg['reject_on']) == want, cfg
+            assert (cfg['holdout_every'], cfg['holdout_on'], cfg['reject_px'], cfg['reject_on'],
+                    cfg['readmit_frames']) == want, cfg
         finally:
             _stop(app)
 
@@ -1324,6 +1334,8 @@ _SETTLE = 'the rejected corners did not settle in 6 refit(s)'
     ({'holdout_every': 5, 'holdout_converged': True, 'holdout_frames': 30, 'holdout_frames_fitted': 30,
       'holdout': {'mean_px': 0.5}}, {'Held-out error': ('info', 0.5)}, {}, []),
     ({'frames_used': [8], 'frames_usable': [8]}, {'Frames used': ('info', 100.0)}, {}, []),
+    ({'frames_used': [8], 'frames_usable': [8], 'frames_readmitted': 3}, {'Frames used': ('info', 100.0)},
+     {'Frames used': '3 frame(s) added on the retry'}, []),
     ({'frames_used': [3], 'frames_usable': [2]}, {}, {}, []),
     ({'frames_used': [3, 1], 'frames_usable': [4]}, {}, {}, []),
     ({'frames_used': [-1], 'frames_usable': [4]}, {}, {}, []),
