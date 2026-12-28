@@ -282,10 +282,9 @@ int main(int argc, char **argv) {
 
   addRunOptions(app, holdout_every, radtan8_terms, reject_px);
   app.add_flag("--readmit-frames", readmit_frames,
-               "With --no-gui or --gui-press run_all, not the app's RUN ALL: "
-               "after the first solve, compute the "
-               "first-guess poses again with the solved lens, add the frames "
-               "that now qualify and solve again.");
+               "After the first solve, compute the first-guess poses again "
+               "with the solved lens, add the frames that now qualify and "
+               "solve again. In the app it ticks \"Retry frames left out\".");
   addGuiScriptOptions(app, gui_press, gui_quit);
   app.add_flag("--no-browser", no_browser,
                "Start the browser app without opening a browser; open the "
@@ -396,6 +395,7 @@ int main(int argc, char **argv) {
   config.radtan8_terms = radtan8_terms;
   config.reject_px = reject_px;
   config.reject_on = reject_px > 0;
+  config.readmit_frames = readmit_frames;
   config.imu_noise = imu_noise;
   config.start_tab = 1;
   // The page takes absolute paths only; the command line may be relative.

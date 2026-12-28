@@ -395,7 +395,7 @@ def check_option_boxes(page: Page, problems: list[str]) -> None:
 # at a moment when Cancel is on, which is only while the page shows a step running.
 WATCH_OPTIONS_JS = r"""
 () => {
-  const ids = ['o-reject', 'o-reject-on', 'o-holdout', 'o-holdout-on', 'o-lens', 'o-terms'];
+  const ids = ['o-reject', 'o-reject-on', 'o-holdout', 'o-holdout-on', 'o-readmit', 'o-lens', 'o-terms'];
   const seen = window.optionsLock = { ran: false, free: [] };
   const cancel = document.getElementById('b-cancel');
   new MutationObserver(() => {

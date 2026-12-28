@@ -54,6 +54,7 @@ struct CalibAppConfig {
   /// number is only kept for the next time the box is ticked.
   bool holdout_on = false;
   bool reject_on = false;  ///< as holdout_on, for reject_px
+  bool readmit_frames = false;  ///< as --readmit-frames
   /// accelerometer noise, gyroscope noise, accelerometer bias and gyroscope
   /// bias standard deviations, the order CamImuCalib takes.
   std::vector<double> imu_noise = {0.02, 0.0005, 0.001, 0.0001};
