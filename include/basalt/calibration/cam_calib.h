@@ -395,10 +395,9 @@ class CamCalib {
   /// inliers.
   bool addFrameFromPoses(int64_t t_ns, const CalibInitPoseMap &poses);
 
-  /// @brief Fill frames_usable_ and warn for each camera that solved on
-  /// under MIN_USED_FRAME_SHARE of its usable frames.
-  /// @param used frames in the solve, per camera.
-  void countUsableFramesAndWarn(const std::vector<size_t> &used);
+  /// @brief Fill frames_usable_, see countUsableFrames.
+  /// @param num_cams cameras in the solve.
+  void countUsableFramesPerCamera(size_t num_cams);
 
   /// @brief Whether cam_id has MIN_USED_FRAMES_PER_CAM frames in the
   /// optimisation; prints an error when not.

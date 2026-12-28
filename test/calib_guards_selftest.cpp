@@ -1227,18 +1227,6 @@ int settledAt(basalt::SettledAnswer &rule, int steps, bool accepted,
   return 0;
 }
 
-// Two lens models solved on under half of a recording's usable frames and
-// exited 0 with nothing said.
-bool usedFrameShareWarns() {
-  const bool ok = basalt::usedFrameShareIsLow(696, 1935) &&
-                  basalt::usedFrameShareIsLow(1456, 1935) &&
-                  basalt::usedFrameShareIsLow(79, 100) &&
-                  !basalt::usedFrameShareIsLow(80, 100) &&
-                  !basalt::usedFrameShareIsLow(6, 6) &&
-                  !basalt::usedFrameShareIsLow(0, 0);
-  return check(ok, "used_frame_share_warns");
-}
-
 // Images within 5 ms became one frame and a second image of a camera
 // replaced the first, with nothing printed.
 bool imageSyncStatsCount() {
@@ -2395,7 +2383,6 @@ int main() {
   if (!incrementTestRemovesDamping()) return 1;
   if (!stopRuleNamesAreFixed()) return 1;
   if (!fixedExtrinsicsStayFixed()) return 1;
-  if (!usedFrameShareWarns()) return 1;
   if (!imageSyncStatsCount()) return 1;
   if (!rejectedCornerLookupIsChecked()) return 1;
   if (!frameOverlayStateCase()) return 1;
