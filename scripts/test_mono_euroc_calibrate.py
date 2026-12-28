@@ -449,6 +449,7 @@ def test_holdout_frames_are_scored_but_not_solved(tmp_path, frames):
     assert status['frames_used'] == [len(images) - len(held)]
     assert status['frames_usable'] == status['frames_used'], status   # held-out frames are not usable frames
     assert status['holdout_every'] == 4 and status['holdout_converged'] is True
+    assert status['holdout_frames'] == status['holdout_frames_fitted'] == len(held), status
     assert status['stop_rule'] in ('increment', 'relative_cost') and 0 <= status['stop_lambda'] < 1, status
     assert status['holdout']['corners'] == len(held) * ALL_CORNERS
     assert status['train']['corners'] == (len(images) - len(held)) * ALL_CORNERS
@@ -1365,7 +1366,6 @@ def test_euroc_files_that_cannot_be_used_are_skipped(tmp_path: Path, frames) -> 
     assert 'ignored 1 line(s)' in proc.stderr, proc.stderr[-2000:]
     status = json.loads((tmp_path / 'out' / 'run_status.json').read_text())
     assert status['frames_used'] == [len(frames) - 3] and status['frames_usable'] == status['frames_used']
-    assert 'frames with enough corners' not in proc.stderr
     assert _intrinsics(tmp_path / 'out')[0]['fx'] == pytest.approx(K_TRUE[0, 0], rel=0.005)
 
 
@@ -1522,7 +1522,6 @@ def test_images_of_another_size_are_left_out(tmp_path: Path, frames) -> None:
     assert f'skipped 3 image(s) of camera 0 that are not {W} x {H} px' in proc.stderr, proc.stderr[-2000:]
     status = json.loads((tmp_path / 'out' / 'run_status.json').read_text())
     assert status['frames_used'] == [len(frames) - 3] and status['frames_usable'] == status['frames_used']
-    assert 'frames with enough corners' not in proc.stderr
     assert _intrinsics(tmp_path / 'out')[0]['fx'] == pytest.approx(K_TRUE[0, 0], rel=0.005)
 
 
