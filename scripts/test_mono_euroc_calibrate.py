@@ -718,7 +718,8 @@ def test_radtan8_terms_presets(tmp_path: Path, frames) -> None:
     assert all(four[k] != 0.0 for k in ('k1', 'k2', 'p1', 'p2')), four
     assert four['fx'] == pytest.approx(K_TRUE[0, 0], rel=0.005)
     assert json.loads((tmp_path / 'four' / 'run_status.json').read_text())['radtan8_terms'] == 4
-    assert 'radtan8_terms' not in json.loads((tmp_path / 'default' / 'run_status.json').read_text())
+    default = json.loads((tmp_path / 'default' / 'run_status.json').read_text())
+    assert 'radtan8_terms' not in default and 'radtan8_two_stage' not in default
 
 
 def test_radtan8_terms_refused_for_another_model(tmp_path: Path, frames) -> None:
@@ -756,6 +757,72 @@ def test_radtan8_four_terms_with_holdout(tmp_path: Path, frames) -> None:
     (intr,) = _intrinsics(tmp_path / 'out')
     assert all(intr[k] == 0.0 for k in ('k3', 'k4', 'k5', 'k6')), intr
 
+
+
+FISHEYE_SIZE = (640, 480)
+WIDE_PX = 3000                                # side of the pinhole picture the fisheye one is cut from
+K_WIDE = np.array([[600.0, 0, WIDE_PX / 2], [0, 600.0, WIDE_PX / 2], [0, 0, 1]])
+
+
+def _fisheye_frames(n: int, focal: float, seed: int) -> list[np.ndarray]:
+    """The board through an equidistant fisheye lens (radius = focal * angle), spread over the whole image."""
+    w, h = FISHEYE_SIZE
+    u, v = np.meshgrid(np.arange(w, dtype=np.float64), np.arange(h, dtype=np.float64))
+    x, y = (u - w / 2) / focal, (v - h / 2) / focal
+    angle = np.hypot(x, y)
+    stretch = np.where(angle > 1e-9, np.tan(np.minimum(angle, 1.45)) / np.maximum(angle, 1e-9), 1.0)
+    map_x = (K_WIDE[0, 0] * x * stretch + K_WIDE[0, 2]).astype(np.float32)
+    map_y = (K_WIDE[1, 1] * y * stretch + K_WIDE[1, 2]).astype(np.float32)
+    rng = np.random.default_rng(seed)
+    tex = _board_texture()
+    centre = np.array([0.33, 0.33, 0.0])
+    frames: list[np.ndarray] = []
+    for _ in range(20 * n):
+        R = _rot(np.pi + rng.uniform(-0.5, 0.5), rng.uniform(-0.5, 0.5), rng.uniform(-0.4, 0.4))
+        depth = rng.uniform(0.55, 0.9)
+        t = -R @ centre + np.array([rng.uniform(-0.9, 0.9) * depth, rng.uniform(-0.9, 0.9) * depth * 0.75, depth])
+        cam, _ = _corner_pixels(R, t, K_WIDE)
+        off_axis = np.arctan2(np.hypot(cam[:, 0], cam[:, 1]), cam[:, 2])
+        around = np.arctan2(cam[:, 1], cam[:, 0])
+        px_u, px_v = w / 2 + focal * off_axis * np.cos(around), h / 2 + focal * off_axis * np.sin(around)
+        if cam[:, 2].min() < 0.1 or off_axis.max() > 1.3 or px_u.min() < 15 or px_u.max() > w - 15 \
+                or px_v.min() < 15 or px_v.max() > h - 15:
+            continue
+        homography = K_WIDE @ np.column_stack([R[:, 0], R[:, 1], t]) @ _texel_to_board()
+        wide = cv2.warpPerspective(tex, homography, (WIDE_PX, WIDE_PX), flags=cv2.INTER_LINEAR,
+                                   borderMode=cv2.BORDER_CONSTANT, borderValue=128)
+        frames.append(cv2.remap(wide, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=128))
+        if len(frames) == n:
+            return frames
+    raise AssertionError(f'only {len(frames)} of {n} frames fit in the image')
+
+
+@pytest.mark.parametrize('focal, seed, code, outcome, worst_px',
+                         [(330.0, 4, 0, 'kept', 0.2), (270.0, 2, 2, 'kept', 0.5), (366.0, 2, 2, 'not_kept', 0.5)],
+                         ids=['rescued', 'lower_cost', 'first_kept'])
+def test_radtan8_eight_terms_solved_in_two_stages_when_the_first_solve_stalls(
+        tmp_path: Path, focal: float, seed: int, code: int, outcome: str, worst_px: float) -> None:
+    """An eight-term solve that does not converge is tried again with k3 to k6 held, then free.
+
+    The first solve stalls at 0.30 px on the first set and at 0.78 px on the second, where the retry does not
+    converge either but ends lower. On the third the retry ends on a higher cost (4.1 px), so the first result
+    has to come back. Four terms never retry, and run_all retries as --no-gui does.
+    """
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, _fisheye_frames(30, focal, seed))
+    proc = _run(dataset, tmp_path / 'out', grid, ['pinhole-radtan8'])
+    assert proc.returncode == code, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert 'Eight-term solve did not converge' in proc.stdout
+    status = json.loads((tmp_path / 'out' / 'run_status.json').read_text())
+    assert status['radtan8_two_stage'] == outcome and status['converged'] is (code == 0), status
+    assert status['train']['mean_px'] < worst_px, status
+    gui = _run_gui(dataset, tmp_path / 'gui', grid, ['pinhole-radtan8'], ('run_all',))
+    assert gui.returncode == code, gui.stdout[-2000:] + gui.stderr[-2000:]
+    assert (tmp_path / 'gui' / 'calibration.json').read_bytes() == (tmp_path / 'out' / 'calibration.json').read_bytes()
+    four = _run(dataset, tmp_path / 'four', grid, ['pinhole-radtan8'], ('--radtan8-terms', '4'))
+    assert four.returncode in (0, 2), four.stderr[-2000:]
+    assert 'Eight-term solve' not in four.stdout
+    assert 'radtan8_two_stage' not in json.loads((tmp_path / 'four' / 'run_status.json').read_text())
 
 
 def _shifted_frame(slots: dict[int, tuple[int, int]], pose_index: int) -> np.ndarray:

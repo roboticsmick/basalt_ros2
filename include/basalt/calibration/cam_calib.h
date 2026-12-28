@@ -430,6 +430,49 @@ class CamCalib {
   /// @return false when the cost is not finite; nothing may be saved then.
   [[nodiscard]] bool solveToConvergence(int max_iterations, bool &converged);
 
+  /// What a training solve started from or ended on.
+  struct SolveState {
+    Calibration<double> calib;
+    Eigen::aligned_map<int64_t, Sophus::SE3d> poses;
+    LmStopRule stop_rule = LmStopRule::NONE;
+    double stop_lambda = 0;
+    double cost = 0;    //!< robust cost of the last step, see last_cost_
+    double corners = 0; //!< corners in that cost, see last_cost_corners_
+    std::pair<double, double> damping{0, 0};  //!< solver damping to go on with
+  };
+
+  /// @brief Copy the calibration, the solver's poses and the stop values.
+  [[nodiscard]] SolveState solveState() const;
+
+  /// @brief Put a state from solveState back into the solver. The frames in
+  /// the problem must be the ones it was taken with.
+  void restoreSolveState(const SolveState &state);
+
+  /// @brief Whether the two-stage retry applies: eight terms asked for and
+  /// every camera pinhole-radtan8.
+  [[nodiscard]] bool solvesEightRadtanTerms() const;
+
+  /// @brief Solve again from the start values with k3 to k6 held, then with
+  /// them free, after an eight-term solve that did not converge. The retry is
+  /// kept when it ends on a lower cost over no fewer corners; otherwise the
+  /// solver gets the first result back.
+  /// @param max_iterations cap of each of the two solves, above 0.
+  /// @param[in] start state before the first solve.
+  /// @param[in,out] converged false on entry; true when the retry is kept
+  /// and converged.
+  /// @return false when the run was cancelled.
+  [[nodiscard]] bool retryRadtan8InTwoStages(int max_iterations,
+                                             const SolveState &start,
+                                             bool &converged);
+
+  /// @brief The first solve of runStages, with the two-stage retry when it
+  /// applies and the solve did not converge.
+  /// @param max_iterations as for runHeadless.
+  /// @param[out] converged true when the result in the solver converged.
+  /// @return false when the cost is not finite or the run was cancelled.
+  [[nodiscard]] bool solveWithRadtan8Retry(int max_iterations,
+                                           bool &converged);
+
   /// @brief Reprojection error of every corner of every frame in
   /// reject_frames_, against the current model. A dropped frame is scored
   /// with the pose it had when it was dropped.
@@ -598,6 +641,10 @@ class CamCalib {
   /// Test that ended the last training solve, NONE at the iteration cap.
   LmStopRule stop_rule_ = LmStopRule::NONE;
   double stop_lambda_ = 0;  //!< damping of that solve's last increment
+  double last_cost_ = 0;    //!< robust cost at that solve's last step
+  double last_cost_corners_ = 0;  //!< corners that cost was summed over
+  enum class TwoStage { NOT_TRIED, KEPT, NOT_KEPT };
+  TwoStage radtan8_two_stage_ = TwoStage::NOT_TRIED;  //!< of the last run
   std::vector<double> train_errors_px_;    //!< per-corner, filled by report
   std::vector<double> holdout_errors_px_;  //!< per-corner, filled by report
   std::function<void()> corners_ready_observer_;  //!< may be empty
