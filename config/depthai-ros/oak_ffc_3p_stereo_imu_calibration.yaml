@@ -1,3 +1,6 @@
+# WHY: left and right are 640x400 because oak_ffc_3p_vio.yaml runs them at that size.
+# visual_odometry_node does not scale a calibration, so one made at another size
+# gives it a wrong focal length with no warning.
 /oak:
   ros__parameters:
     pipeline_gen:
@@ -8,8 +11,8 @@
       i_publish_topic: true
       i_board_socket_id: 1  # CAM_B - OV9282 (monochrome)
       i_fps: 20.0
-      i_width: 1280
-      i_height: 800
+      i_width: 640
+      i_height: 400
       i_synced: true
       i_image_transport_type: raw
       r_set_man_exposure: true
@@ -20,8 +23,8 @@
       i_publish_topic: true
       i_board_socket_id: 2  # CAM_C - OV9282 (monochrome)
       i_fps: 20.0
-      i_width: 1280
-      i_height: 800
+      i_width: 640
+      i_height: 400
       i_synced: true
       i_image_transport_type: raw
       r_set_man_exposure: true

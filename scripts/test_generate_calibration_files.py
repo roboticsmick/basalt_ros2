@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -80,3 +81,16 @@ def test_merge_calibrations_gives_each_camera_its_own_vignette(tmp_path: Path) -
     merged = json.loads(out.read_text())['value0']
     assert merged['vignette'] == [stereo['vignette'][0], stereo['vignette'][1], three_cam['vignette'][2]]
     assert merged['T_imu_cam'][2]['px'] == pytest.approx(0.2)
+
+
+def test_calibration_configs_record_stereo_at_the_odometry_size() -> None:
+    """Left and right are recorded for calibration at the size the odometry node receives."""
+    config_dir = Path(__file__).resolve().parents[1] / 'config' / 'depthai-ros'
+
+    def stereo_sizes(name: str) -> list:
+        params = yaml.safe_load((config_dir / name).read_text())['/oak']['ros__parameters']
+        return [(params[cam]['i_width'], params[cam]['i_height']) for cam in ('left', 'right')]
+
+    expected = stereo_sizes('oak_ffc_3p_vio.yaml')
+    assert stereo_sizes('oak_ffc_3p_stereo_imu_calibration.yaml') == expected
+    assert stereo_sizes('oak_ffc_3p_rgb_stereo_calibration.yaml') == expected

@@ -237,7 +237,7 @@ EOF
 
 ### 2.3 Record Calibration Data
 
-Lay the **AprilGrid flat on the ground** and **move the camera rig above it, facing straight down**, through the motion pattern below (60-90 seconds per recording). The stereo + IMU config below records at 20 fps.
+Lay the **AprilGrid flat on the ground** and **move the camera rig above it, facing straight down**, through the motion pattern below (60-90 seconds per recording). The stereo + IMU config below records at 640x400 and 20 fps, the size the odometry runs at in section 3. Always calibrate at the size you run at: the odometry node does not scale a calibration or check its image size.
 
 #### Motion technique
 
@@ -293,7 +293,7 @@ Stop the recording. If you do not use the RGB camera, go on to section 2.4.
 
 A second recording gives the RGB camera its own lens parameters, for rectification, and its position relative to the stereo pair. Visual odometry does not need it.
 
-This config syncs all three cameras: RGB raw at 3840x2160 and the stereo pair at 1280x800, all published at the RGB rate, 3 to 4 fps. Hold the rig still for about a second at each pose, because the RGB camera is a rolling shutter. The recording takes about 6 GB a minute.
+This config syncs all three cameras: RGB raw at 3840x2160 and the stereo pair at 640x400, all published at the RGB rate, 3 to 4 fps. Hold the rig still for about a second at each pose, because the RGB camera is a rolling shutter. The recording takes about 5 GB a minute.
 
 **Terminal 1 - Camera driver (OAK-FFC-3P example):**
 
@@ -651,14 +651,14 @@ ros2 launch depthai_ros_driver_v3 driver.launch.py \
   camera_model:=OAK-FFC-3P
 ```
 
-**Terminal 2 - VIO node:**
+**Terminal 2 - VIO node**, with the calibration from section 2.5:
 
 ```bash
 cd $DEV_HOME/ros2_ws
 source /opt/ros/jazzy/setup.bash && source install/setup.bash
 ros2 run basalt_ros2 visual_odometry_node \
   --ros-args \
-  -p calib_path:=$DEV_HOME/ros2_ws/src/basalt_ros2/config/calibration/calibration_cb1_stereo_imu.yaml \
+  -p calib_path:=$DEV_HOME/basalt_calibration/stereo_imu_calibration_results_cb1_01/calibration.yaml \
   -p config_path:=$DEV_HOME/ros2_ws/src/basalt_ros2/config/basalt_ros2/vio_config.yaml \
   -p imu_topic:=/oak/imu/data \
   -p left_image_topic:=/oak/left/image_raw \
