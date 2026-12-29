@@ -8,7 +8,7 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Fixed
 
-- Test `test_radtan8_eight_terms_solved_in_two_stages_when_the_first_solve_stalls`, case `lower_cost`: the retry on that set converges on some runs and not on others, so the case now accepts exit 0 or 2 and no longer compares bytes with `run_all`. It still requires the retry to be kept and the error under 0.5 px.
+- Test `test_radtan8_eight_terms_solved_in_two_stages_when_the_first_solve_stalls`, case `lower_cost`: its fake set stalled with one OpenCV version and converged on the first solve with another (5.0.0 and 4.6.0), because the two render slightly different images. The case now uses a set that gives the same outcome with both, and checks the exit code and the `run_all` bytes again.
 
 ## 2026-12-28
 
