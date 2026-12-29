@@ -5,8 +5,8 @@ Params files for the OAK-FFC-3P on the `depthai_ros_driver_v3` driver. The RGB c
 | File | Purpose |
 | --- | --- |
 | `oak_ffc_3p_vio.yaml` | Survey and VIO. The one you launch for a dive. |
-| `oak_ffc_3p_rgb_stereo_calibration.yaml` | Records a bag for RGB and stereo intrinsic calibration. RGB matches the survey config: 4K, MJPEG at quality 97. |
-| `oak_ffc_3p_stereo_imu_calibration.yaml` | Records a bag for stereo plus IMU extrinsic calibration. Mono and IMU only, no RGB section. |
+| `oak_ffc_3p_rgb_stereo_calibration.yaml` | Records a bag for RGB and stereo intrinsic calibration. RGB is raw at 3840x2160, left and right are 640x400. |
+| `oak_ffc_3p_stereo_imu_calibration.yaml` | Records a bag for stereo plus IMU extrinsic calibration. Mono at 640x400 and IMU only, no RGB section. |
 
 Launch any of them the same way.
 
@@ -70,7 +70,9 @@ At 2 m altitude and the 5000 us cap that gives 0.77 px at 0.2 m/s, 1.16 px at 0.
 
 **Recompute this before a dive.** Halving the altitude halves the exposure you can afford. If the lights cannot hold ISO below about 800 at 5000 us, add light or slow the transect rather than raising the cap, because blur is unrecoverable and noise is only partly so.
 
-## Calibrate RGB at the resolution you survey at
+## Calibrate at the resolution you run at
+
+Left and right are 640x400 in all three files. `visual_odometry_node` does not scale a calibration or check its image size, so if you change the size in `oak_ffc_3p_vio.yaml`, change it in both calibration files and calibrate again.
 
 The RGB camera in `oak_ffc_3p_rgb_stereo_calibration.yaml` is set to 3840x2160, the same as the survey config. Intrinsics depend on the resolution, so a calibration at 1920x1080 would have to be scaled by hand.
 
