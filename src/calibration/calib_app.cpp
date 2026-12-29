@@ -107,14 +107,19 @@ nlohmann::json row(const std::string &name, double value,
           {"target", target}, {"grade", grade}};
 }
 
-/// @brief Settings that decide which recording and corners the camera step
-/// holds, so the IMU step shares them only when they match.
-std::string sessionKey(const CalibAppConfig &c) {
+/// @brief Everything that decides what a load of the recording holds.
+std::string recordingKey(const CalibAppConfig &c) {
   std::string key = c.dataset_path + '\n' + c.dataset_type + '\n' +
-                    c.aprilgrid_path + '\n' + std::to_string(c.skip_images);
+                    std::to_string(c.skip_images);
   for (const std::string &topic : c.cam_topics) key += '\n' + topic;
   key += "\nimu " + c.imu_topic;
   return key;
+}
+
+/// @brief Settings that decide which recording and corners the camera step
+/// holds, so the IMU step shares them only when they match.
+std::string sessionKey(const CalibAppConfig &c) {
+  return recordingKey(c) + "\ngrid " + c.aprilgrid_path;
 }
 
 /// @brief Modification time of a file in seconds since 1970, 0 when it is
@@ -299,6 +304,12 @@ std::string cameraKey(const CalibAppConfig &c) {
 /// @param[out] error why not.
 bool jobIsComplete(const std::string &what, const nlohmann::json &press,
                    const CalibAppConfig &c, std::string &error) {
+  // The pictures are looked at before the grid and the folder are settled.
+  if (what == "preview") {
+    if (!c.dataset_path.empty() && !c.dataset_type.empty()) return true;
+    error = "choose a recording first";
+    return false;
+  }
   if (what != "camera" && what != "imu" && what != "all" && what != "save" &&
       what != "vignette" && press.is_null()) {
     error = "unknown step '" + what + "'";
@@ -628,6 +639,9 @@ bool CalibApp::updateConfig(const nlohmann::json &j, std::string &error) {
   CalibAppConfig changed;
   bool new_folder = false;
   bool new_recording = false;
+  // Swapped out under the lock and let go after it, as in publishView.
+  std::array<std::shared_ptr<const CalibOverlay>, 2> old_views;
+  std::shared_ptr<VioDataset> old_dataset;
   {
     const std::lock_guard<std::mutex> lock(mutex_);
     if (running_) {
@@ -652,9 +666,25 @@ bool CalibApp::updateConfig(const nlohmann::json &j, std::string &error) {
         stallKey(config_) != stall_key_) {
       progress_["imu_state"] = "not_run";
     }
+    if (!preview_key_.empty() && preview_key_ != recordingKey(config_)) {
+      // WHY: no later step is sure to follow a preview, so its pictures and
+      // its RAM have to go here.
+      old_views.swap(view_);
+      old_dataset.swap(view_dataset_);
+      view_paired_frames_.reset();
+      preview_key_.clear();
+      ++view_dataset_id_;
+      ++view_id_;
+      releaseLargeRunLock();
+    }
+    // The outcome of a preview belongs to the recording it was of.
+    if (new_recording && progress_["what"] == "preview") progress_["what"] = "";
     changed = config_;
     ++version_;
   }
+  // Freed before the RAM of the new recording is worked out.
+  for (std::shared_ptr<const CalibOverlay> &view : old_views) view.reset();
+  old_dataset.reset();
   // Outside the lock: reading the folder or the recording may print.
   if (new_folder) refreshResults(changed);
   // The figure leaves detection out when the folder holds saved corners.
@@ -858,12 +888,14 @@ void CalibApp::publishView(bool imu, std::shared_ptr<const CalibOverlay> overlay
                      other->timestamps == overlay->timestamps);
   }
   BASALT_ASSERT(one_recording);
+  const std::optional<size_t> paired = dataset->framesWithAllCameras();
   // NOTE: the old marks and recording are let go after the unlock, so a
   // large free never holds up the event stream.
   const std::lock_guard<std::mutex> lock(mutex_);
   view_[imu ? 1 : 0].swap(overlay);
   if (view_dataset_ != dataset) ++view_dataset_id_;
   view_dataset_.swap(dataset);
+  view_paired_frames_ = paired;
   ++view_id_;
   ++version_;
 }
@@ -879,6 +911,8 @@ void CalibApp::dropViews() {
     progress_["vignette_state"] = "none";
     ++vignette_id_;
     old_dataset.swap(view_dataset_);
+    view_paired_frames_.reset();
+    preview_key_.clear();
     ++view_dataset_id_;
     ++view_id_;
     ++version_;
@@ -1023,6 +1057,10 @@ nlohmann::json CalibApp::state() const {
           {"single", {{"camera", singleButtons(false)},
                       {"imu", singleButtons(true)}}},
           {"view", {{"id", view_id_},
+                    {"preview", !preview_key_.empty()},
+                    {"paired_frames", view_paired_frames_
+                                          ? nlohmann::json(*view_paired_frames_)
+                                          : nlohmann::json()},
                     {"vignette_id", vignette_id_},
                     {"camera", viewSummary(view_[0])},
                     {"imu", viewSummary(view_[1])}}},
@@ -1307,6 +1345,8 @@ void CalibApp::runJob(const std::string &what, CalibAppConfig c) {
   try {
     if (what == "save") {
       code = saveKeptImuResult(c);
+    } else if (what == "preview") {
+      code = runPreview(c);
     } else if (what == "vignette") {
       code = runVignette();
     } else if (!press.is_null()) {
@@ -1375,6 +1415,98 @@ int CalibApp::runVignette() {
   return code;
 }
 
+namespace {
+
+/// @brief Read a recording for the preview, all its images, with the RAM
+/// check of a run on it.
+/// @return null after an error message.
+std::shared_ptr<VioDataset> readRecording(const CalibAppConfig &c) {
+  // WHY: the run takes this reservation over, and the result folder can still
+  // change to one without saved corners, so detection is always counted.
+  if (!reserveMemoryForRun(c.dataset_type, c.dataset_path, c.cam_topics,
+                           /*refuse_low_ram=*/true, /*corners_cached=*/false)) {
+    return nullptr;
+  }
+  const DatasetIoInterfacePtr io = DatasetIoFactory::getDatasetIo(
+      c.dataset_type, false, c.cam_topics, c.imu_topic);
+  if (!io) return nullptr;
+  io->read(c.dataset_path);
+  std::shared_ptr<VioDataset> dataset = io->get_data();
+  if (!dataset || dataset->get_image_timestamps().empty()) {
+    std::cerr << "ERROR: the recording could not be read or has no images"
+              << std::endl;
+    return nullptr;
+  }
+  return dataset;
+}
+
+/// @brief Add the IMU readings to the plots, with no fitted motion.
+void addImuReadings(const VioDataset &dataset, MotionPlots &plots) {
+  BASALT_ASSERT(plots.imu_t_s.empty());
+  const auto &accel = dataset.get_accel_data();
+  const auto &gyro = dataset.get_gyro_data();
+  const size_t num_imu = std::min(accel.size(), gyro.size());
+  // NaN is a gap in the plot.
+  const Eigen::Vector3d no_fit =
+      Eigen::Vector3d::Constant(std::numeric_limits<double>::quiet_NaN());
+  for (size_t i = 0; i < num_imu; i += MotionPlots::stride(num_imu)) {
+    const double t_s = static_cast<double>(accel[i].timestamp_ns -
+                                           accel[0].timestamp_ns) * 1e-9;
+    plots.addImu(t_s, accel[i].data, no_fit, gyro[i].data, no_fit);
+  }
+}
+
+}  // namespace
+
+std::shared_ptr<VioDataset> CalibApp::previewedRecording(
+    const CalibAppConfig &c) const {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  const bool same = !preview_key_.empty() && preview_key_ == recordingKey(c);
+  return same && c.skip_images == 1 ? view_dataset_ : nullptr;
+}
+
+int CalibApp::runPreview(const CalibAppConfig &c) {
+  BASALT_ASSERT(!c.dataset_path.empty() && !c.dataset_type.empty());
+  const std::string key = recordingKey(c);
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    // A step's pictures of this recording are kept with their marks, and so
+    // is a camera-IMU result that SAVE still offers.
+    if (progress_["imu_state"] == "finished_not_saved" ||
+        (view_[0] &&
+         (preview_key_ == key || cam_session_key_ == sessionKey(c)))) {
+      return 0;
+    }
+    resetStepProgressLocked("camera", "load");
+    progress_["camera_state"] = "not_run";
+    progress_["imu_state"] = "not_run";
+    cam_made_key_.clear();
+    imu_made_key_.clear();
+    ++version_;
+  }
+  dropViews();
+  imu_.reset();
+  cam_.reset();
+  releaseLargeRunLock();
+  cam_session_key_.clear();
+
+  LargeRunLockGuard lock_guard;
+  const std::shared_ptr<VioDataset> dataset = readRecording(c);
+  if (!dataset) return 1;
+  auto overlay = std::make_shared<CalibOverlay>();
+  overlay->timestamps = dataset->get_image_timestamps();
+  overlay->num_cams = dataset->get_num_cams();
+  addImuReadings(*dataset, overlay->motion);
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    preview_key_ = key;
+  }
+  publishView(false, overlay, dataset);
+  publishView(true, overlay, dataset);
+  lock_guard.keep();
+  return 0;
+}
+
 void CalibApp::makeCameraCalibrator(const CalibAppConfig &c) {
   {
     // A new camera result removes the copy of the IMU step's status file.
@@ -1384,11 +1516,13 @@ void CalibApp::makeCameraCalibrator(const CalibAppConfig &c) {
     cam_made_key_ = cameraKey(c);
     imu_made_key_.clear();
   }
+  // Kept only when a previewed recording is handed over with its lock.
+  LargeRunLockGuard lock_guard;
+  std::shared_ptr<VioDataset> previewed = previewedRecording(c);
   // The recording of an earlier step is released before this one loads.
   dropViews();
   imu_.reset();
   cam_.reset();
-  releaseLargeRunLock();
   cam_session_key_.clear();
   cam_ = std::make_unique<CamCalib>(
       c.dataset_path, c.dataset_type, c.aprilgrid_path, c.result_path,
@@ -1401,6 +1535,10 @@ void CalibApp::makeCameraCalibrator(const CalibAppConfig &c) {
   cam_->setCamTopics(c.cam_topics);
   cam_->setImuTopic(c.imu_topic);
   cam_->setRefuseLowRam(true);
+  if (previewed) {
+    cam_->shareRecording(std::move(previewed));
+    lock_guard.keep();
+  }
   cam_->setCornersReadyObserver(
       [this]() { publishView(false, cam_->overlay(), cam_->dataset()); });
 }
@@ -1490,8 +1628,9 @@ void CalibApp::makeImuCalibrator(const CalibAppConfig &c) {
     dropViews();
   }
   imu_.reset();
-  if (!share && cam_) {
-    // Another recording: the first is released before the second loads.
+  if (!share) {
+    // Another recording, or a preview: the first is released before the
+    // second loads.
     cam_.reset();
     releaseLargeRunLock();
   }

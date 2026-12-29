@@ -154,6 +154,12 @@ function fillForm() {
   $('o-readmit').checked = c.readmit_frames;
 }
 
+// A topic's message count with its mean rate over the recording, where the
+// recording gives a duration (a photo folder does not).
+function countAndRate(n) {
+  return rec && rec.duration_s > 0 ? `${n}, ${(n / rec.duration_s).toFixed(1)} Hz` : String(n);
+}
+
 function renderTopics() {
   const box = $('f-topics');
   box.replaceChildren();
@@ -166,7 +172,7 @@ function renderTopics() {
     tick.checked = on;
     const name = t.usable ? el('span', { class: 'cut' }, t.name)
       : el('span', {}, el('span', { class: 'cut block' }, t.name), el('span', { class: 'note' }, t.why));
-    box.append(el('label', { class: 'topic' + (t.usable ? '' : ' off'), title: t.why || t.type }, tick, name, el('span', { class: 'num dim' }, t.count)));
+    box.append(el('label', { class: 'topic' + (t.usable ? '' : ' off'), title: t.why || t.type }, tick, name, el('span', { class: 'num dim' }, countAndRate(t.count))));
   }
   if (!rec.image_topics.length) box.append(el('span', { class: 'note warn' }, 'No image topics in this recording.'));
 }
@@ -187,11 +193,11 @@ function renderRecInfo() {
     const several = (rec.imu_topics || []).length > 1;
     if (rec.has_imu && several) {
       const pick = el('select', { id: 'f-imutopic', class: 'grow', 'aria-label': 'IMU topic' },
-        ...rec.imu_topics.map((t) => el('option', { value: t.name }, `${t.name} (${t.count})`)));
+        ...rec.imu_topics.map((t) => el('option', { value: t.name }, `${t.name} (${countAndRate(t.count)})`)));
       pick.value = c.imu_topic || rec.imu_topic;
       pick.onchange = () => sendSide({ imu_topic: pick.value });
       imu.append(pick);
-    } else if (rec.has_imu) imu.append(el('span', { class: 'cut' }, rec.imu_topic), el('span', { class: 'num dim' }, rec.imu_count));
+    } else if (rec.has_imu) imu.append(el('span', { class: 'cut' }, rec.imu_topic), el('span', { class: 'num dim' }, countAndRate(rec.imu_count)));
     else imu.append(el('span', { class: 'dim' }, 'None in this recording. Only the camera step will run.'));
   }
   const noImu = !!rec && !rec.has_imu;
@@ -211,6 +217,7 @@ function renderRam() {
   const box = $('f-ram');
   box.classList.toggle('s-warn', !!r.known && r.needed > r.available);
   if (!S.config.dataset_path) box.textContent = '-';
+  else if (S.view.preview) { box.textContent = 'recording loaded by the preview'; box.classList.remove('s-warn'); }
   else if (!r.known) box.textContent = 'cannot estimate this recording; it is treated as a large run';
   else box.textContent = `needs about ${gb(r.needed)}, ${gb(r.available)} free` + (r.needed > r.available ? '. Close other programs first.' : '');
   $('f-resultnote').textContent = S.results.camera ? 'This folder has earlier results. Each new run gets its own folder inside it.' : '';
@@ -297,6 +304,7 @@ function renderGo() {
   $('go-note').textContent = why || 'Ready.';
   $('go-note').classList.toggle('warn', !!why);
   $('b-runall').disabled = !!why || S.running;
+  $('b-preview').disabled = S.running || !rec;
 }
 
 async function chooseRecording(path) {
@@ -550,14 +558,32 @@ function renderSideTop(step) {
   }
 }
 
+// Below this share of frames with every camera the count is shown as a
+// warning. A few frames lost by a camera do not matter; cameras that are not
+// triggered together lose most.
+const PAIRED_WARN_SHARE = 0.9;
+
+/** How many frames hold a picture of every camera, once a bag is loaded. */
+function renderPairs(step) {
+  const v = S.view.camera;
+  const paired = S.view.paired_frames;
+  const box = $('side-pairs');
+  box.hidden = step !== 'camera' || !v || v.cams < 2 || paired === null;
+  if (box.hidden) return;
+  const poor = paired < PAIRED_WARN_SHARE * v.frames;
+  box.textContent = `${paired} of ${v.frames} frames have ${v.cams === 2 ? 'both' : `all ${v.cams}`} cameras` + (poor ? '. The cameras do not look synchronised.' : '');
+  box.classList.toggle('warn', poor);
+}
+
 function renderSide(step) {
   renderSideTop(step);
+  renderPairs(step);
   const why = step === 'camera' ? goBlock() : '';
   const run = $('b-run');
   run.textContent = step === 'camera' ? 'RUN ALL' : 'RUN IMU STEP';
   run.disabled = S.running || !!why || (step === 'imu' && (!!imuTabBlock() || !S.results.camera));
-  // The vignette fit has no place to stop at.
-  $('b-cancel').disabled = !S.running || ['vignette', 'press:camera:compute_vign'].includes(S.progress.what);
+  // The vignette fit and a preview have no place to stop at.
+  $('b-cancel').disabled = !S.running || ['vignette', 'press:camera:compute_vign', 'preview'].includes(S.progress.what);
   $('b-save').hidden = step !== 'imu' || S.running || stepState('imu') !== 'finished_not_saved';
   const p = S.progress;
   $('side-note').textContent = S.running && isStepJob(p) && p.step === step && p.mean_px !== null ? `Mean reprojection ${fmt(p.mean_px, 4)} px` : why;
@@ -681,6 +707,7 @@ function marksOf(m, show) {
 
 function captionOf(m, info) {
   if (!m) return info ? 'no picture' : '';
+  if (S.view.preview) return '';
   const n = m.corners.length;
   if (!n) return 'no corners found';
   const rej = m.dropped ? n : m.rejected.length;
@@ -768,7 +795,7 @@ function drawCam(cam) {
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, W, H);
   cam.drawn = [];
-  cam.info.textContent = captionOf(cam.marks, viewInfo()) + (cam.zoom > 1 ? `, zoom x${fmt(cam.zoom, 1)}` : '');
+  cam.info.textContent = (cam.shown >= 0 && !cam.picture ? 'no picture in this frame' : captionOf(cam.marks, viewInfo())) + (cam.zoom > 1 ? `, zoom x${fmt(cam.zoom, 1)}` : '');
   cv.style.cursor = cam.zoom > 1 ? 'grab' : '';
   if (!cam.picture) return;
   const { x0, y0, scale } = placeCam(cam, W, H);
@@ -856,14 +883,17 @@ function renderImages() {
   const info = viewInfo();
   const step = viewStep();
   const count = info ? info.cams : names.length;
-  const key = [step, count, info ? info.frames : -1, ...names].join('\n');
+  const st = stepState(step);
+  const p = S.progress;
+  const why = p.what === 'preview' && S.running ? 'Loading the recording'
+    : p.what === 'preview' && p.job === 'failed' ? `The recording could not be shown. ${p.last_error || 'See the log.'}`
+      : S.running && p.step === step ? 'corners not detected yet'
+        : st === 'earlier' || st === 'saved' || st === 'saved_missed_limit' ? `Pictures show after ${step === 'imu' ? 'RUN IMU STEP' : 'RUN ALL'} has run in this session, or PREVIEW on Open recording`
+          : 'No pictures yet. PREVIEW on Open recording shows them.';
+  const key = [step, count, info ? info.frames : why, ...names].join('\n');
   if (key !== imagesKey || !$('images').children.length) {
     imagesKey = key;
     viewCams = [];
-    const st = stepState(step);
-    const why = S.running && S.progress.step === step ? 'corners not detected yet'
-      : st === 'earlier' || st === 'saved' || st === 'saved_missed_limit' ? `Pictures show after ${step === 'imu' ? 'RUN IMU STEP' : 'RUN ALL'} has run in this session`
-        : 'No pictures yet';
     const slots = [];
     for (let i = 0; i < Math.max(1, count); i++) {
       const title = count ? 'cam ' + i : 'No camera';
@@ -1227,6 +1257,12 @@ async function run(step) {
 
 $('b-runall').onclick = () => run('all');
 $('b-open').onclick = () => setTab('cam');
+$('b-preview').onclick = async () => {
+  // There is no solve to plot; the IMU tab opens on the readings.
+  plotKind.imu = 'accel';
+  $('plottabs').dataset.step = '';
+  await run('preview');
+};
 $('b-run').onclick = () => run(tab === 'imu' ? 'imu' : 'all');
 $('b-save').onclick = () => run('save');
 $('b-cancel').onclick = async () => { await api('/api/cancel', {}); toast('Cancelling: the run stops after the current frame or iteration and saves nothing.'); };

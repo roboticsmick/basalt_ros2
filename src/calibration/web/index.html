@@ -55,13 +55,13 @@
     <div class="go"><div class="grow">
         <label id="l-continue"><input type="checkbox" id="f-continue"><span>Continue to the IMU step</span></label>
         <span id="go-note" class="note"></span></div>
-      <button id="b-open">OPEN</button><button id="b-runall" class="main">RUN ALL</button></div>
+      <button id="b-preview" title="Load the recording and look through its pictures and IMU readings, without detecting corners">PREVIEW</button><button id="b-open">OPEN</button><button id="b-runall" class="main">RUN ALL</button></div>
   </section>
 </main>
 
 <main id="view-step" hidden>
   <aside class="panel side">
-    <div><h3 id="side-title">Recording</h3><div id="side-rec" class="cut"></div><div id="side-recinfo" class="dim"></div></div>
+    <div><h3 id="side-title">Recording</h3><div id="side-rec" class="cut"></div><div id="side-recinfo" class="dim"></div><div id="side-pairs" class="note" hidden></div></div>
     <div class="row"><button id="b-run" class="main grow">RUN ALL</button><button id="b-cancel" disabled>Cancel</button></div>
     <ul class="steps" id="steps"></ul>
     <div id="side-note" class="note"></div>

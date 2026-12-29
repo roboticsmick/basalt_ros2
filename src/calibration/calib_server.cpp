@@ -271,7 +271,10 @@ void addSessionRoutes(httplib::Server &svr, CalibApp &app) {
       return sendError(res, "say which step to run");
     }
     const CalibAppConfig c = app.config();
-    if (!resultFolderUsable(c.result_path, error)) return sendError(res, error);
+    // A preview writes nothing.
+    if (body["step"] != "preview" && !resultFolderUsable(c.result_path, error)) {
+      return sendError(res, error);
+    }
     if (!app.start(body["step"], error)) return sendError(res, error, 409);
     rememberRecording(c.dataset_path);
     sendJson(res, {{"ok", true}});

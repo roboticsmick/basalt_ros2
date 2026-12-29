@@ -296,6 +296,18 @@ class CamCalib {
   void setImuTopic(const std::string &topic) { imu_topic_ = topic; }
 
   /**
+   * @brief Use a recording that is in memory already for the next load,
+   * instead of reading it again.
+   *
+   * @param dataset the whole recording of dataset_path, read with the topics
+   * set here and with no image skipped. Its RAM is reserved already.
+   */
+  void shareRecording(VioDatasetPtr dataset) {
+    BASALT_ASSERT(dataset && skip_images == 1);
+    shared_dataset_ = std::move(dataset);
+  }
+
+  /**
    * @brief Run every calibration stage in order, without the GUI or from
    * runAll.
    *
@@ -592,6 +604,7 @@ class CamCalib {
   // typedef Calibration::Ptr CalibrationPtr;
 
   VioDatasetPtr vio_dataset;
+  VioDatasetPtr shared_dataset_;  //!< from shareRecording, until the next load
   // CalibrationPtr calib;
 
   bool refuse_low_ram_ = false;  //!< set by setRefuseLowRam()
