@@ -20,7 +20,7 @@ import numpy.typing as npt
 import pytest
 
 from test_mono_euroc_calibrate import (BAG_IMU_TOPIC, BAG_STILL_IMU_TOPIC, BAG_TOPICS, BASELINE, BINARY, H, IMU_BINARY, IMU_IN_CAMERA, K_TRUE, W, _aprilgrid, _board_texture, _camera_stage,
-                                       _corner_pixels, _imu_in_board, _imu_sample, _mono_dataset, _motion_pose, _outlier_frames,
+                                       _corner_pixels, _fisheye_frames, _imu_in_board, _imu_sample, _mono_dataset, _motion_pose, _outlier_frames,
                                        _pairs_with_a_wider_held_out_rig, _poses, _render, _render_set, _run, _run_bag,
                                        _run_gui, _shuffled_frames, _stereo_dataset, _true_corners, _write_bag,
                                        _write_motion_bag)
@@ -701,6 +701,48 @@ def test_image_view_of_a_failed_step_has_no_solved_points(tmp_path: Path) -> Non
         assert len(marks['corners']) > 0 and not marks['solved_points'] and marks['mean_px'] is None
         assert not marks['has_pose'] and not marks['solved']
         assert app.raw('/api/frame?i=0&cam=0')[0] == 200
+    finally:
+        _stop(app)
+
+
+def test_first_guess_marks_show_the_solved_lens_after_a_run(tmp_path: Path) -> None:
+    """After RUN ALL the first-guess marks lie on the corners, and the files are those of --no-gui.
+
+    The first guess has no distortion, so on this fisheye set its marks start several px off.
+    """
+    grid = _aprilgrid(tmp_path)
+    dataset = _mono_dataset(tmp_path, _fisheye_frames(30, 330.0, 4))
+    assert _run(dataset, tmp_path / 'cli', grid, ['pinhole-radtan8']).returncode == 0
+    args = ['--dataset-path', str(dataset), '--dataset-type', 'euroc', '--aprilgrid', str(grid),
+            '--result-path', str(tmp_path / 'result'), '--cam-types', 'pinhole-radtan8']
+    log = tmp_path / 'app.log'
+    proc = _start_app(args, log)
+    app = App(proc, *_address(proc, log), log)
+
+    def gap_p90() -> float:
+        """90th percentile, over the frames with a first guess, of a corner's distance to its own mark."""
+        gaps = []
+        for i in range(app.request('GET', '/api/state')[1]['view']['camera']['frames']):
+            marks = app.request('GET', f'/api/overlay?step=camera&i={i}&cam=0')[1]
+            if marks['first_guess'] and marks['corners']:
+                guess = np.array(marks['first_guess'])
+                gaps += [float(np.linalg.norm(guess[k] - np.array(c))) for k, c in zip(marks['ids'], marks['corners'])]
+        assert len(gaps) > 500, len(gaps)
+        return float(np.percentile(gaps, 90))
+
+    try:
+        assert app.request('POST', '/api/config', {'grid_confirmed': True})[1]['ok']
+        assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+        state = app.wait_idle()
+        assert state['progress']['camera_state'] == 'saved', state['progress']
+        after = gap_p90()
+        assert after < 0.5, after
+        for name in ('calibration.json', 'per_image_reprojection.csv', 'run_status.json', 'calib-cam_init_poses.cereal'):
+            assert (tmp_path / 'result' / name).read_bytes() == (tmp_path / 'cli' / name).read_bytes(), name
+        # The marks of the same frames with the lens the run started from, or the bound above proves nothing.
+        for button in ('init_cam_intr', 'init_cam_poses'):
+            _press(app, 'camera', button)
+        assert gap_p90() > 3.0
     finally:
         _stop(app)
 

@@ -162,6 +162,7 @@ int CamCalib::guiLoadDataset() {
     calib_corners.clear();
     calib_corners_rejected.clear();
     calib_init_poses.clear();
+    first_guess_view_.clear();
   }
   return 0;
 }
@@ -320,6 +321,7 @@ int CamCalib::runAll() {
     calib_corners.clear();
     calib_corners_rejected.clear();
     calib_init_poses.clear();
+    first_guess_view_.clear();
   }
   blocking_detect_ = false;
   BASALT_ASSERT(exit_code >= 0 && exit_code <= 2);
@@ -591,12 +593,14 @@ std::shared_ptr<const CalibOverlay> CamCalib::overlay() const {
                 calib_opt->calib->intrinsics.size() == out->num_cams);
   out->solved = calib_opt != nullptr && !reprojected_corners.empty();
   if (out->solved) out->angle_errors.resize(out->num_cams);
+  const CalibInitPoseMap &drawn_poses =
+      first_guess_view_.empty() ? calib_init_poses : first_guess_view_;
   for (const int64_t t_ns : out->timestamps) {
     for (size_t cam_id = 0; cam_id < out->num_cams; cam_id++) {
       const TimeCamId tcid(t_ns, cam_id);
       const auto cc_it = calib_corners.find(tcid);
       if (cc_it == calib_corners.end()) continue;
-      const auto init_it = calib_init_poses.find(tcid);
+      const auto init_it = drawn_poses.find(tcid);
       const auto proj_it = reprojected_corners.find(tcid);
       FrameOverlayState state = frameOverlayState(
           tcid, cc_it->second.corner_ids.size(), MIN_CORNERS,
@@ -616,7 +620,7 @@ std::shared_ptr<const CalibOverlay> CamCalib::overlay() const {
           tcid,
           makeFrameOverlay(
               cc_it->second, cornersOrEmpty(calib_corners_rejected, tcid),
-              init_it == calib_init_poses.end() ? nullptr : &init_it->second,
+              init_it == drawn_poses.end() ? nullptr : &init_it->second,
               proj_it == reprojected_corners.end() ? nullptr : &proj_it->second,
               std::move(state)));
     }
@@ -635,6 +639,7 @@ void CamCalib::detectCorners() {
   // WHY: the poses belong to the corners being replaced. Cleared here and not
   // on the detection thread, which owns only the corner maps.
   calib_init_poses.clear();
+  first_guess_view_.clear();
 
   processing_thread.reset(new std::thread([this]() {
     detectAndCacheCorners();
@@ -985,6 +990,7 @@ void CamCalib::initCamPoses() {
   std::cout << "All cameras initialized successfully, computing poses..." << std::endl;
 
   try {
+    first_guess_view_.clear();
     CalibHelper::initCamPoses(calib_opt->calib,
                               april_grid.aprilgrid_corner_pos_3d,
                               this->calib_corners, this->calib_init_poses);
@@ -1001,6 +1007,7 @@ void CamCalib::initCamPoses() {
         archive(calib_init_poses);
       })) {
     calib_init_poses.clear();
+    first_guess_view_.clear();
     return;
   }
 
@@ -1282,6 +1289,8 @@ void CamCalib::loadCachedInitPoses() {
   std::ifstream is(path, std::ios::binary);
 
   calib_init_poses.clear();
+
+  first_guess_view_.clear();
   if (is.good()) {
     try {
       cereal::BinaryInputArchive archive(is);
@@ -1290,6 +1299,7 @@ void CamCalib::loadCachedInitPoses() {
       std::cerr << "WARNING: " << path << " cannot be read (" << e.what()
                 << "); initial poses have to be computed again" << std::endl;
       calib_init_poses.clear();
+      first_guess_view_.clear();
       return;
     }
     const size_t dropped =
@@ -1317,6 +1327,7 @@ void CamCalib::loadDataset() {
   calib_corners.clear();
   calib_corners_rejected.clear();
   calib_init_poses.clear();
+  first_guess_view_.clear();
   reprojected_corners.clear();
   reprojected_vignette.clear();
   solver_ready_ = false;
@@ -1668,8 +1679,29 @@ size_t CamCalib::readmitFrames() {
   // too. With nothing added the first-guess poses stay, so the run is the
   // same as one without the option.
   calib_init_poses = std::move(poses);
+  first_guess_view_.clear();
   calib_opt->init();
   return added;
+}
+
+void CamCalib::redrawFirstGuess() {
+  if (!hasCalib() || calib_corners.empty()) return;
+  BASALT_ASSERT(calib_opt->calib->intrinsics.size() ==
+                vio_dataset->get_num_cams());
+  CalibInitPoseMap poses;
+  try {
+    CalibHelper::initCamPoses(calib_opt->calib,
+                              april_grid.aprilgrid_corner_pos_3d,
+                              calib_corners, poses);
+  } catch (const std::exception &e) {
+    std::cerr << "WARNING: first-guess marks not redrawn: " << e.what()
+              << std::endl;
+    return;
+  }
+  // WHY: init_cam_extr and init_opt pick their frames and starting poses
+  // from calib_init_poses, so a press after the run must still find the
+  // poses the run started from. These are only drawn.
+  first_guess_view_ = std::move(poses);
 }
 
 bool CamCalib::readmitAndResolve(int max_iterations, bool &converged,

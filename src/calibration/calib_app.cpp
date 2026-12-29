@@ -1079,8 +1079,12 @@ void CalibApp::classifyLine(const std::string &line) {
              has("Corners: shared")) {
     p["corners_reused"] = true;
   } else if (has("Started camera intrinsics initialization") ||
-             has("Computing initial poses") || has("g_a initialized")) {
+             has("g_a initialized")) {
     p["stage"] = "init";
+  } else if (has("Computing initial poses")) {
+    // WHY: the marks are redrawn after the solve with the same helper, and
+    // its line put the page back at "init" for a step that had finished.
+    if (p["stage"] != "solve") p["stage"] = "init";
   } else if (has("Initialized optimization")) {
     p["stage"] = "solve";
     p["iteration"] = 0;
@@ -1457,7 +1461,12 @@ int CalibApp::runCameraStep(const CalibAppConfig &c) {
   // cache) or points of a solve that stopped part way, and the view drew
   // them on this recording's pictures. The corners published when they were
   // ready stay.
-  if (code != 1) publishView(false, cam_->overlay(), cam_->dataset());
+  if (code != 1) {
+    // WHY: the first guess has no distortion, so on a wide lens its marks sat
+    // far from the corners of a good result and read as a failure.
+    cam_->redrawFirstGuess();
+    publishView(false, cam_->overlay(), cam_->dataset());
+  }
   // WHY: after a failed step the maps may hold corners of another
   // recording (a refused cache); sharing them would stamp them as this one's.
   if (code != 1) cam_session_key_ = sessionKey(c);
