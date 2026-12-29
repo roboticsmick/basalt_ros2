@@ -677,17 +677,7 @@ void Rosbag2IO::indexMessages(rosbag2_cpp::readers::SequentialReader& reader,
                                 image_timestamps_set.end());
 
   // Count how many frames have all cameras synchronized
-  size_t fully_synced_frames = 0;
-  for (const auto& kv : data->image_data_idx) {
-    bool all_cams_present = true;
-    for (const auto& opt : kv.second) {
-      if (!opt.has_value()) {
-        all_cams_present = false;
-        break;
-      }
-    }
-    if (all_cams_present) fully_synced_frames++;
-  }
+  const size_t fully_synced_frames = data->framesWithAllCameras().value_or(0);
   std::cout << "Synchronized frames (all " << data->num_cams << " cameras): "
             << fully_synced_frames << "/" << data->image_timestamps.size()
             << " (tolerance: " << SYNC_TOLERANCE_NS / 1000000.0 << "ms)" << std::endl;
@@ -807,6 +797,17 @@ typename T::SharedPtr Rosbag2IO::deserializeMessage(
   }
 
   return msg;
+}
+
+std::optional<size_t> Rosbag2VioDataset::framesWithAllCameras() const {
+  // The stamps are the frames in use: a caller may have thinned them.
+  return static_cast<size_t>(std::count_if(
+      image_timestamps.begin(), image_timestamps.end(), [this](int64_t t_ns) {
+        const auto frame = image_data_idx.find(t_ns);
+        return frame != image_data_idx.end() &&
+               std::all_of(frame->second.begin(), frame->second.end(),
+                           [](const auto& image) { return image.has_value(); });
+      }));
 }
 
 std::vector<ImageData> Rosbag2VioDataset::get_image_data(int64_t t_ns) {

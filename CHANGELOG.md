@@ -6,6 +6,11 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ## 2026-12-29
 
+### Added
+
+- Calibration app, PREVIEW on Open recording: loads the recording and shows its pictures, without marks, and its accelerometer and gyro readings before any corner is detected and before the grid is confirmed. RUN ALL then uses the loaded recording, so it is read once, and writes the same files as without a preview.
+- Calibration app: the mean rate in Hz beside each image and IMU topic on Open recording, and, for a bag with two or more cameras, how many frames have a picture from every camera, as a warning under 90 %.
+
 ### Changed
 
 - Calibration app, camera tab: after a camera step that saves, the "First guess" marks are drawn again with the solved lens, as they already were when "Retry frames left out" added frames. Before, on a wide lens they stayed several pixels off the corners of a good result. Display only: the saved files and the pose cache are those of `--no-gui`.

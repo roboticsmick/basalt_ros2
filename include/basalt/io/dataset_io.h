@@ -40,6 +40,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <fstream>
 #include <iomanip>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -134,6 +135,12 @@ class VioDataset {
   /// @brief The topic the IMU samples were read from.
   /// @return empty for a recording that has no topics or no IMU.
   [[nodiscard]] virtual std::string imuTopic() const { return std::string(); }
+
+  /// @brief Frames that hold an image of every camera.
+  /// @return empty for a reader that does not group images by their stamps.
+  [[nodiscard]] virtual std::optional<size_t> framesWithAllCameras() const {
+    return std::nullopt;
+  }
 
   virtual std::vector<int64_t> &get_image_timestamps() = 0;
 

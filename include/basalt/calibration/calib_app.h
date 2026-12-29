@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <streambuf>
 #include <string>
 #include <thread>
@@ -132,6 +133,9 @@ class CalibApp {
   /// It is saved marked not converged, so it grades as a missed limit.
   /// Or "press:<step>:<button>": one button of "Single steps", with step
   /// "camera" or "imu" and a button from "single" in state().
+  /// Or "preview": load the recording and show its pictures and IMU readings
+  /// with no marks. It needs a recording and nothing else, and a camera step
+  /// on the same recording then uses it without reading it again.
   /// Or "vignette": fit the vignette of every camera on the camera step of
   /// this session and write its PNG files; no calibration file is written
   /// and no step state changes.
@@ -270,8 +274,18 @@ class CalibApp {
   /// @return the button's exit code: 0, 1 after an error message, or 2 when
   /// the camera-IMU optimize did not converge.
   int runPress(const nlohmann::json &press, const CalibAppConfig &config);
+  /// @brief The preview job, see start().
+  /// @param config the settings the job started with.
+  /// @return 0, or 1 after an error message.
+  int runPreview(const CalibAppConfig &config);
+  /// @brief The recording on show from a preview, when a run with these
+  /// settings would read the same one.
+  /// @return null when it would not, or when there is no preview.
+  [[nodiscard]] std::shared_ptr<VioDataset> previewedRecording(
+      const CalibAppConfig &config) const;
   /// @brief Drop both calibrators and the views, then make the camera
-  /// calibrator with the settings of the page. Nothing is loaded yet.
+  /// calibrator with the settings of the page. A previewed recording is
+  /// handed to it; otherwise nothing is loaded yet.
   /// @param config the settings the job started with.
   void makeCameraCalibrator(const CalibAppConfig &config);
   /// @brief Make the camera-IMU calibrator with the settings of the page; it
@@ -325,6 +339,10 @@ class CalibApp {
   std::array<std::shared_ptr<const CalibOverlay>, 2> view_;
   /// The recording the view's pictures come from. Only read after its load.
   std::shared_ptr<VioDataset> view_dataset_;
+  /// Frames of view_dataset_ with an image of every camera, when known.
+  std::optional<size_t> view_paired_frames_;
+  /// recordingKey of the preview on show; empty when a step made the views.
+  std::string preview_key_;
   /// Curves of the last vignette job; null before one, after a failed one
   /// and after dropViews.
   std::shared_ptr<const VignettePlot> vignette_;

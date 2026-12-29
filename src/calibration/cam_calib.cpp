@@ -1332,26 +1332,35 @@ void CamCalib::loadDataset() {
   reprojected_vignette.clear();
   solver_ready_ = false;
   // WHY: the lock of an earlier large load stayed while a small one was
-  // loaded, and refused other large runs with nothing large in memory.
-  releaseLargeRunLock();
+  // loaded, and refused other large runs with nothing large in memory. A
+  // shared recording came with its lock.
+  const VioDatasetPtr shared = std::move(shared_dataset_);
+  shared_dataset_.reset();
+  if (!shared) releaseLargeRunLock();
 
   // Releases the one-large-run lock on every refusal below.
   LargeRunLockGuard lock_guard;
-  std::error_code cache_error;
-  const bool corners_cached = fs::exists(
-      cache_path + cache_dataset_name + "_detected_corners.cereal", cache_error);
-  if (!reserveMemoryForRun(dataset_type, dataset_path, cam_topics_,
-                           refuse_low_ram_, corners_cached)) {
-    return;
+  if (shared) {
+    std::cout << "Recording: already loaded by the preview" << std::endl;
+    vio_dataset = shared;
+  } else {
+    std::error_code cache_error;
+    const bool corners_cached =
+        fs::exists(cache_path + cache_dataset_name + "_detected_corners.cereal",
+                   cache_error);
+    if (!reserveMemoryForRun(dataset_type, dataset_path, cam_topics_,
+                             refuse_low_ram_, corners_cached)) {
+      return;
+    }
+    basalt::DatasetIoInterfacePtr dataset_io =
+        basalt::DatasetIoFactory::getDatasetIo(dataset_type, false,
+                                               cam_topics_, imu_topic_);
+    if (!dataset_io) return;
+
+    dataset_io->read(dataset_path);
+
+    vio_dataset = dataset_io->get_data();
   }
-  basalt::DatasetIoInterfacePtr dataset_io =
-      basalt::DatasetIoFactory::getDatasetIo(dataset_type, false, cam_topics_,
-                                             imu_topic_);
-  if (!dataset_io) return;
-
-  dataset_io->read(dataset_path);
-
-  vio_dataset = dataset_io->get_data();
 
   // WHY: a camera-count mismatch aborted later in resetCalib's assert (GUI)
   // or reached the solver with the wrong model list. Refuse it at load.

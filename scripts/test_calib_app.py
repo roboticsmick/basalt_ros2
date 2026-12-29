@@ -20,7 +20,8 @@ import numpy.typing as npt
 import pytest
 
 from test_mono_euroc_calibrate import (BAG_IMU_TOPIC, BAG_STILL_IMU_TOPIC, BAG_TOPICS, BASELINE, BINARY, H, IMU_BINARY, IMU_IN_CAMERA, K_TRUE, W, _aprilgrid, _board_texture, _camera_stage,
-                                       _corner_pixels, _fisheye_frames, _imu_in_board, _imu_sample, _mono_dataset, _motion_pose, _outlier_frames,
+                                       _corner_pixels, _fisheye_frames, _imu_in_board, _imu_sample, _large_run_env,
+                                       _lock_is_held, _mono_dataset, _motion_pose, _outlier_frames,
                                        _pairs_with_a_wider_held_out_rig, _poses, _render, _render_set, _run, _run_bag,
                                        _run_gui, _shuffled_frames, _stereo_dataset, _true_corners, _write_bag,
                                        _write_motion_bag)
@@ -701,6 +702,114 @@ def test_image_view_of_a_failed_step_has_no_solved_points(tmp_path: Path) -> Non
         assert len(marks['corners']) > 0 and not marks['solved_points'] and marks['mean_px'] is None
         assert not marks['has_pose'] and not marks['solved']
         assert app.raw('/api/frame?i=0&cam=0')[0] == 200
+    finally:
+        _stop(app)
+
+
+RIGHT_LATE_NS = 54_000_000   # what the right camera's stamps lag in the unsynchronised underwater recording
+
+
+def _bag_app(tmp_path: Path, bag: Path, lens: str = 'pinhole') -> App:
+    """The app on a two-camera bag, with the grid not confirmed."""
+    log = tmp_path / 'app.log'
+    proc = _start_app(['--dataset-path', str(bag), '--dataset-type', 'bag2', '--aprilgrid', str(_aprilgrid(tmp_path)),
+                       '--result-path', str(tmp_path / 'result'), '--cam-types', lens, lens], log)
+    return App(proc, *_address(proc, log), log)
+
+
+def test_preview_shows_pictures_pairing_and_imu_before_detection(tmp_path: Path, app_frames) -> None:
+    """A preview needs no confirmed grid, draws no marks, writes nothing and counts the frames both cameras have."""
+    def late(frame: int, topic: str, msg: Any) -> None:
+        if topic == BAG_TOPICS[1] and frame % 3 == 0:
+            stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec + RIGHT_LATE_NS
+            msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, 10**9)
+
+    n, apart = len(app_frames), len(range(0, len(app_frames), 3))
+    app = _bag_app(tmp_path, _write_bag(tmp_path / 'late_right', app_frames, tamper=late))
+    try:
+        assert app.request('POST', '/api/run', {'step': 'all'})[0] == 409
+        assert app.request('POST', '/api/run', {'step': 'preview'})[0] == 200
+        state = app.wait_idle()
+        assert state['progress']['job'] == 'done', state['progress']
+        assert state['progress']['camera_state'] == state['progress']['imu_state'] == 'not_run'
+        view = state['view']
+        assert view['preview'] and view['paired_frames'] == n - apart, view
+        assert view['camera'] == view['imu'] == {'frames': n + apart, 'cams': 2, 'solved': False}
+        shown = [[app.raw(f'/api/frame?i={i}&cam={cam}')[0] == 200 for cam in (0, 1)] for i in range(n + apart)]
+        assert sum(all(pair) for pair in shown) == n - apart and all(any(pair) for pair in shown), shown
+        marks = app.request('GET', '/api/overlay?step=camera&i=0&cam=0')[1]
+        assert not marks['corners'] and not marks['first_guess'] and not marks['solved_points']
+        imu = app.request('GET', '/api/plots?step=imu')[1]['imu']
+        assert len(imu['t']) == n and imu['accel']['raw'][2] == [9.81] * n
+        assert all(v is None for axis in imu['gyro']['fit'] for v in axis)
+        assert not list((tmp_path / 'result').glob('*'))
+        # Another choice of cameras is another load: the pictures of this one go.
+        assert app.request('POST', '/api/config', {'cam_topics': [BAG_TOPICS[0]], 'cam_types': ['pinhole']})[1]['ok']
+        view = app.request('GET', '/api/state')[1]['view']
+        assert not view['preview'] and view['camera'] is None and view['paired_frames'] is None, view
+        assert app.raw('/api/frame?i=0&cam=0')[0] == 404
+    finally:
+        _stop(app)
+
+
+def test_run_all_after_a_preview_reads_the_recording_once(tmp_path: Path, app_frames) -> None:
+    """RUN ALL takes over the previewed recording, and its files are those of --no-gui."""
+    bag = _write_bag(tmp_path / 'pairs', app_frames)
+    cli = _run_bag(bag, tmp_path / 'cli', _aprilgrid(tmp_path), ['pinhole', 'pinhole'])
+    assert cli.returncode == 0, cli.stderr[-2000:]
+    app = _bag_app(tmp_path, bag)
+    try:
+        assert app.request('POST', '/api/run', {'step': 'preview'})[0] == 200
+        assert app.wait_idle()['view']['paired_frames'] == len(app_frames)
+        # The grid is not part of the recording, so settling it keeps the preview.
+        assert app.request('POST', '/api/config', {'grid_confirmed': True, 'continue_to_imu': False})[1]['ok']
+        assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+        state = app.wait_idle()
+        assert state['progress']['camera_state'] == 'saved', state['progress']
+        assert not state['view']['preview'] and state['view']['camera']['solved'], state['view']
+        log = (tmp_path / 'app.log').read_text()
+        assert log.count('Total messages processed') == 1 and 'already loaded by the preview' in log, log[-3000:]
+        for name in ('calibration.json', 'per_image_reprojection.csv', 'run_status.json'):
+            assert (tmp_path / 'result' / name).read_bytes() == (tmp_path / 'cli' / name).read_bytes(), name
+        # A preview of the recording whose result is on show keeps the marks.
+        assert app.request('POST', '/api/run', {'step': 'preview'})[0] == 200
+        assert app.wait_idle()['view']['camera']['solved']
+        # The preview was handed over once, so a second run reads the recording again.
+        assert app.request('POST', '/api/run', {'step': 'all'})[0] == 200
+        app.wait_idle()
+        assert (tmp_path / 'app.log').read_text().count('Total messages processed') == 2
+    finally:
+        _stop(app)
+
+
+def test_preview_holds_the_large_run_lock_only_with_its_recording(tmp_path: Path, app_frames,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lock goes with the previewed recording: to a run that takes it over, or away when it is dropped."""
+    lock = _large_run_env(monkeypatch, tmp_path / 'lockdir')
+    app = _bag_app(tmp_path, _write_bag(tmp_path / 'pairs', app_frames))
+
+    def run(step: str) -> dict[str, Any]:
+        status, reply = app.request('POST', '/api/run', {'step': step})
+        assert status == 200, reply
+        return app.wait_idle()
+
+    try:
+        assert app.request('POST', '/api/config', {'grid_confirmed': True, 'continue_to_imu': False})[1]['ok']
+        assert run('preview')['view']['preview'] and _lock_is_held(lock)
+        one = {'cam_topics': [BAG_TOPICS[0]], 'cam_types': ['pinhole']}
+        assert app.request('POST', '/api/config', one)[1]['ok']
+        assert not _lock_is_held(lock)
+        assert run('preview')['view']['preview'] and _lock_is_held(lock)
+        assert run('all')['progress']['camera_state'] == 'saved' and _lock_is_held(lock)
+        # Without a grid neither calibrator can be made, and the previewed recording is let go.
+        two = {'cam_topics': [], 'cam_types': ['pinhole', 'pinhole']}
+        assert app.request('POST', '/api/config', two)[1]['ok']
+        (tmp_path / 'aprilgrid.json').rename(tmp_path / 'moved.json')
+        for step in ('all', 'imu'):
+            assert run('preview')['view']['preview'] and _lock_is_held(lock), step
+            state = run(step)
+            assert state['progress']['job'] == 'failed' and state['view']['camera'] is None, (step, state)
+            assert not _lock_is_held(lock), step
     finally:
         _stop(app)
 

@@ -102,6 +102,8 @@ class Rosbag2VioDataset : public VioDataset {
 
   [[nodiscard]] std::string imuTopic() const override { return imu_topic; }
 
+  [[nodiscard]] std::optional<size_t> framesWithAllCameras() const override;
+
   std::vector<int64_t>& get_image_timestamps() { return image_timestamps; }
 
   const Eigen::aligned_vector<AccelData>& get_accel_data() const {
