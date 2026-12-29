@@ -797,29 +797,28 @@ def _fisheye_frames(n: int, focal: float, seed: int) -> list[np.ndarray]:
     raise AssertionError(f'only {len(frames)} of {n} frames fit in the image')
 
 
-@pytest.mark.parametrize('focal, seed, codes, outcome, worst_px',
-                         [(330.0, 4, (0,), 'kept', 0.2), (270.0, 2, (0, 2), 'kept', 0.5), (366.0, 2, (2,), 'not_kept', 0.5)],
+@pytest.mark.parametrize('focal, seed, code, outcome, worst_px',
+                         [(330.0, 4, 0, 'kept', 0.2), (280.0, 4, 2, 'kept', 0.5), (366.0, 2, 2, 'not_kept', 0.5)],
                          ids=['rescued', 'lower_cost', 'first_kept'])
 def test_radtan8_eight_terms_solved_in_two_stages_when_the_first_solve_stalls(
-        tmp_path: Path, focal: float, seed: int, codes: tuple[int, ...], outcome: str, worst_px: float) -> None:
+        tmp_path: Path, focal: float, seed: int, code: int, outcome: str, worst_px: float) -> None:
     """An eight-term solve that does not converge is tried again with k3 to k6 held, then free.
 
-    The first solve stalls at 0.30 px on the first set and at 0.78 px on the second, where the retry ends lower
-    and may or may not converge, so that set fixes neither the exit code nor the bytes. On the third the retry ends on a higher cost (4.1 px), so the first result
+    The first solve stalls on the first two sets; on the second the retry does not converge either but ends
+    lower. On the third the retry ends on a higher cost (4.1 px), so the first result
     has to come back. Four terms never retry, and run_all retries as --no-gui does.
     """
     grid = _aprilgrid(tmp_path)
     dataset = _mono_dataset(tmp_path, _fisheye_frames(30, focal, seed))
     proc = _run(dataset, tmp_path / 'out', grid, ['pinhole-radtan8'])
-    assert proc.returncode in codes, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert proc.returncode == code, proc.stdout[-3000:] + proc.stderr[-3000:]
     assert 'Eight-term solve did not converge' in proc.stdout
     status = json.loads((tmp_path / 'out' / 'run_status.json').read_text())
-    assert status['radtan8_two_stage'] == outcome and status['converged'] is (proc.returncode == 0), status
+    assert status['radtan8_two_stage'] == outcome and status['converged'] is (code == 0), status
     assert status['train']['mean_px'] < worst_px, status
     gui = _run_gui(dataset, tmp_path / 'gui', grid, ['pinhole-radtan8'], ('run_all',))
-    assert gui.returncode in codes, gui.stdout[-2000:] + gui.stderr[-2000:]
-    if len(codes) == 1:
-        assert (tmp_path / 'gui' / 'calibration.json').read_bytes() == (tmp_path / 'out' / 'calibration.json').read_bytes()
+    assert gui.returncode == code, gui.stdout[-2000:] + gui.stderr[-2000:]
+    assert (tmp_path / 'gui' / 'calibration.json').read_bytes() == (tmp_path / 'out' / 'calibration.json').read_bytes()
     four = _run(dataset, tmp_path / 'four', grid, ['pinhole-radtan8'], ('--radtan8-terms', '4'))
     assert four.returncode in (0, 2), four.stderr[-2000:]
     assert 'Eight-term solve' not in four.stdout
