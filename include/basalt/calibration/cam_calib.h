@@ -224,6 +224,16 @@ class CamCalib {
   void setReadmitFrames(bool on) { readmit_frames_ = on; }
 
   /**
+   * @brief Compute the first-guess poses again with the current lens, for
+   * the marks overlay() draws.
+   *
+   * Only the marks change: the poses the solve and the buttons read, the
+   * pose cache file and every saved result stay as the run left them.
+   * Nothing happens without a calibration or corners.
+   */
+  void redrawFirstGuess();
+
+  /**
    * @brief Choose how many pinhole-radtan8 distortion terms are estimated.
    *
    * 8 estimates k1, k2, p1, p2, k3, k4, k5, k6 (the default). 4 estimates
@@ -589,6 +599,9 @@ class CamCalib {
   CalibCornerMap calib_corners;
   CalibCornerMap calib_corners_rejected;
   CalibInitPoseMap calib_init_poses;
+  /// First-guess poses with the solved lens, read by overlay() alone; empty
+  /// until redrawFirstGuess, and again once calib_init_poses changes.
+  CalibInitPoseMap first_guess_view_;
 
   std::shared_ptr<std::thread> processing_thread;
 
