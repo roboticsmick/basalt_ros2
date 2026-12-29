@@ -1,6 +1,6 @@
 # basalt_ros2
 
-ROS2 Jazzy VIO node and ROS2 MCAP camera and IMU calibration built on [Basalt](https://gitlab.com/VladyslavUsenko/basalt) by Vladyslav Usenko et al. and a basalt_ros ROS1 library by [Matthew Tavatgis](https://github.com/Matt-Tav/). The node itself is camera and IMU agnostic: it subscribes to `sensor_msgs/Image` pairs and a `sensor_msgs/Imu` topic, so any driver that publishes those message types can drive it. Every worked example in this README uses a Luxonis OAK-FFC-3P (IMX577 RGB camera, dual OAK-FFC-OV9282-M12 global shutter mono cameras, BNO086 IMU) because that is the only rig this package has actually been tested on. Section 3.1 covers porting to other hardware.
+ROS2 Jazzy VIO node and ROS2 MCAP camera and IMU calibration built on [Basalt](https://gitlab.com/VladyslavUsenko/basalt) by Vladyslav Usenko et al. and a basalt_ros ROS1 library by [Matthew Tavatgis](https://github.com/Matt-Tav/). The node itself is camera and IMU agnostic: it subscribes to `sensor_msgs/Image` pairs and a `sensor_msgs/Imu` topic, so any driver that publishes those message types can drive it. The ROS examples in this README use a Luxonis OAK-FFC-3P (IMX577 RGB camera, dual OAK-FFC-OV9282-M12 global shutter mono cameras, BNO086 IMU) because that is the only rig the node has been tested on. Section 3.1 covers porting to other hardware. The calibration app also calibrates a single camera from photos, such as a GoPro, see section 2.
 
 ![Foxglove Basalt ROS2](assets/Foxglove_Basalt_ROS2.png)
 
@@ -50,19 +50,17 @@ git checkout v3_jazzy
 git submodule update --init --recursive
 cd ..
 
-# depthai-ros - OAK camera driver. This workspace runs a fork with local driver
-# changes, on branch jazzy-v3. Upstream luxonis/depthai-ros on branch v3-jazzy also
-# works if you only need the stock driver.
-git clone https://github.com/roboticsmick/depthai-ros.git
-cd depthai-ros && git checkout jazzy-v3 && cd ..
+# depthai-ros - OAK camera driver.
+git clone https://github.com/luxonis/depthai-ros.git
+cd depthai-ros && git checkout v3_jazzy && cd ..
 
 # basalt_ros2 - this package
 git clone https://github.com/roboticsmick/basalt_ros2.git
 ```
 
-For a distro other than Jazzy, depthai's own build guide maps branches as follows: Humble uses `v3-humble` for both `depthai-core` and `depthai-ros`; Jazzy uses `v3-jazzy` for both; Kilted uses `main` for `depthai-core` and `kilted` for `depthai-ros`. The branch names actually checked out on this machine, `v3_jazzy` and `jazzy-v3`, differ in spelling from that upstream convention, so check the branch you clone rather than assuming it matches the guide.
+For a distro other than Jazzy, depthai's own build guide maps branches as follows: Humble uses `v3-humble` for both `depthai-core` and `depthai-ros`; Jazzy uses `v3-jazzy` for both; Kilted uses `main` for `depthai-core` and `kilted` for `depthai-ros`. Both repositories also have a `v3_jazzy` branch, with an underscore, which is the one used here. This driver does not have the contrast, saturation, brightness and exposure compensation settings of the configs in `config/depthai-ros/`, and ignores them.
 
-If your camera driver is not DepthAI, skip this block entirely and clone your own driver's repository instead.
+If your camera driver is not DepthAI, clone only `basalt_ros2` from this block, and your own driver's repository. To calibrate from photos, such as a GoPro's, `basalt_ros2` is all you need: skip step 1 of section 1.4.
 
 ### 1.3 Install ROS Dependencies
 
@@ -117,7 +115,56 @@ echo "source $DEV_HOME/ros2_ws/install/setup.bash" >> ~/.bashrc
 
 ## 2. Calibration
 
-Calibration must be done before running the VIO node, regardless of which camera and IMU you use. Results go to the folder you give as `--result-path`. This section's recording commands use the OAK-FFC-3P driver as the worked example. Substitute your own driver's launch command and topic names if you are on different hardware, then follow the rest of the section unchanged.
+Calibrate before running the VIO node, whichever camera and IMU you use. Results go to the folder you give as `--result-path`. This section's recording commands use the OAK-FFC-3P driver as the worked example. Substitute your own driver's launch command and topic names if you are on different hardware, then follow the rest of the section unchanged.
+
+| Your camera | Follow |
+| --- | --- |
+| GoPro, or any one camera, from photos | "Quick start: GoPro" below. |
+| Luxonis stereo + IMU | Sections 2.2 to 2.5. |
+| Luxonis stereo + IMU + RGB | Sections 2.2 to 2.6, with the optional RGB recording. |
+| Another stereo + IMU rig with a ROS 2 driver | Sections 2.2 to 2.5, with your own topics. |
+
+#### Quick start: GoPro
+
+Gives the lens parameters of one camera from photos of a board. No ROS driver or IMU is needed.
+
+**1. Get a board.** Show `config/calibration/aprilgrid_6x6_1920x1080.png` full screen at 100 % on a 1920x1080 monitor, or print it and glue it to something flat and stiff. For another screen size, make your own picture:
+
+```bash
+cd $DEV_HOME/ros2_ws/src/basalt_ros2
+python3 scripts/generate_aprilgrid_image.py --width 2560 --height 1440 --output ~/aprilgrid.png
+```
+
+Measure the side of one black tag, in metres, and write it as `tagSize` in an `aprilgrid.json`, as in section 2.2. `tagSpacing` stays 0.3.
+
+**2. Take 50 to 150 photos.** Use the lens mode and picture size you will use later, because the result is only right for those. Linear is the mode this was tested in. Move the camera, not the board. Fill the frame in some photos, put the board in every corner and along every edge in others, and tilt the camera up to about 45 degrees each way. Keep the photos sharp.
+
+For video, save frames of a video of the board as PNG files and use those as the photos.
+
+**3. Convert the photos.** `--downscale 2` suits photos wider than 4000 px. Leave it out for smaller ones.
+
+```bash
+cd $DEV_HOME/ros2_ws/src/basalt_ros2
+python3 scripts/stills_to_euroc.py --input ~/gopro_photos --output ~/gopro_dataset --downscale 2
+```
+
+**4. Calibrate.** This opens the app in your browser. Tick "This is the board I filmed" and press RUN ALL.
+
+```bash
+cd $DEV_HOME/ros2_ws/build/basalt_ros2
+./basalt_calibrate --dataset-path ~/gopro_dataset --dataset-type euroc --aprilgrid $DEV_HOME/basalt_calibration/aprilgrid.json --result-path ~/gopro_result --cam-types pinhole-radtan8
+```
+
+The results table should say PASS on every graded row. It passes a mean error under 1 px.
+
+**5. Export the lens parameters**, scaled back to the size of the photos:
+
+```bash
+cd $DEV_HOME/ros2_ws/src/basalt_ros2
+python3 scripts/export_mono_intrinsics.py --result ~/gopro_result --dataset ~/gopro_dataset --output ~/gopro_export
+```
+
+`~/gopro_export/intrinsics.json` holds `fx`, `fy`, `cx`, `cy` and the distortion coefficients by name. For OpenCV, pass them in the order k1, k2, p1, p2, k3, k4, k5, k6. All the options are in section 2.4, "Single camera from still images".
 
 ### 2.1 Overview
 
@@ -135,11 +182,11 @@ Run step 1 and then step 2 with the same recording and the same `--result-path`.
 | `run_status.json` | Step 1 | Exit code, frames used and usable, reprojection errors and the stop rule of the camera step. |
 | `per_image_reprojection.csv` | Step 1 | Reprojection error of every image. |
 | `run_status_imu.json` | Step 2 | Convergence and its stop rule, mean error, gravity, time offset, and the camera calibration it started from. |
+| `runs/<yyyymmddhhmmss>_camera/`, `runs/<yyyymmddhhmmss>_imu/` | Both steps | One folder for each finished step, never overwritten. The files above are copies of the newest. |
 
 `frames_usable` counts, per camera, the frames with at least 15 corners that were not held out. A frame is used only when the first-guess pose explains 15 of its corners, so `frames_used` can be lower; the app's results table shows the lowest share as "Frames used", which is not a gate. `--readmit-frames` (with `--no-gui` or `--gui-press run_all`, or the app's "Retry frames left out" box) tries the left-out frames again with the solved lens and solves a second time when any qualify; `frames_readmitted` counts the timestamps added.
 
 `stop_rule` in both status files is `increment` (the step fell under the limit), `relative_cost` (the cost stopped falling), `settled_answer` (IMU step: offset and camera positions stopped moving) or `none` (iteration limit reached). `stop_lambda` is the damping of the last step solved; `relative_cost` at a `stop_lambda` near 100 can mean a stalled solve, not a finished one.
-| `runs/<yyyymmddhhmmss>_camera/`, `runs/<yyyymmddhhmmss>_imu/` | Both steps | One folder for each finished step, never overwritten. The files above are copies of the newest. |
 
 - Step 2 always starts from the camera result of step 1, also when you run it again.
 - A folder in `runs/` that ends in `.tmp` was left by a program that was stopped. Delete it.
@@ -240,7 +287,13 @@ ros2 bag record -o $DEV_HOME/basalt_calibration/stereo_imu_calibration_record_cb
   /oak/imu/data
 ```
 
-Stop the recording, then do a second record with the stereo and colour cameras.
+Stop the recording. If you do not use the RGB camera, go on to section 2.4.
+
+#### Optional: RGB and stereo recording
+
+A second recording gives the RGB camera its own lens parameters, for rectification, and its position relative to the stereo pair. Visual odometry does not need it.
+
+This config syncs all three cameras: RGB raw at 3840x2160 and the stereo pair at 1280x800, all published at the RGB rate, 3 to 4 fps. Hold the rig still for about a second at each pose, because the RGB camera is a rolling shutter. The recording takes about 6 GB a minute.
 
 **Terminal 1 - Camera driver (OAK-FFC-3P example):**
 
@@ -262,6 +315,14 @@ ros2 bag record -o $DEV_HOME/basalt_calibration/stereo_rgb_calibration_record_cb
   /oak/rgb/image_raw \
   /oak/right/image_raw
 ```
+
+Check the bag before you put the board away. The three topics must have the same message count, 3 to 4 for each second:
+
+```bash
+ros2 bag info $DEV_HOME/basalt_calibration/stereo_rgb_calibration_record_cb1_01
+```
+
+For normal running, use `oak_ffc_3p_vio.yaml` (section 3), where RGB is not synced and runs at its own rate. Matching an RGB picture to a stereo pair in the field needs RGB synced as well, which slows the stereo pair to the RGB rate.
 
 If you are recording from a non-OAK camera, replace the launch command with your own driver's and the topic names above with your own left, right and (if present) colour image topics. Everything from Step 1 onward is hardware-independent.
 
@@ -293,7 +354,7 @@ cat $DEV_HOME/basalt_calibration/stereo_imu_calibration_results_cb1_01/run_statu
 - `mean_px` is under 1.0, ideally under 0.5.
 - `rms_px` far above `median_px` means a few images have large errors. Find them in `per_image_reprojection.csv`, or run again with `--reject-px 1`, which leaves those corners out. A second grid in view, for example on a laptop screen, causes this when no tag ID is seen twice in the image. When one is seen twice, the terminal prints `Wild Apriltag detected. Hide them!` and that image is left out, which does no harm.
 
-For the RGB and stereo camera calibration:
+For the optional RGB and stereo recording. The cameras are numbered by topic name: 0 left, 1 RGB, 2 right.
 
 ```bash
 cd $DEV_HOME/ros2_ws/build/basalt_ros2
@@ -531,13 +592,13 @@ Stereo baseline:          ~120 mm  (OAK-FFC-3P: ~120 mm)
 Basalt calibration: config/calibration/cb01_20260601_down_calibration/basalt_calibration.yaml
   cam0: left  (pinhole-radtan8, 640x400)
   cam1: right (pinhole-radtan8, 640x400)
-  cam2: rgb   (pinhole-radtan8, 1920x1080)
+  cam2: rgb   (pinhole-radtan8, 3840x2160)
   IMU:  99.8 Hz
 
 Camera info YAMLs (camera_info_manager format):
   left   config/calibration/cb01_20260601_down_calibration/left_camera_info.yaml   (640x400, rational_polynomial)
   right  config/calibration/cb01_20260601_down_calibration/right_camera_info.yaml  (640x400, rational_polynomial)
-  rgb    config/calibration/cb01_20260601_down_calibration/rgb_camera_info.yaml    (1920x1080, rational_polynomial)
+  rgb    config/calibration/cb01_20260601_down_calibration/rgb_camera_info.yaml    (3840x2160, rational_polynomial)
 ```
 
 The script computes `T_imu_rgb = T_imu_left * T_left_rgb` by chaining the left camera's IMU-frame pose (from stereo+IMU) with the left-to-RGB relative transform (from 3-camera calibration). All IMU parameters (biases, noise, time offset) come from the stereo+IMU calibration. The `camera_info_manager` YAMLs are loaded by depthai-ros at launch via `i_calibration_file`, replacing the EEPROM calibration (which is stale on shipped robots).

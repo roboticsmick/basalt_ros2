@@ -13,10 +13,13 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Changed
 
+- `config/depthai-ros/oak_ffc_3p_rgb_stereo_calibration.yaml`: RGB is published raw on `/oak/rgb/image_raw`, still 3840x2160 at 4 fps and synced with the stereo pair. Since 2026-12-12 it was MJPEG only, which `basalt_calibrate` cannot read, so a bag recorded with it held no usable RGB images.
+- README: a quick start for a GoPro or any one camera from photos, a table of which sections to follow for each camera, and the RGB and stereo recording marked optional. The install steps clone depthai-ros from Luxonis, branch `v3_jazzy`.
 - Calibration app, camera tab: after a camera step that saves, the "First guess" marks are drawn again with the solved lens, as they already were when "Retry frames left out" added frames. Before, on a wide lens they stayed several pixels off the corners of a good result. Display only: the saved files and the pose cache are those of `--no-gui`.
 
 ### Fixed
 
+- README section 2.1: the `runs/` row was outside its table.
 - Test `test_radtan8_eight_terms_solved_in_two_stages_when_the_first_solve_stalls`, case `lower_cost`: its fake set stalled with one OpenCV version and converged on the first solve with another (5.0.0 and 4.6.0), because the two render slightly different images. The case now uses a set that gives the same outcome with both, and checks the exit code and the `run_all` bytes again.
 
 ## 2026-12-28

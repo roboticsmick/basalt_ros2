@@ -1,6 +1,6 @@
 # OAK-FFC-3P RGB + Stereo Calibration Recording Configuration
 #
-# Purpose: Record a bag file for stereo and RGB-camera calibration deptha-core camera calibration tool.
+# Purpose: Record a bag file for the RGB and stereo camera calibration, basalt_calibrate.
 #
 # Usage:
 # Terminal 1: Launch the camera from the OAK-FFC-3P camera module
@@ -9,14 +9,16 @@
 #     camera_model:=OAK-FFC-3P
 #
 # Terminal 2: Record all 3 cameras, 30 to 60 seconds, for calibration
-#   ros2 bag record -o stereo_rgb_imu_calibration_record \
+#   ros2 bag record -o stereo_rgb_calibration_record \
 #     /oak/left/image_raw \
-#     /oak/rgb/image_raw/compressed \
-#     /oak/rgb/camera_info \
+#     /oak/rgb/image_raw \
 #     /oak/right/image_raw
 #
-# NOTE: RGB publishes as compressed MJPEG only, so /oak/rgb/image_raw does not
-# exist. Recording it would silently produce a bag with no colour frames.
+# WHY: RGB is raw because basalt_calibrate reads sensor_msgs/Image topics only.
+# Turning i_low_bandwidth on removes /oak/rgb/image_raw.
+#
+# All three cameras are synced (i_synced), so the stereo pair is published at the
+# RGB rate. In the field RGB runs unsynced, see oak_ffc_3p_vio.yaml.
 #
 # WHY the path above is spelled out rather than built from the shell: launch_ros
 # parses this file with substitutions enabled, so a shell style
@@ -24,8 +26,8 @@
 # launch with "Unknown substitution: pwd" before any node loads. Use an absolute
 # path or an environment variable, never one of those.
 #
-# RGB matches the survey config, 3840x2160 and MJPEG at quality 97, so the
-# camera is characterised through the same image pipeline it is used through.
+# RGB is 3840x2160, the same as the survey config, so its intrinsics need no
+# scaling.
 
 /oak:
   ros__parameters:
@@ -40,19 +42,7 @@
       i_width: 3840
       i_height: 2160
       i_synced: true
-      # === COMPRESSION ===
-      # Matches the survey config, so calibration runs through the same image
-      # pipeline the survey does. That matters more than the small JPEG loss:
-      # any systematic effect of the encoder is then common to both, rather
-      # than being a difference between how the camera was calibrated and how
-      # it is used. Profile is an int enum, 4 = MJPEG.
-      i_low_bandwidth: true
-      i_low_bandwidth_profile: 4
-      i_low_bandwidth_quality: 97
-      # NOTE: this publishes /oak/rgb/image_raw/compressed ONLY. There is no
-      # raw RGB topic while it is set, so the bag record command in the header
-      # of this file records the compressed topic.
-      i_publish_compressed: true
+      i_low_bandwidth: false
       # === TONE ===
       # Marine baseline, see README.md in this directory for the measurements.
       # Held neutral deliberately. Corner detection runs on luma, and every

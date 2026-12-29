@@ -70,15 +70,13 @@ At 2 m altitude and the 5000 us cap that gives 0.77 px at 0.2 m/s, 1.16 px at 0.
 
 **Recompute this before a dive.** Halving the altitude halves the exposure you can afford. If the lights cannot hold ISO below about 800 at 5000 us, add light or slow the transect rather than raising the cap, because blur is unrecoverable and noise is only partly so.
 
-## Calibrate through the same pipeline you survey through
+## Calibrate RGB at the resolution you survey at
 
-The RGB camera in the calibration config is set to 3840x2160 with MJPEG at quality 97, the same as the survey config. Two reasons.
+The RGB camera in `oak_ffc_3p_rgb_stereo_calibration.yaml` is set to 3840x2160, the same as the survey config. Intrinsics depend on the resolution, so a calibration at 1920x1080 would have to be scaled by hand.
 
-Intrinsics are resolution dependent. Calibrating at 1920x1080 and surveying at 3840x2160 means every focal length and principal point has to be scaled by hand, which is a standing source of error for no benefit.
+It publishes raw images on `/oak/rgb/image_raw`, because `basalt_calibrate` does not read compressed topics. The survey config publishes MJPEG on `/oak/rgb/image_raw/compressed`, so a survey bag cannot be used for calibration.
 
-Compression is better matched than avoided. Quality 97 does add a small amount of loss before corner detection, but if the calibration sees uncompressed frames and the survey sees compressed ones, any systematic effect of the encoder becomes a difference between how the camera was characterised and how it is used. Matching makes that effect common to both and so largely cancels.
-
-RGB therefore publishes `/oak/rgb/image_raw/compressed` and no raw topic. Record the compressed topic, or the bag comes back with no colour frames and no error to say why.
+RGB and the stereo pair are synced for calibration only, and all three are published at the RGB rate, 3 to 4 fps. In the survey config RGB runs unsynced at its own rate.
 
 ## Traps
 
