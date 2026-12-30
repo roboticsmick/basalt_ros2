@@ -1,6 +1,7 @@
-# WHY: left and right are 640x400 because oak_ffc_3p_vio.yaml runs them at that size.
-# visual_odometry_node does not scale a calibration, so one made at another size
-# gives it a wrong focal length with no warning.
+# Left and right default to 640x400, the size in oak_ffc_3p_vio.yaml. For another
+# size, change i_width and i_height here and in the config you run with.
+# WHY: visual_odometry_node does not scale a calibration, so one made at another
+# size than its images gives it a wrong focal length with no warning.
 /oak:
   ros__parameters:
     pipeline_gen:

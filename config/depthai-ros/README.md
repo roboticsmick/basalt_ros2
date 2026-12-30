@@ -72,7 +72,7 @@ At 2 m altitude and the 5000 us cap that gives 0.77 px at 0.2 m/s, 1.16 px at 0.
 
 ## Calibrate at the resolution you run at
 
-Left and right are 640x400 in all three files. `visual_odometry_node` does not scale a calibration or check its image size, so if you change the size in `oak_ffc_3p_vio.yaml`, change it in both calibration files and calibrate again.
+Left and right default to 640x400 in all three files. The calibration tools and the odometry node take any image size, but `visual_odometry_node` does not scale a calibration or check its image size. To use another size, such as 1280x800, copy the files you need, set `i_width` and `i_height` to the same size in each, and calibrate with those.
 
 The RGB camera in `oak_ffc_3p_rgb_stereo_calibration.yaml` is set to 3840x2160, the same as the survey config. Intrinsics depend on the resolution, so a calibration at 1920x1080 would have to be scaled by hand.
 

@@ -27,7 +27,7 @@
 # path or an environment variable, never one of those.
 #
 # RGB is 3840x2160, the same as the survey config, so its intrinsics need no
-# scaling. Left and right are 640x400, the same as oak_ffc_3p_vio.yaml.
+# scaling. Left and right default to 640x400, the same as oak_ffc_3p_vio.yaml.
 
 /oak:
   ros__parameters:

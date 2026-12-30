@@ -13,7 +13,7 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Changed
 
-- Both calibration camera configs record left and right at 640x400, the size `oak_ffc_3p_vio.yaml` runs at. They were 1280x800, and `visual_odometry_node` does not scale a calibration, so a new calibration gave it about twice the true focal length with no warning. Record again before using a 1280x800 calibration for odometry.
+- Both calibration camera configs record left and right at 640x400 by default, the size `oak_ffc_3p_vio.yaml` runs at. Any other size works when the calibration config and the running config use the same one. They were 1280x800, and `visual_odometry_node` does not scale a calibration, so a new calibration gave it about twice the true focal length with no warning. Record again before using a 1280x800 calibration for odometry.
 - README section 3 starts the odometry node with the calibration made in section 2.5, not one shipped with the package.
 - `config/depthai-ros/oak_ffc_3p_rgb_stereo_calibration.yaml`: RGB is published raw on `/oak/rgb/image_raw`, still 3840x2160 at 4 fps and synced with the stereo pair. Since 2026-12-12 it was MJPEG only, which `basalt_calibrate` cannot read, so a bag recorded with it held no usable RGB images.
 - README: a quick start for a GoPro or any one camera from photos, a table of which sections to follow for each camera, and the RGB and stereo recording marked optional. The install steps clone depthai-ros from Luxonis, branch `v3_jazzy`.
@@ -21,6 +21,7 @@ This file tracks shipped changes. Planning and review detail lives in `dev/notes
 
 ### Fixed
 
+- `CalibrationPublisherNode` took a calibration file without an image size to be 640x400. It now stops with an error, so no image size is built into the code.
 - README section 2.1: the `runs/` row was outside its table.
 - Test `test_radtan8_eight_terms_solved_in_two_stages_when_the_first_solve_stalls`, case `lower_cost`: its fake set stalled with one OpenCV version and converged on the first solve with another (5.0.0 and 4.6.0), because the two render slightly different images. The case now uses a set that gives the same outcome with both, and checks the exit code and the `run_all` bytes again.
 
