@@ -237,7 +237,7 @@ EOF
 
 ### 2.3 Record Calibration Data
 
-Lay the **AprilGrid flat on the ground** and **move the camera rig above it, facing straight down**, through the motion pattern below (60-90 seconds per recording). The stereo + IMU config below records at 640x400 and 20 fps, the size the odometry runs at in section 3. Always calibrate at the size you run at: the odometry node does not scale a calibration or check its image size.
+Lay the **AprilGrid flat on the ground** and **move the camera rig above it, facing straight down**, through the motion pattern below (60-90 seconds per recording). The stereo + IMU config below records at 640x400 and 20 fps, the size the odometry runs at in section 3. This is a default, not a limit: to use another size, set `i_width` and `i_height` for `left` and `right` in both the calibration config and the config you run with. The two must match, because the odometry node does not scale a calibration or check its image size.
 
 #### Motion technique
 

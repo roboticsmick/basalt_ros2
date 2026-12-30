@@ -94,3 +94,20 @@ def test_calibration_configs_record_stereo_at_the_odometry_size() -> None:
     expected = stereo_sizes('oak_ffc_3p_vio.yaml')
     assert stereo_sizes('oak_ffc_3p_stereo_imu_calibration.yaml') == expected
     assert stereo_sizes('oak_ffc_3p_rgb_stereo_calibration.yaml') == expected
+
+
+def test_calibration_publisher_refuses_a_calibration_without_image_size(tmp_path: Path) -> None:
+    """The publisher stops with an error; it does not assume an image size."""
+    package_dir = Path(__file__).resolve().parents[1]
+    node = package_dir.parents[1] / 'build' / 'basalt_ros2' / 'calibration_publisher_composable'
+    if not node.is_file():
+        pytest.skip(f'not built: {node}')
+    calib = yaml.safe_load((package_dir / 'config' / 'calibration' / 'calibration.yaml').read_text())
+    root = calib.get('value0', calib)
+    del root['resolution']
+    path = tmp_path / 'calibration.yaml'
+    path.write_text(yaml.safe_dump(calib))
+    libraries = f"{node.parent}:{os.environ.get('LD_LIBRARY_PATH', '')}"
+    run = subprocess.run([str(node), '--ros-args', '-p', f'calib_path:={path}'], capture_output=True, text=True,
+                         timeout=20, env={**os.environ, 'LD_LIBRARY_PATH': libraries, 'ROS_LOG_DIR': str(tmp_path)})
+    assert 'must contain the image size' in run.stdout + run.stderr

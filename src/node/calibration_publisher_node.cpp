@@ -212,21 +212,16 @@ namespace basalt
       {
         throw std::runtime_error("Calibration must contain at least 2 IMU-camera transforms");
       }
+      // WHY: a missing image size used to be taken as 640x400, so a calibration made at
+      // any other size was published with the wrong size and rectification.
+      if (calib_.resolution.size() < 2)
+      {
+        throw std::runtime_error("Calibration must contain the image size (resolution) of both cameras");
+      }
 
       // Extract camera parameters
       cv::Mat K_left, D_left, K_right, D_right;
-      cv::Size image_size;
-
-      if (!calib_.resolution.empty())
-      {
-        // calib_.resolution is vector of Eigen::Matrix<int, 2, 1> (width, height)
-        image_size = cv::Size(calib_.resolution[0](0), calib_.resolution[0](1));
-      }
-      else
-      {
-        // Default fallback
-        image_size = cv::Size(640, 400);
-      }
+      cv::Size image_size(calib_.resolution[0](0), calib_.resolution[0](1));
 
       cameraToKD(calib_.intrinsics[0], K_left, D_left, image_size);
       cameraToKD(calib_.intrinsics[1], K_right, D_right, image_size);
@@ -235,9 +230,7 @@ namespace basalt
 
       // WHY: right camera_info previously reported the left camera's image_size, which is
       // wrong the moment the two sensors differ in resolution. Read cam1's own entry.
-      cv::Size right_size = (calib_.resolution.size() > 1)
-                                ? cv::Size(calib_.resolution[1](0), calib_.resolution[1](1))
-                                : cv::Size(640, 400);
+      cv::Size right_size(calib_.resolution[1](0), calib_.resolution[1](1));
       scaleIntrinsics(K_right, right_size, right_op_size);
 
       // Compute relative pose: right camera in left camera frame
